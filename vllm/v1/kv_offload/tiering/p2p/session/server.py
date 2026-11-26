@@ -203,6 +203,9 @@ class _ActiveLookup:
     # Keys still awaiting resolution (HIT_PENDING / RETRY from
     # ``parent.lookup``); re-polled by ``_resolve_pending_lookups``.
     pending: set[OffloadKey] = field(default_factory=set)
+    # HIT_PENDING keys claimed during the current serve. Cleared before each
+    # serve, so a failed promotion is retried on the next poll.
+    claimed_this_serve: set[OffloadKey] = field(default_factory=set)
     # Absolute deadline (``time.monotonic``). Once reached, remaining
     # ``pending`` keys are force-resolved to MISS so the consumer
     # can fall back instead of waiting on a stuck producer.
@@ -494,6 +497,9 @@ class ServerRole:
             if st is None:
                 self._serve_pending.discard(kv_request_id)
                 continue
+            # One claim per pending key per serve; a later serve retries it.
+            for lookup in st.lookups.values():
+                lookup.claimed_this_serve.clear()
             if st.pending_lookups:
                 pending = st.pending_lookups
                 st.pending_lookups = []
@@ -531,12 +537,14 @@ class ServerRole:
         a de-duplicated `keys` collection.
         """
         new_hits: list[OffloadKey] = []
+        claimable: list[OffloadKey] = []
         for h in keys:
             if h in lookup.resolved:
                 continue
             result = parent.lookup(h, lookup.ctx)
             if result is LookupResult.HIT:
                 new_hits.append(h)
+                claimable.append(h)
                 lookup.resolved[h] = True
                 lookup.pending.discard(h)
             elif result is LookupResult.MISS:
@@ -544,18 +552,33 @@ class ServerRole:
                 lookup.pending.discard(h)
             else:
                 lookup.pending.add(h)
-        if new_hits:
-            claim = parent.claim_hits(new_hits, lookup.ctx)
+                if (
+                    result is LookupResult.HIT_PENDING
+                    and h not in lookup.claimed_this_serve
+                ):
+                    # Present but not readable; claim once per serve. A claim
+                    # of an in-flight key is idle, and a failed promotion is
+                    # re-claimed on the next serve.
+                    claimable.append(h)
+        if claimable:
+            claim = parent.claim_hits(claimable, lookup.ctx)
             if claim.job is not None:
                 self._register_claim(lookup, claim.job)
-            # A HIT evicted before the claim could pin it is pending again.
-            for h in (*claim.pending_keys, *claim.missing_keys):
-                lookup.resolved.pop(h, None)
-                lookup.pending.add(h)
-            # A key the primary cannot take back now is not served.
-            for h in claim.rejected_keys:
+                # A key pinned now is served, even if it was pending at lookup.
+                for h in claim.job.keys:
+                    lookup.resolved[h] = True
+                    lookup.pending.discard(h)
+            lookup.claimed_this_serve.update(claimable)
+            # A key the primary cannot take this round is not served: resolve
+            # it MISS now, as a failed promotion on lookup did before, rather
+            # than leaving the consumer parked until the deadline.
+            for h in (*claim.missing_keys, *claim.rejected_keys):
                 lookup.resolved[h] = False
                 lookup.pending.discard(h)
+            # A HIT evicted before the claim could pin it is pending again.
+            for h in claim.pending_keys:
+                if lookup.resolved.pop(h, False):
+                    lookup.pending.add(h)
         return [h for h in new_hits if lookup.resolved.get(h)]
 
     def _process_inbound_lookup(
@@ -569,7 +592,8 @@ class ServerRole:
         """Resolve one enqueued LookupMsg against `parent`.
 
         For each key, `parent.lookup`, then one `parent.claim_hits`
-        over the HIT keys, pinning them into `add_stored_blocks`.
+        over the HIT and HIT_PENDING keys: it pins the readable HITs into
+        `add_stored_blocks` and starts a promotion for a secondary copy.
         Pending keys park in `_ActiveLookup` for re-polling.
 
         The outbound `LookupRespMsg` is deferred until every key has

@@ -376,7 +376,7 @@ class _PromotingTier(_FakeTier):
         key = OffloadKey(b"\x07" * 8)
         ctx = ReqContext(req_id="peer")
         assert parent.lookup(key, ctx) is LookupResult.HIT_PENDING
-        # Lookup already started the promotion; the claim reports it pending.
+        # Discovery no longer promotes; the claim starts the promotion.
         claim = parent.claim_hits([key], ctx)
         assert claim.pending_keys == [key]
         self.promoted.set()
