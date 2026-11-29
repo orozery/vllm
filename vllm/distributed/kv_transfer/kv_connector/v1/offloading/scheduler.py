@@ -239,6 +239,20 @@ class OffloadingConnectorScheduler:
         self._group_configs_by_id = {
             config.group_idx: config for config in self.config.kv_group_configs
         }
+        # A sync load starts after the runner's Mamba state pre-copy, which
+        # reads the request's cache-hit block to resume it. Offloading a
+        # prefix-caching Mamba group therefore makes a sync hit read stale
+        # state; those hits stay async so the request runs after the load.
+        self._hit_reads_offloaded_state = any(
+            isinstance(group.manager_config.params, MambaManager.Params)
+            and group.manager_config.params.enable_prefix_caching
+            for group in self.config.kv_group_configs
+        )
+        if self._hit_reads_offloaded_state and self.config.sync_load_budget_bytes:
+            logger.info_once(
+                "Sync KV loads disabled: an offloaded Mamba state group with "
+                "prefix caching resumes from the block a sync load writes."
+            )
         # Block IDs are pool-local. Track every group sharing a pool with an
         # offloaded group so other-pool allocations cannot trigger its fences.
         offload_pool_kinds = {
@@ -1002,8 +1016,10 @@ class OffloadingConnectorScheduler:
         req_id = req_status.req.request_id
         self._current_batch_sync_loads.discard(req_id)
         # Keep at least one token to compute, or the request can't be scheduled.
+        # A hit that resumes a Mamba state group must stay async.
         if (
             not self.config.sync_load_budget_bytes
+            or self._hit_reads_offloaded_state
             or not num_hit_tokens
             or num_computed_tokens + num_hit_tokens >= req_status.req.num_tokens
         ):

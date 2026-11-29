@@ -373,6 +373,40 @@ def _make_partial_tail_scheduler(
         return OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
 
 
+def _make_attention_scheduler() -> OffloadingConnectorScheduler:
+    vllm_config = _make_vllm_config()
+    kv_cache_config = _make_kv_cache_config()
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
+    return OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+
+
+def _make_hybrid_scheduler(
+    mamba_prefix_caching: bool = True,
+) -> OffloadingConnectorScheduler:
+    vllm_config = _make_vllm_config()
+    vllm_config.speculative_config = None
+    kv_cache_config = _make_mamba_hybrid_kv_cache_config()
+    if not mamba_prefix_caching:
+        kv_cache_config.kv_cache_groups[1] = make_kv_cache_group(
+            ["mamba_layer"],
+            mamba_layer(
+                enable_prefix_caching=False,
+                block_size=16,
+                shapes=((1, 1),),
+                dtypes=(torch.float32,),
+            ),
+        )
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
+    return OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+
+
+def _reserve_req_status(request_id: str, num_tokens: int = 100) -> MagicMock:
+    req_status = MagicMock()
+    req_status.req.request_id = request_id
+    req_status.req.num_tokens = num_tokens
+    return req_status
+
+
 def _make_partial_tail_request(
     scheduler: OffloadingConnectorScheduler,
     kv_transfer_params: dict[str, Any] | None = None,
@@ -1350,53 +1384,58 @@ def test_partial_tail_lookup_delays_duplicate_inflight_load():
     assert len(scheduler._job_statuses) == 1
 
 
-def test_sync_partial_tail_load_targets_hashed_blocks():
-    """A sync load's blocks are hashed at allocation; the partial-tail load
-    must still target them, matching the async case."""
+def test_state_group_hit_loads_asynchronously():
+    """A hit into an offloaded Mamba state group stays async: a sync load lands
+    after the state pre-copy that reads the hit block."""
     scheduler = _make_partial_tail_scheduler()
     scheduler.config = scheduler.config._replace(sync_load_budget_bytes=1 << 40)
     request = _make_partial_tail_request(scheduler)
     req_status = scheduler._req_status["req"]
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
 
-    assert scheduler.get_num_new_matched_tokens(request, 0) == (28, False)
-    assert "req" in scheduler._current_batch_sync_loads
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (28, True)
+    assert "req" not in scheduler._current_batch_sync_loads
     assert req_status.partial_tail_boundary == 28
 
     full_blocks = [KVCacheBlock(31), KVCacheBlock(32)]
     mamba_blocks = [KVCacheBlock(0, is_null=True), KVCacheBlock(41)]
-    for i, block in enumerate(full_blocks + mamba_blocks[1:]):
-        block.set_block_hash(make_block_hash_with_group_id(BlockHash(bytes([i])), 0))
-
     scheduler.update_state_after_alloc(
         request,
         KVCacheBlocks((full_blocks, mamba_blocks)),
         num_external_tokens=28,
     )
     [load_job] = scheduler._current_batch_load_jobs.values()
-    assert load_job.sync
+    assert not load_job.sync
     dst_spec = load_job.dst_spec
     assert isinstance(dst_spec, GPULoadStoreSpec)
     assert dst_spec.block_ids.tolist() == [31, 32, 41]
     assert dst_spec.group_sizes == [2, 1]
     assert dst_spec.block_indices == [0, 1]
-    # Sync-load keys are not held back for other requests.
-    assert not scheduler._chunks_being_loaded
+
+
+def test_sync_load_guard_only_applies_to_offloaded_state_groups():
+    """Only an offloaded Mamba group with prefix caching is read by the state
+    pre-copy; attention-only layouts and non-prefix-cached Mamba groups keep
+    sync loads."""
+    assert not _make_attention_scheduler()._hit_reads_offloaded_state
+    assert not _make_hybrid_scheduler(
+        mamba_prefix_caching=False
+    )._hit_reads_offloaded_state
+    assert _make_hybrid_scheduler()._hit_reads_offloaded_state
 
 
 def test_sync_load_budget_is_shared_per_step():
     """Sync loads share one per-step byte budget: a hit that does not fit
     stays async."""
-    scheduler = _make_partial_tail_scheduler()
-    hit_bytes = 28 * scheduler.config.kv_bytes_per_token
+    scheduler = _make_attention_scheduler()
+    hit_bytes = 16 * scheduler.config.kv_bytes_per_token
     assert hit_bytes > 0
     scheduler.config = scheduler.config._replace(sync_load_budget_bytes=hit_bytes)
-    first = _make_partial_tail_request(scheduler, request_id="a")
-    second = _make_partial_tail_request(scheduler, request_id="b")
-    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
+    first = _reserve_req_status("a")
+    second = _reserve_req_status("b")
 
-    assert scheduler.get_num_new_matched_tokens(first, 0) == (28, False)
-    assert scheduler.get_num_new_matched_tokens(second, 0) == (28, True)
+    assert scheduler._reserve_sync_load(first, 0, 16) is True
+    assert scheduler._reserve_sync_load(second, 0, 16) is False
     assert scheduler._current_batch_sync_loads == {"a"}
 
 
