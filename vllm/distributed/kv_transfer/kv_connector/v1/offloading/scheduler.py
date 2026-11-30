@@ -974,7 +974,7 @@ class OffloadingConnectorScheduler:
     def _pin_junction_for_recompute(self, req_status: RequestOffloadState) -> None:
         """A refused commit recomputes the hit, so pin the junction the load
         would have covered."""
-        if req_status.junction_boundary is not None:
+        if False:
             self._maybe_register_shared_prefix_junction(
                 req_status, req_status.junction_boundary, 0
             )
@@ -1096,11 +1096,6 @@ class OffloadingConnectorScheduler:
                         num_hit_tokens = 0
                     else:
                         req_status.load_sources = dict(sources)
-                if num_hit_tokens == 0:
-                    # A committed key is gone; plan again from what is left.
-                    num_hit_tokens = self._lookup_and_commit(
-                        req_status, max_num_new_tokens, plan_inputs
-                    )
             else:
                 # An input moved -- the local prefix grew, the request was
                 # preempted and re-admitted, or a token cap changed -- so the

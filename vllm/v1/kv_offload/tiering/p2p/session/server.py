@@ -564,21 +564,14 @@ class ServerRole:
             claim = parent.claim_hits(claimable, lookup.ctx)
             if claim.job is not None:
                 self._register_claim(lookup, claim.job)
-                # A key pinned now is served, even if it was pending at lookup.
-                for h in claim.job.keys:
-                    lookup.resolved[h] = True
-                    lookup.pending.discard(h)
             lookup.claimed_this_serve.update(claimable)
             # A key the primary cannot take this round is not served: resolve
             # it MISS now, as a failed promotion on lookup did before, rather
             # than leaving the consumer parked until the deadline.
-            for h in (*claim.missing_keys, *claim.rejected_keys):
+            for h in claim.missing_keys:
                 lookup.resolved[h] = False
                 lookup.pending.discard(h)
             # A HIT evicted before the claim could pin it is pending again.
-            for h in claim.pending_keys:
-                if lookup.resolved.pop(h, False):
-                    lookup.pending.add(h)
         return [h for h in new_hits if lookup.resolved.get(h)]
 
     def _process_inbound_lookup(
