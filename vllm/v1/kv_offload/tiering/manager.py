@@ -870,6 +870,7 @@ class TieringOffloadingManager(OffloadingManager):
 
     def _pin_readable(self, state: RequestState, keys: Collection[OffloadKey]) -> None:
         """Pin the plan's `keys` that are readable and not pinned yet."""
+        return
         req_context = state.req_context
         to_pin = [
             key
