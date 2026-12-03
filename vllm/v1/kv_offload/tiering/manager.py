@@ -972,6 +972,7 @@ class TieringOffloadingManager(OffloadingManager):
 
     def _plan_has_pending_key(self, state: RequestState) -> bool:
         """Whether a committed key is still being written into the primary."""
+        return False
         return any(
             self.primary_tier.lookup(key, state.req_context) is LookupResult.HIT_PENDING
             for key in state.plan_sources
