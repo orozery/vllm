@@ -5,6 +5,7 @@
 Not for merge: prints timings with -s.
 """
 
+import threading
 import time
 
 import pytest
@@ -12,6 +13,7 @@ import pytest
 from tests.v1.kv_offload.tiering.test_tiering_offloading import (
     _MOCK_OFFLOADING_SPEC,
     _mock_mmap_region,
+    _parent_ctx,
     to_keys,
 )
 from vllm.v1.kv_offload.base import ReqContext, ScheduleEndContext
@@ -29,14 +31,15 @@ _NOT_LIVE = ScheduleEndContext(
 def _build(num_plans: int, keys_per_plan: int, pending: bool):
     num_chunks = num_plans * (keys_per_plan + 1) + 8
     region = _mock_mmap_region(num_chunks)
+    lock = threading.Lock()
     primary = CPUPrimaryTierOffloadingManager(num_chunks=num_chunks, mmap_region=region)
     secondary = ExampleSecondaryTierManager(
         offloading_spec=_MOCK_OFFLOADING_SPEC,
-        primary_kv_view=region.create_kv_memoryview(),
+        parent_ctx=_parent_ctx(region.create_kv_memoryview(), lock),
         tier_type="example",
     )
     manager = TieringOffloadingManager(
-        primary_tier=primary, secondary_tiers=[secondary]
+        lock=lock, primary_tier=primary, secondary_tiers=[secondary]
     )
     states = []
     for p in range(num_plans):
