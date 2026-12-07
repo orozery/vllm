@@ -699,6 +699,110 @@ def test_large_batch_maps_two_remote_regions() -> None:
     assert [len(x["local_ids"]) for x in agent.xfers] == [32, 1, 32]
 
 
+def test_row_structured_remote_region() -> None:
+    agent = FakeAgent()
+    device = np.arange(4 * 8, dtype=np.uint8)
+    host = np.zeros(4 * 8, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    regions = [
+        _local(device, count=4),
+        NixlRegion(
+            base=PEER_A_BASE,
+            stride=8,
+            entry_size=8,
+            count=4,
+            mem_type="DRAM",
+            peer="peer",
+            remote_base=host.ctypes.data,
+            row_stride=16,
+            entries_per_row=2,
+        ),
+    ]
+    engine = _engine(agent, regions, device_to_cpu=True)
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(
+        _batch(
+            [device.ctypes.data + i * 8 for i in range(4)],
+            [PEER_A_BASE + i * 8 for i in range(4)],
+            [8] * 4,
+        ),
+        4,
+    )
+    stream.synchronize()
+
+    np.testing.assert_array_equal(host, device)
+    assert agent.xfers[0]["remote_ids"] == [0, 1, 2, 3]
+
+
+def test_row_structured_region_vector_path() -> None:
+    agent = FakeAgent()
+    count, per_row, row_stride = 66, 2, 16
+    device = np.arange(count * 8, dtype=np.uint8)
+    host = np.zeros(count * 8, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    regions = [
+        _local(device, count=count),
+        NixlRegion(
+            base=PEER_A_BASE,
+            stride=8,
+            entry_size=8,
+            count=count,
+            mem_type="DRAM",
+            peer="peer",
+            remote_base=host.ctypes.data,
+            row_stride=row_stride,
+            entries_per_row=per_row,
+        ),
+    ]
+    engine = _engine(agent, regions, device_to_cpu=True, max_descriptors=64)
+    remote = [
+        PEER_A_BASE + row * row_stride + entry * 8
+        for row in range(count // per_row)
+        for entry in range(per_row)
+    ]
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(
+        _batch(
+            [device.ctypes.data + i * 8 for i in range(count)],
+            remote,
+            [8] * count,
+        ),
+        count,
+    )
+    stream.synchronize()
+
+    np.testing.assert_array_equal(host, device)
+    assert [len(x["remote_ids"]) for x in agent.xfers] == [64, 2]
+
+
+def test_invalid_row_region_is_rejected() -> None:
+    agent = FakeAgent()
+    host = np.zeros(8, dtype=np.uint8)
+    with pytest.raises(ValueError, match="row-structured"):
+        _engine(
+            agent,
+            [
+                _local(host),
+                NixlRegion(
+                    base=PEER_A_BASE,
+                    stride=8,
+                    entry_size=8,
+                    count=5,
+                    mem_type="DRAM",
+                    peer="peer",
+                    remote_base=host.ctypes.data,
+                    row_stride=16,
+                    entries_per_row=2,
+                ),
+            ],
+            device_to_cpu=True,
+        )
+
+
 def test_zero_ops_completes_immediately() -> None:
     agent = FakeAgent()
     device = np.zeros(8, dtype=np.uint8)
@@ -715,5 +819,12 @@ def test_zero_ops_completes_immediately() -> None:
     assert stream.elapsed_seconds() == 0.0
 
 
-def test_factory_registers_nixl() -> None:
-    assert CopyEngineFactory.get_engine("nixl") is NixlCopyEngine
+def test_nixl_is_selected_through_its_remote_backend() -> None:
+    from vllm.v1.kv_offload.cpu.remote.base import RemoteBackendFactory
+    from vllm.v1.kv_offload.cpu.remote.nixl import NixlRemoteBackend
+
+    backend = RemoteBackendFactory.create("nixl", engine_id="test")
+    assert isinstance(backend, NixlRemoteBackend)
+    # Only the backend is a selectable mechanism; the engine is its internals.
+    with pytest.raises(ValueError, match="Unknown copy mechanism"):
+        CopyEngineFactory.get_engine("nixl")

@@ -52,6 +52,7 @@ Example out-of-tree tier configuration:
 }
 """
 
+import pickle
 import threading
 from collections.abc import Mapping
 from typing import Any
@@ -66,9 +67,11 @@ from vllm.v1.kv_offload.base import (
     OffloadingHistogramMetadata,
     OffloadingManager,
     OffloadingMetricMetadata,
+    WorkerContext,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
+from vllm.v1.kv_offload.cpu.remote.base import RemoteBackendFactory, RemoteGeometry
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
@@ -425,6 +428,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         # the Ray and multiprocessing paths), so it names a per-replica offload
         # region.
         self._engine_id = config.engine_id
+        # Owns the remote transport, including the head node's export.
+        self._remote_backend: Any | None = None
 
     @override
     def get_manager(self) -> OffloadingManager:
@@ -605,9 +610,14 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         return super()._num_kv_copies() // self.config.canonical_kv_replicas
 
     @override
-    def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
-        if self.secondary_tier_configs and self.config.parallel.world_size > 1:
-            _reject_workers_across_nodes()
+    def create_worker(
+        self, kv_caches: CanonicalKVCaches, context: WorkerContext | None = None
+    ) -> CPUOffloadingWorker:
+        if context is not None and context.spans_nodes:
+            return self._create_spanning_worker(kv_caches, context)
+        return self._create_local_worker(kv_caches)
+
+    def _create_local_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
         runtime = get_device_runtime()
         worker_index = self.config.parallel.rank
         rank = (
@@ -646,6 +656,109 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             target.cleanup()
             raise
 
+    def _create_spanning_worker(
+        self, kv_caches: CanonicalKVCaches, context: WorkerContext
+    ) -> CPUOffloadingWorker:
+        self._require_spanning_supported(context)
+        backend = RemoteBackendFactory.create(
+            str(self.extra_config.get("remote_backend", "nixl")),
+            engine_id=self._engine_id,
+        )
+        backend.validate()
+        self._remote_backend = backend
+        geometry = RemoteGeometry(
+            slot_bytes=self.cpu_page_size_per_worker,
+            row_stride=self.kv_bytes_per_chunk,
+            num_chunks=self.num_chunks,
+            blocks_per_chunk=self.blocks_per_chunk,
+        )
+        rank = self.config.parallel.rank
+        head = context.on_head_node[rank]
+        target: Any | None = None
+        blob: bytes | None = None
+        if head:
+            runtime = get_device_runtime()
+            region = SharedOffloadRegion(
+                engine_id=self._engine_id,
+                num_chunks=self.num_chunks,
+                rank=rank,
+                kv_bytes_per_chunk=self.kv_bytes_per_chunk,
+                cpu_page_size=self.cpu_page_size_per_worker,
+                num_segments=REGION_SEGMENTS,
+                populate=True,
+                registrar=runtime,
+            )
+            target = LocalRegionTarget(
+                kv_caches=kv_caches,
+                blocks_per_chunk=self.blocks_per_chunk,
+                num_cpu_chunks=self.num_chunks,
+                mmap_region=region,
+                canonical_layout=False,
+                defer_host_setup=False,
+                runtime=runtime,
+                whole_region=rank == 0,
+            )
+            if rank == 0:
+                blob = backend.export(region, geometry)
+        try:
+            infos = self._exchange_payloads(context, geometry, blob)
+            if not head:
+                head_blob = infos[0]["blob"]
+                if head_blob is None:
+                    raise RuntimeError("the head node did not export its region")
+                target = backend.create_target(kv_caches, geometry, rank, head_blob)
+            assert target is not None
+            return CPUOffloadingWorker(target=target)
+        except Exception:
+            if target is not None:
+                target.cleanup()
+            raise
+
+    def _require_spanning_supported(self, context: WorkerContext) -> None:
+        parallel = self.config.parallel
+        if context.sleep_mode:
+            raise NotImplementedError(
+                "cross-node CPU offloading is not supported with sleep mode"
+            )
+        if parallel.data_parallel_size > 1:
+            raise NotImplementedError(
+                "cross-node CPU offloading is not supported with data parallelism"
+            )
+        if parallel.pp_size > 1 or parallel.pcp_size > 1:
+            raise NotImplementedError(
+                "cross-node CPU offloading is not supported with pipeline or "
+                "prefill context parallelism"
+            )
+        if self.replicated_layout or self.config.canonical_layout:
+            raise NotImplementedError(
+                "cross-node CPU offloading supports the direct layout only"
+            )
+        if self.async_init:
+            raise NotImplementedError(
+                "cross-node CPU offloading requires async_init=false"
+            )
+        for tier_config in self.secondary_tier_configs:
+            if tier_config.get("type") == "kvcr":
+                raise NotImplementedError(
+                    "the kvcr tier is not supported on cross-node engines"
+                )
+
+    def _exchange_payloads(
+        self, context: WorkerContext, geometry: RemoteGeometry, blob: bytes | None
+    ) -> list[dict[str, Any]]:
+        payload = pickle.dumps(
+            {"geometry": geometry, "blob": blob},
+            protocol=pickle.HIGHEST_PROTOCOL,
+        )
+        infos = [pickle.loads(item) for item in context.exchange(payload)]
+        for info in infos:
+            if info["geometry"] != geometry:
+                raise ValueError(
+                    "cross-node CPU offload workers disagree on the region "
+                    "geometry; every rank must have the same KV layout"
+                )
+        return infos
+
     def _validate_canonical_refs(self, kv_caches: CanonicalKVCaches) -> None:
         """Require a mapping on every ref and record layer portability.
 
@@ -682,32 +795,4 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         logger.info(
             "Canonical KV layout enabled (all_layers_portable=%s)",
             self.all_layers_portable,
-        )
-
-
-def _reject_workers_across_nodes() -> None:
-    """Reject secondary tiers on an engine whose workers span nodes.
-
-    Secondary tiers run in the engine core and read only its node's CPU
-    region, which lacks the slots of workers on other nodes (#54415). An
-    engine's workers form a grid of TP, PP and PCP groups, so they share one
-    node if every such group does. Collective over each group.
-    """
-    from vllm.distributed.parallel_state import (
-        get_pcp_group,
-        get_pp_group,
-        get_tp_group,
-        in_the_same_node_as,
-    )
-
-    # Every rank must join every collective before any of them raises.
-    spans = [
-        group.world_size > 1
-        and not all(in_the_same_node_as(group.cpu_group, source_rank=0))
-        for group in (get_tp_group(), get_pp_group(), get_pcp_group())
-    ]
-    if any(spans):
-        raise NotImplementedError(
-            "TieringOffloadingSpec secondary tiers are not supported on "
-            "engines whose workers span several nodes."
         )

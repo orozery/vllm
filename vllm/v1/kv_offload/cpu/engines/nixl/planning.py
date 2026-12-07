@@ -72,6 +72,13 @@ class RegionIndex:
         for region in regions:
             if region.count <= 0 or region.entry_size <= 0 or region.stride <= 0:
                 raise ValueError("region must have a positive size, stride and count")
+            if region.row_stride is not None and (
+                region.row_stride <= 0
+                or region.entries_per_row <= 0
+                or region.count % region.entries_per_row
+                or region.row_stride % region.entry_size
+            ):
+                raise ValueError("invalid row-structured region")
             (local if region.peer is None else remote).append(region)
             if region.peer is not None and region.remote_base is None:
                 raise ValueError(f"remote region for {region.peer!r} needs remote_base")
@@ -80,20 +87,39 @@ class RegionIndex:
         for side in (local, remote):
             side.sort(key=lambda r: r.base)
             for previous, following in zip(side, side[1:]):
-                end = previous.base + (previous.count - 1) * previous.stride
-                if end + previous.entry_size > following.base:
+                if (previous.row_stride is None) != (following.row_stride is None):
+                    raise ValueError("mixed contiguous and row-structured regions")
+                if previous.row_stride is not None:
+                    if previous.row_stride != following.row_stride:
+                        raise ValueError("row regions disagree on row_stride")
+                    previous_end = (
+                        previous.base + previous.entries_per_row * previous.entry_size
+                    )
+                    following_end = (
+                        following.base
+                        + following.entries_per_row * following.entry_size
+                    )
+                    overlaps = max(previous.base, following.base) < min(
+                        previous_end, following_end
+                    )
+                else:
+                    previous_end = (
+                        previous.base + (previous.count - 1) * previous.stride
+                    )
+                    overlaps = previous_end + previous.entry_size > following.base
+                if overlaps:
                     raise ValueError("region ranges overlap")
         return local, remote
 
     @staticmethod
-    def _region_arrays(
-        regions: list[NixlRegion],
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    def _region_arrays(regions: list[NixlRegion]) -> tuple[np.ndarray, ...]:
         return (
             np.array([r.base for r in regions], dtype=np.uint64),
             np.array([r.stride for r in regions], dtype=np.uint64),
             np.array([r.entry_size for r in regions], dtype=np.uint64),
             np.array([r.count for r in regions], dtype=np.int64),
+            np.array([r.row_stride or 0 for r in regions], dtype=np.uint64),
+            np.array([r.entries_per_row for r in regions], dtype=np.int64),
         )
 
     def _prep(self, regions: list[NixlRegion], *, local: bool) -> list[_PreppedRegion]:
@@ -101,10 +127,22 @@ class RegionIndex:
         for region in regions:
             base = region.base if local else region.remote_base
             assert base is not None
-            descs = [
-                (base + i * region.stride, region.entry_size, region.device_id)
-                for i in range(region.count)
-            ]
+            if region.row_stride is not None:
+                rows = region.count // region.entries_per_row
+                descs = [
+                    (
+                        base + row * region.row_stride + entry * region.entry_size,
+                        region.entry_size,
+                        region.device_id,
+                    )
+                    for row in range(rows)
+                    for entry in range(region.entries_per_row)
+                ]
+            else:
+                descs = [
+                    (base + i * region.stride, region.entry_size, region.device_id)
+                    for i in range(region.count)
+                ]
             with self._agent.lock:
                 xfer = self._agent.agent.get_xfer_descs(descs, region.mem_type)
                 handle = self._agent.agent.prep_xfer_dlist(
@@ -202,6 +240,13 @@ class RegionIndex:
             delta = address - region.base
             if delta < 0 or size != region.entry_size:
                 continue
+            if region.row_stride is not None:
+                rows = region.count // region.entries_per_row
+                row, rem = divmod(delta, region.row_stride)
+                entry, off = divmod(rem, region.entry_size)
+                if row < rows and entry < region.entries_per_row and off == 0:
+                    return index, row * region.entries_per_row + entry
+                continue
             entry_id, remainder = divmod(delta, region.stride)
             if remainder == 0 and entry_id < region.count:
                 return index, entry_id
@@ -245,12 +290,12 @@ class RegionIndex:
 
     @staticmethod
     def _entries(
-        arrays: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+        arrays: tuple[np.ndarray, ...],
         addresses: np.ndarray,
         sizes: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Map each address to its region index and entry id."""
-        bases, strides, entry_sizes, counts = arrays
+        bases, strides, entry_sizes, counts, row_strides, per_rows = arrays
         # Keep the sum in uint64: uint64 + int64 would promote to float64 and
         # lose address precision above 2**53.
         sizes = sizes.astype(np.uint64, copy=False)
@@ -261,13 +306,32 @@ class RegionIndex:
             if not unassigned.any():
                 break
             base = int(bases[index])
+            entry_size = int(entry_sizes[index])
+            count = int(counts[index])
+            row_stride = int(row_strides[index])
+            per_row = int(per_rows[index])
+            if row_stride:
+                rows = count // per_row
+                matches = unassigned & (sizes == entry_size) & (addresses >= base)
+                if not matches.any():
+                    continue
+                delta = np.where(matches, addresses - base, 0)
+                row = delta // row_stride
+                rem = delta % row_stride
+                entry = rem // entry_size
+                aligned = (
+                    matches & (rem % entry_size == 0) & (row < rows) & (entry < per_row)
+                )
+                indices[aligned] = index
+                ids[aligned] = (row * per_row + entry)[aligned]
+                continue
             stride = int(strides[index])
-            end = base + (int(counts[index]) - 1) * stride + int(entry_sizes[index])
+            end = base + (count - 1) * stride + entry_size
             matches = (
                 unassigned
                 & (addresses >= base)
                 & (addresses + sizes <= end)
-                & (sizes == entry_sizes[index])
+                & (sizes == entry_size)
             )
             if not matches.any():
                 continue

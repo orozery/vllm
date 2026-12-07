@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import defaultdict
 from dataclasses import replace
+from typing import Any
 
 import torch
 
@@ -17,6 +18,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
 )
+from vllm.distributed.parallel_state import (
+    get_inner_dp_world_group,
+    get_world_group,
+    in_the_same_node_as,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -31,6 +37,7 @@ from vllm.v1.kv_offload.base import (
     LoadStoreSpec,
     OffloadingSpec,
     OffloadingWorker,
+    WorkerContext,
 )
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
@@ -73,8 +80,58 @@ class OffloadingConnectorWorker:
 
     def _init_worker(self, kv_caches: CanonicalKVCaches) -> None:
         self._kv_caches = kv_caches
-        self.worker = self.spec.get_worker(kv_caches)
+        self.worker = self.spec.get_worker(kv_caches, self._worker_context())
         self.worker.start_deferred_setup()
+
+    @staticmethod
+    def _no_exchange(payload: bytes) -> list[bytes]:
+        raise NotImplementedError(
+            "the offloading connector could not build an exchange over this "
+            "engine's ranks"
+        )
+
+    def _worker_context(self) -> WorkerContext:
+        """Placement and a collective exchange over the engine's own ranks."""
+        parallel = self.vllm_config.parallel_config
+        sleep_mode = self.vllm_config.model_config.enable_sleep_mode
+        if not torch.distributed.is_initialized():
+            return WorkerContext(
+                on_head_node=tuple(True for _ in range(parallel.world_size)),
+                exchange=self._no_exchange,
+                sleep_mode=sleep_mode,
+            )
+        try:
+            group = get_inner_dp_world_group()
+        except AssertionError:
+            group = get_world_group()
+        if group.world_size != parallel.world_size:
+            # Single-node data parallelism keeps the zero-copy path; anything
+            # that might span nodes needs the replica's own rank set.
+            if parallel.nnodes > 1 or parallel.data_parallel_size > 1:
+                raise NotImplementedError(
+                    "cross-node offloading cannot isolate this engine's ranks "
+                    "from other data-parallel replicas"
+                )
+            return WorkerContext(
+                on_head_node=tuple(True for _ in range(parallel.world_size)),
+                exchange=self._no_exchange,
+                sleep_mode=sleep_mode,
+            )
+
+        on_head = tuple(
+            bool(same) for same in in_the_same_node_as(group.cpu_group, source_rank=0)
+        )
+
+        def exchange(payload: bytes) -> list[bytes]:
+            gathered: list[Any] = [None] * group.world_size
+            torch.distributed.all_gather_object(
+                gathered, payload, group=group.cpu_group
+            )
+            return [bytes(item) for item in gathered]
+
+        return WorkerContext(
+            on_head_node=on_head, exchange=exchange, sleep_mode=sleep_mode
+        )
 
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         kv_cache_config = self.kv_cache_config

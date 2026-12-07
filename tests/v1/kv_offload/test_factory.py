@@ -76,7 +76,9 @@ class SingleArgExternalOffloadingSpec(OffloadingSpec):
     def get_manager(self) -> OffloadingManager:
         raise NotImplementedError
 
-    def get_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
+    def get_worker(
+        self, kv_caches: CanonicalKVCaches, context=None
+    ) -> OffloadingWorker:
         raise NotImplementedError
 
 
@@ -998,65 +1000,86 @@ def test_build_metric_definitions_retention_gauges():
 
 
 @pytest.mark.parametrize(
-    ("secondary_tiers", "spanning_group", "rejected"),
+    ("spec_kwargs", "extra_config", "match"),
     [
-        ([], "tp", False),
-        ([{"type": "example"}], None, False),
-        ([{"type": "example"}], "tp", True),
-        ([{"type": "example"}], "pp", True),
-        ([{"type": "example"}], "pcp", True),
+        (
+            {"world_size": 4, "tp_size": 4, "pp_size": 2},
+            None,
+            "pipeline or prefill",
+        ),
+        (
+            {"world_size": 4, "tp_size": 4, "canonical_layout": True},
+            None,
+            "direct layout",
+        ),
+        (
+            {"world_size": 4, "tp_size": 4},
+            {"secondary_tiers": [{"type": "kvcr"}]},
+            "kvcr",
+        ),
+        ({"world_size": 4, "tp_size": 4}, {"async_init": True}, "async_init"),
     ],
 )
-def test_tiering_spec_rejects_secondary_tiers_across_nodes(
-    monkeypatch, secondary_tiers, spanning_group, rejected
+def test_tiering_spec_rejects_unsupported_spanning_engines(
+    spec_kwargs, extra_config, match
 ):
-    import vllm.distributed.parallel_state as parallel_state
-    import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
+    from vllm.v1.kv_offload.base import WorkerContext
+
+    spec = _create_spec(
+        spec_name="TieringOffloadingSpec",
+        worker_kv_bytes_per_block=4096,
+        rank=1,
+        extra_config=extra_config,
+        **spec_kwargs,
+    )
+    assert isinstance(spec, TieringOffloadingSpec)
+    context = WorkerContext(
+        on_head_node=(True, True, False, False),
+        exchange=lambda _payload: [b"", b"", b"", b""],
+    )
+    with pytest.raises(NotImplementedError, match=match):
+        spec.create_worker(MagicMock(), context)
+
+
+def test_tiering_spec_rejects_spanning_with_sleep_mode():
+    from vllm.v1.kv_offload.base import WorkerContext
 
     spec = _create_spec(
         spec_name="TieringOffloadingSpec",
         worker_kv_bytes_per_block=4096,
         rank=1,
         world_size=4,
-        tp_size=2,
-        pp_size=2,
-        extra_config={"secondary_tiers": secondary_tiers},
+        tp_size=4,
     )
-    assert isinstance(spec, TieringOffloadingSpec)
+    context = WorkerContext(
+        on_head_node=(True, True, False, False),
+        exchange=lambda _payload: [b"", b"", b"", b""],
+        sleep_mode=True,
+    )
+    with pytest.raises(NotImplementedError, match="sleep mode"):
+        spec.create_worker(MagicMock(), context)
 
-    groups = {
-        name: MagicMock(world_size=2, cpu_group=name) for name in ("tp", "pp", "pcp")
-    }
-    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: groups["tp"])
-    monkeypatch.setattr(parallel_state, "get_pp_group", lambda: groups["pp"])
-    monkeypatch.setattr(parallel_state, "get_pcp_group", lambda: groups["pcp"])
-    queried: list[str] = []
 
-    def same_node_as(group, source_rank):
-        queried.append(group)
-        return [True, group != spanning_group]
+def test_tiering_spec_local_context_uses_the_local_worker(monkeypatch):
+    import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
+    from vllm.v1.kv_offload.base import WorkerContext
 
-    monkeypatch.setattr(parallel_state, "in_the_same_node_as", same_node_as)
-    region_ctor = MagicMock()
-    worker_ctor = MagicMock()
-    target_ctor = MagicMock()
-    monkeypatch.setattr(tiering_spec_module, "SharedOffloadRegion", region_ctor)
-    monkeypatch.setattr(tiering_spec_module, "CPUOffloadingWorker", worker_ctor)
-    monkeypatch.setattr(tiering_spec_module, "LocalRegionTarget", target_ctor)
+    spec = _create_spec(
+        spec_name="TieringOffloadingSpec",
+        worker_kv_bytes_per_block=4096,
+        rank=0,
+        world_size=2,
+        tp_size=2,
+    )
+    region = MagicMock()
+    target = MagicMock()
+    worker = MagicMock()
+    monkeypatch.setattr(tiering_spec_module, "SharedOffloadRegion", lambda **_: region)
+    monkeypatch.setattr(tiering_spec_module, "LocalRegionTarget", lambda **_: target)
+    monkeypatch.setattr(tiering_spec_module, "CPUOffloadingWorker", lambda **_: worker)
+    context = WorkerContext(
+        on_head_node=(True, True),
+        exchange=lambda _payload: [b"", b""],
+    )
 
-    if rejected:
-        with pytest.raises(NotImplementedError, match="span several nodes"):
-            spec.create_worker(MagicMock())
-        # Rejected before any CPU memory is allocated.
-        region_ctor.assert_not_called()
-        worker_ctor.assert_not_called()
-        target_ctor.assert_not_called()
-    else:
-        spec.create_worker(MagicMock())
-        region_ctor.assert_called_once()
-        worker_ctor.assert_called_once()
-        target_ctor.assert_called_once()
-    # Without secondary tiers each node's region serves its own workers. With
-    # them every group is queried, even after one spans nodes, since each
-    # query is a collective that the group's other ranks also join.
-    assert sorted(queried) == (["pcp", "pp", "tp"] if secondary_tiers else [])
+    assert spec.create_worker(MagicMock(), context) is worker

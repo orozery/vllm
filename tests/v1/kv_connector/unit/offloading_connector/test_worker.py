@@ -200,7 +200,9 @@ class BareExternalOffloadingSpec(OffloadingSpec):
     def get_manager(self) -> OffloadingManager:
         raise NotImplementedError
 
-    def get_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
+    def get_worker(
+        self, kv_caches: CanonicalKVCaches, context=None
+    ) -> OffloadingWorker:
         raise NotImplementedError
 
 

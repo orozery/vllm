@@ -19,11 +19,14 @@ class ComputeFence(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class NixlRegion:
-    """A contiguous list of same-sized entries in one address space.
+    """A list of same-sized entries in one address space.
 
-    Entry i starts at `base + i * stride`. For a remote region, `peer` names the
-    remote agent and `remote_base` is the region's address on that peer; the
-    transfer addresses the peer at `remote_base + i * stride`.
+    Entry i of a contiguous region starts at `base + i * stride`. A
+    row-structured region (a worker's CPU slot) puts entry j of row r at
+    `base + r * row_stride + j * entry_size`, with `entries_per_row` entries
+    per row and `count // entries_per_row` rows. For a remote region, `peer`
+    names the remote agent and `remote_base` is the region's address on that
+    peer.
     """
 
     base: int
@@ -34,6 +37,8 @@ class NixlRegion:
     device_id: int = 0
     peer: str | None = None
     remote_base: int | None = None
+    row_stride: int | None = None
+    entries_per_row: int = 0
 
 
 @dataclass(frozen=True, slots=True)

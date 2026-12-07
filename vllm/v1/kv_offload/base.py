@@ -3,7 +3,7 @@
 """Core abstractions for KV cache offloading in vLLM v1."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields
 from enum import Enum, auto
@@ -809,6 +809,27 @@ class OffloadingWorker(ABC):
         return
 
 
+@dataclass(frozen=True, slots=True)
+class WorkerContext:
+    """Worker placement and a collective exchange, supplied by the adapter.
+
+    `on_head_node[r]` is True when engine rank r runs on the head node (rank
+    0's node). `exchange` all-gathers one payload per engine rank, in rank
+    order; it is a collective, so every rank must call it the same number of
+    times.
+    """
+
+    on_head_node: tuple[bool, ...]
+    exchange: Callable[[bytes], list[bytes]]
+    # Sleep mode frees and remaps device memory across sleep/wake; a remote
+    # transport's registrations would go stale.
+    sleep_mode: bool = False
+
+    @property
+    def spans_nodes(self) -> bool:
+        return not all(self.on_head_node)
+
+
 class OffloadingSpec(ABC):
     """Spec for an offloading connector"""
 
@@ -881,11 +902,16 @@ class OffloadingSpec(ABC):
         pass
 
     @abstractmethod
-    def get_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
+    def get_worker(
+        self, kv_caches: CanonicalKVCaches, context: WorkerContext | None = None
+    ) -> OffloadingWorker:
         """Get an OffloadingWorker that handles async KV transfers for this spec.
 
         Args:
             kv_caches: Canonicalized KV caches.
+            context: Engine placement and a collective exchange supplied by the
+                connector adapter. None only for single-node callers that do
+                not go through the adapter.
 
         Returns:
             An OffloadingWorker instance for this medium.

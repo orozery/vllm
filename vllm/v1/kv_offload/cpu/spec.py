@@ -16,6 +16,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingMetricMetadata,
     OffloadingSpec,
     OffloadingWorker,
+    WorkerContext,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo, CPUOffloadingMetrics
@@ -285,7 +286,9 @@ class CPUOffloadingSpec(OffloadingSpec):
         parallel = self.config.parallel
         return parallel.rank % parallel.local_world_size, parallel.local_world_size
 
-    def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
+    def create_worker(
+        self, kv_caches: CanonicalKVCaches, context: WorkerContext | None = None
+    ) -> CPUOffloadingWorker:
         runtime = self._runtime
         mmap_region: SharedOffloadRegion | None = None
         prefault_shard: tuple[int, int] | None = None
@@ -343,14 +346,16 @@ class CPUOffloadingSpec(OffloadingSpec):
             raise
 
     @override
-    def get_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
+    def get_worker(
+        self, kv_caches: CanonicalKVCaches, context: WorkerContext | None = None
+    ) -> OffloadingWorker:
         if not self._worker:
             if not self._runtime.capabilities.cpu_offload:
                 raise Exception(
                     "CPU offloading is not supported on this platform "
                     "(no device runtime is registered)"
                 )
-            self._worker = self.create_worker(kv_caches)
+            self._worker = self.create_worker(kv_caches, context)
 
         assert self._worker is not None
         return self._worker
