@@ -17,13 +17,13 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
+from vllm.v1.kv_offload.cpu.rows import TensorRows
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.cpu.targets.local import pin_mmap_region
 from vllm.v1.kv_offload.cpu.worker import (
     SingleDirectionOffloadingHandler,
     _build_copy_plan,
-    _canonical_block_sizes,
     _canonical_page_ids,
-    pin_mmap_region,
 )
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
 
@@ -75,13 +75,6 @@ def test_writer_rotation_matches_is_writer():
     assert mask.tolist() == [mapping.is_writer(int(b)) for b in ids]
 
 
-def test_canonical_block_sizes_take_max_per_tensor():
-    identity = CopyRun(0, 0, 512, 1, 512, 512)
-    small = CanonicalPageMapping(2048, 512, (identity,), 1, 0, False)
-    refs = [[_ref(_nhd_mapping(), 0), _ref(small, 0)], [_ref(small, 1)]]
-    assert _canonical_block_sizes(refs, 2) == [4096, 2048]
-
-
 def _tp2_rank_mapping(rank: int) -> CanonicalPageMapping:
     # 4-token NHD page, 4 total heads of 64B, tp=2: rank holds 2 heads,
     # so K and V each scatter as 4 per-token 128B fragments
@@ -127,7 +120,7 @@ def _canonical_handler(cpu_tensor, mapping, device_to_cpu):
     page = mapping.local_page_size_bytes
     refs = [[CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page, mapping=mapping)]]
     return SingleDirectionOffloadingHandler(
-        cpu_tensors=[cpu_tensor],
+        cpu_rows=[TensorRows.of(cpu_tensor)],
         blocks_per_chunk=1,
         layer_refs_per_group=refs,
         device_to_cpu=device_to_cpu,
