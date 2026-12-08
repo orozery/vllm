@@ -89,6 +89,39 @@ def test_local_endpoint_rows_and_cleanup(iid):
     assert endpoint.cpu_rows == []
 
 
+def test_local_endpoint_whole_region_pins_every_slot(iid, monkeypatch):
+    import vllm.v1.kv_offload.cpu.endpoints.local as local_module
+
+    calls: list[bool] = []
+    monkeypatch.setattr(local_module, "PIN_MEMORY", True)
+    monkeypatch.setattr(
+        local_module,
+        "pin_mmap_region",
+        lambda _region, worker_slot_only=False, **_kwargs: calls.append(
+            worker_slot_only
+        ),
+    )
+    with _region(iid, num_chunks=4) as region:
+        endpoint = LocalCPUEndpoint(
+            kv_caches=CanonicalKVCaches(
+                tensors=[
+                    CanonicalKVCacheTensor(
+                        tensor=torch.zeros(PAGE_SIZE, dtype=torch.int8),
+                        page_size_bytes=PAGE_SIZE,
+                    )
+                ],
+                group_data_refs=[],
+            ),
+            blocks_per_chunk=1,
+            num_cpu_chunks=4,
+            mmap_region=region,
+            whole_region=True,
+            runtime=MagicMock(spec=DeviceRuntime),
+        )
+        assert calls == [False]
+        endpoint.cleanup()
+
+
 @pytest.mark.parametrize("case", ["ready", "pin_fails", "stopped"])
 def test_local_endpoint_deferred_setup(iid, host_register, monkeypatch, case):
     """The endpoint turns ready only after its region is pre-faulted and pinned."""

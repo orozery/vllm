@@ -150,6 +150,7 @@ class LocalCPUEndpoint(CPUEndpoint):
         num_cpu_chunks: int,
         mmap_region: SharedOffloadRegion | None = None,
         canonical_layout: bool = False,
+        whole_region: bool = False,
         defer_host_setup: bool = False,
         prefault_shard: tuple[int, int] | None = None,
         pin_pace: float = 2.0,
@@ -163,7 +164,7 @@ class LocalCPUEndpoint(CPUEndpoint):
         self._layer_refs = kv_caches.group_data_refs
         self._pin_memory = PIN_MEMORY
         self._canonical_layout = canonical_layout
-        self._worker_slot_only = not canonical_layout
+        self._worker_slot_only = not (canonical_layout or whole_region)
         self._defer_host_setup = defer_host_setup and mmap_region is not None
         self._prefault_shard = prefault_shard
         self._pin_pace = pin_pace
@@ -184,7 +185,7 @@ class LocalCPUEndpoint(CPUEndpoint):
                 and self._pin_memory
                 and not self._defer_host_setup
             ):
-                pin_mmap_region(mmap_region, worker_slot_only=not canonical_layout)
+                pin_mmap_region(mmap_region, worker_slot_only=self._worker_slot_only)
             # A deferred region is pinned before is_ready(), or never used.
             self._host_memory_is_pinned = self._pin_memory and (
                 mmap_region is None or mmap_region.is_pinned or self._defer_host_setup
