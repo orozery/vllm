@@ -884,6 +884,7 @@ def test_zero_ops_completes_immediately() -> None:
 
 
 def test_nixl_is_selected_through_its_remote_backend() -> None:
+    from vllm.v1.kv_offload.cpu.engines.factory import CopyEngineFactory
     from vllm.v1.kv_offload.cpu.remote.base import RemoteBackendFactory
     from vllm.v1.kv_offload.cpu.remote.nixl import NixlRemoteBackend
 
