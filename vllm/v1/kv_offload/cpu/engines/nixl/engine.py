@@ -55,8 +55,11 @@ class NixlCopyStream(CopyStream):
     def wait_for(self, previous: CopyStream) -> None:
         # The poster runs jobs one at a time; ordering across engines would be
         # silently dropped, so reject it rather than pretend it is honored.
-        assert isinstance(previous, NixlCopyStream), previous
-        assert previous._engine is self._engine, "wait_for across NIXL engines"
+        if (
+            not isinstance(previous, NixlCopyStream)
+            or previous._engine is not self._engine
+        ):
+            raise RuntimeError("NIXL streams only order within one engine")
 
     def submit(self, batch: CopyBatch, num_ops: int) -> None:
         previous = self._job
@@ -126,6 +129,7 @@ class NixlCopyEngine(CopyEngine):
     ):
         self.config = config
         self.device_to_cpu = device_to_cpu
+        self._owns_index = index is None
         self._index = (
             index
             if index is not None
@@ -153,6 +157,11 @@ class NixlCopyEngine(CopyEngine):
             dst_ptrs=np.empty(num_ops, dtype=np.uint64),
             sizes=np.empty(num_ops, dtype=np.int64),
         )
+
+    def close(self) -> None:
+        self._poster.close()
+        if self._owns_index:
+            self._index.close()
 
     def poll(self, job: _Job) -> bool:
         """Return the job's completion; raise its failure once terminal."""

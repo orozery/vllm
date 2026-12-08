@@ -14,7 +14,6 @@ import numpy as np
 import pytest
 
 from vllm.v1.kv_offload.cpu.engines.base import CopyBatch
-from vllm.v1.kv_offload.cpu.engines.factory import CopyEngineFactory
 from vllm.v1.kv_offload.cpu.engines.nixl import (
     NixlAgent,
     NixlCopyEngine,
@@ -33,6 +32,7 @@ class FakeAgent:
         self.prepped: list[dict] = []
         self.xfers: list[dict] = []
         self.released: list[dict] = []
+        self.released_dlists: list[dict] = []
         self.mem_types: list[str] = []
         self.polls_until_done = 1
         self.fail_check = False
@@ -60,6 +60,9 @@ class FakeAgent:
         handle = {"agent": agent_name, "descs": list(xfer)}
         self.prepped.append(handle)
         return handle
+
+    def release_dlist_handle(self, handle):
+        self.released_dlists.append(handle)
 
     def make_prepped_xfer(
         self, op, local_handle, local_ids, remote_handle, remote_ids, notif_msg=None
@@ -352,7 +355,7 @@ def test_abort_before_posting_skips_the_transfer() -> None:
     agent.block.set()
     first.synchronize()
     with pytest.raises(RuntimeError, match="aborted"):
-        second.done()
+        second.synchronize()
     # The queued job was never posted, and the first job was released.
     assert [x["agent"] for x in agent.xfers] == ["a"]
     assert agent.released == agent.xfers
@@ -889,3 +892,28 @@ def test_nixl_is_selected_through_its_remote_backend() -> None:
     # Only the backend is a selectable mechanism; the engine is its internals.
     with pytest.raises(ValueError, match="Unknown copy mechanism"):
         CopyEngineFactory.get_engine("nixl")
+
+
+def test_close_stops_the_poster_and_releases_prepped_lists() -> None:
+    agent = FakeAgent()
+    device = np.zeros(8, dtype=np.uint8)
+    host = np.zeros(8, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    engine = _engine(
+        agent,
+        [_local(device), _remote(host, "peer", PEER_A_BASE)],
+        device_to_cpu=True,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+    stream.synchronize()
+    thread = engine._poster._thread
+    assert thread is not None
+
+    engine.close()
+    engine.close()
+
+    assert not thread.is_alive()
+    assert len(agent.released_dlists) == 2

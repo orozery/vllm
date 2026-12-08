@@ -72,7 +72,9 @@ class NixlRemoteBackend(RemoteBackend):
 
     def export(self, region: SharedOffloadRegion, geometry: RemoteGeometry) -> bytes:
         agent = self._create_agent(f"{self._engine_id}_head")
-        base = region._base.data_ptr()
+        base_tensor = region._base
+        assert base_tensor is not None
+        base = base_tensor.data_ptr()
         descs = agent.get_reg_descs([(base, region.total_size_bytes, 0, "")], "DRAM")
         agent.register_memory(descs, backends=["UCX"])
         self._head_agent = agent

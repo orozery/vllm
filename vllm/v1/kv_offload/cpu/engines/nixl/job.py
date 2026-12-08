@@ -29,7 +29,6 @@ class JobSnapshot(NamedTuple):
 
     fatal: BaseException | None
     finished: bool
-    handles: list[_Handle]
     post_error: RuntimeError | None
     result: str | None
 
@@ -55,7 +54,6 @@ class _Job:
             return JobSnapshot(
                 self.fatal,
                 self.finished.is_set(),
-                list(self.handles),
                 self.post_error,
                 self.result,
             )
