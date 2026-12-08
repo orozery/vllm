@@ -10,10 +10,11 @@ from unittest.mock import MagicMock, call
 import pytest
 import torch
 
-from tests.v1.kv_offload.cpu.test_canonical_layout import _nhd_mapping, _ref
-from tests.v1.kv_offload.cpu.test_shared_offload_region import (
+from tests.v1.kv_offload.cpu.helpers import (
     PAGE_SIZE,
     _cleanup_file,
+    _nhd_mapping,
+    _ref,
     _region,
 )
 from vllm.v1.kv_offload.base import (
@@ -83,9 +84,9 @@ def test_local_endpoint_rows_and_cleanup(iid):
         assert endpoint.cpu_rows[0].base >= region._base.data_ptr()
 
         endpoint.cleanup()
+        assert region.mmap_obj is None
 
     assert endpoint.cpu_rows == []
-    assert region.mmap_obj is None
 
 
 @pytest.mark.parametrize("case", ["ready", "pin_fails", "stopped"])

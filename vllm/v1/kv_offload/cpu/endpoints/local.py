@@ -68,7 +68,9 @@ def pin_mmap_region(
     """
     registrar = region.registrar
     rank = region.rank
-    base_ptr = region._base.data_ptr()
+    base = region._base
+    assert base is not None
+    base_ptr = base.data_ptr()
     total_size = region.total_size_bytes
     # Chunks end on block-row boundaries, which are page aligned, so neither the
     # driver's page rounding nor any single block transfer straddles two
@@ -152,19 +154,16 @@ class LocalCPUEndpoint(CPUEndpoint):
         prefault_shard: tuple[int, int] | None = None,
         pin_pace: float = 2.0,
         runtime: DeviceRuntime | None = None,
-        whole_region: bool = False,
     ):
         """defer_host_setup leaves pre-faulting and pinning mmap_region to
         start(); prefault_shard is then the share this worker pre-faults first,
-        and pin_pace paces its pinning (see pin_mmap_region). whole_region
-        pre-faults and pins every slot, for the head node's exporter."""
+        and pin_pace paces its pinning (see pin_mmap_region)."""
         self._mmap_region = mmap_region
         self._blocks_per_chunk = blocks_per_chunk
         self._layer_refs = kv_caches.group_data_refs
         self._pin_memory = PIN_MEMORY
         self._canonical_layout = canonical_layout
-        self._whole_region = whole_region
-        self._worker_slot_only = not canonical_layout and not whole_region
+        self._worker_slot_only = not canonical_layout
         self._defer_host_setup = defer_host_setup and mmap_region is not None
         self._prefault_shard = prefault_shard
         self._pin_pace = pin_pace
@@ -182,16 +181,10 @@ class LocalCPUEndpoint(CPUEndpoint):
                 self._ready.set()
             if (
                 mmap_region is not None
-                and self._whole_region
-                and not self._defer_host_setup
-            ):
-                mmap_region.prefault(0, mmap_region.total_size_bytes)
-            if (
-                mmap_region is not None
                 and self._pin_memory
                 and not self._defer_host_setup
             ):
-                pin_mmap_region(mmap_region, worker_slot_only=self._worker_slot_only)
+                pin_mmap_region(mmap_region, worker_slot_only=not canonical_layout)
             # A deferred region is pinned before is_ready(), or never used.
             self._host_memory_is_pinned = self._pin_memory and (
                 mmap_region is None or mmap_region.is_pinned or self._defer_host_setup
@@ -297,12 +290,7 @@ class LocalCPUEndpoint(CPUEndpoint):
         try:
             torch.accelerator.set_device_index(self._device)
             self._runtime.relax_stream_capture()
-            ranges = (
-                [(0, region.total_size_bytes)]
-                if self._whole_region
-                else region.prefault_ranges(self._prefault_shard)
-            )
-            for offset, length in ranges:
+            for offset, length in region.prefault_ranges(self._prefault_shard):
                 for start in range(offset, offset + length, _PREFAULT_STEP_BYTES):
                     if self._setup_stop.is_set():
                         return

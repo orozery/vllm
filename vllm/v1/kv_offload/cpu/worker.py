@@ -3,8 +3,9 @@
 """Platform-independent CPU offloading worker.
 
 Copy planning and transfer queues live here. The rows a transfer addresses and
-the copy mechanisms come from a `CPUEndpoint`; device synchronization and
-pinned host allocation stay behind the endpoint's runtime.
+the copy mechanisms come from a `CPUEndpoint`; device selection stays behind
+the endpoint's runtime, the endpoint owns pinned host allocation, and
+`shutdown()` synchronizes the device once before releasing the endpoint.
 """
 
 from collections import deque
@@ -593,6 +594,7 @@ class SingleDirectionOffloadingHandler(CopyPlanner):
         self._buffer_pool.clear()
         if sync_error is not None:
             raise sync_error
+        self._engine.close()
 
 
 class CPUOffloadingWorker(OffloadingWorker):

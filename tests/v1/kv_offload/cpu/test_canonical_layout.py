@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.kv_offload.cpu.helpers import _nhd_mapping, _ref
 from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalKVCaches,
@@ -26,23 +27,6 @@ from vllm.v1.kv_offload.cpu.worker import (
     _canonical_page_ids,
 )
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
-
-
-def _ref(mapping: CanonicalPageMapping, tensor_idx: int = 0) -> CanonicalKVCacheRef:
-    return CanonicalKVCacheRef(
-        tensor_idx=tensor_idx,
-        page_size_bytes=mapping.local_page_size_bytes,
-        mapping=mapping,
-    )
-
-
-def _nhd_mapping() -> CanonicalPageMapping:
-    # 4-token NHD page at tp=4, rank 2: K and V runs of 4x128B fragments
-    runs = (
-        CopyRun(0, 256, 128, 4, 128, 512),
-        CopyRun(512, 2304, 128, 4, 128, 512),
-    )
-    return CanonicalPageMapping(4096, 1024, runs, 1, 0, True)
 
 
 def test_copy_plan_unrolls_runs():

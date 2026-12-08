@@ -17,6 +17,12 @@ from unittest.mock import MagicMock, call
 import pytest
 
 from tests.utils import core_dumped_bytes
+from tests.v1.kv_offload.cpu.helpers import (
+    PAGE_SIZE,
+    _cleanup_file,
+    _make_region,
+    _region,
+)
 from vllm.utils.system_utils import get_mp_context
 from vllm.v1.kv_offload.cpu import shared_offload_region as region_module
 from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
@@ -25,9 +31,6 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
     SharedOffloadRegion,
     _wait_for_file_size,
 )
-
-PAGE_SIZE = mmap.PAGESIZE
-
 
 # ---------------------------------------------------------------------------
 # Helpers / fixtures
@@ -40,37 +43,6 @@ def _set_spawn_method(monkeypatch):
     # multiprocessing start method to 'spawn' with a warning. Set it explicitly
     # here so the override is a no-op and the warning is suppressed.
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-
-
-def _make_region(
-    engine_id: str,
-    num_chunks: int = 4,
-    cpu_page_size: int = PAGE_SIZE,
-    num_workers: int = 1,
-    rank: int = 0,
-    barrier=None,
-    populate_shard: tuple[int, int] | None = None,
-    populate: bool = True,
-    mmap_path: str | None = None,
-) -> SharedOffloadRegion:
-    assert cpu_page_size % PAGE_SIZE == 0
-    return SharedOffloadRegion(
-        engine_id=engine_id,
-        num_chunks=num_chunks,
-        rank=rank,
-        kv_bytes_per_chunk=num_workers * cpu_page_size,
-        cpu_page_size=cpu_page_size,
-        barrier=barrier,
-        populate_shard=populate_shard,
-        populate=populate,
-        mmap_path=mmap_path,
-    )
-
-
-def _cleanup_file(path: str) -> None:
-    """Best-effort file removal for test teardown."""
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(path)
 
 
 def _page_residency(mmap_obj: mmap.mmap, length: int) -> list[bool]:
@@ -94,17 +66,6 @@ def _page_residency(mmap_obj: mmap.mmap, length: int) -> list[bool]:
     if result != 0:
         raise OSError(ctypes.get_errno())
     return [bool(value & 1) for value in vector]
-
-
-@contextlib.contextmanager
-def _region(engine_id: str, **kwargs):
-    """Context manager: create one region, clean up on exit."""
-    r = _make_region(engine_id, **kwargs)
-    try:
-        yield r
-    finally:
-        r.cleanup()
-        _cleanup_file(r.mmap_path)
 
 
 @contextlib.contextmanager

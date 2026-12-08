@@ -449,14 +449,14 @@ def test_tiering_spec_create_worker_uses_single_slot_for_replicated_layout(monke
         return region
 
     endpoint = MagicMock()
-    target_calls: list[dict[str, Any]] = []
+    endpoint_calls: list[dict[str, Any]] = []
 
     def fake_worker_ctor(**kwargs):
         worker_calls.append(kwargs)
         return MagicMock()
 
     def fake_endpoint_ctor(**kwargs):
-        target_calls.append(kwargs)
+        endpoint_calls.append(kwargs)
         return endpoint
 
     monkeypatch.setattr(tiering_spec_module, "SharedOffloadRegion", fake_region_ctor)
@@ -471,7 +471,7 @@ def test_tiering_spec_create_worker_uses_single_slot_for_replicated_layout(monke
     # Workers share the slot, so each pre-faults only its share of the region.
     assert region_calls[0]["populate_shard"] == (1, 2)
     assert region_calls[0]["kv_bytes_per_chunk"] == worker_kv_bytes_per_block
-    assert target_calls[0]["mmap_region"] is region
+    assert endpoint_calls[0]["mmap_region"] is region
     assert worker_calls[0]["endpoint"] is endpoint
 
 
@@ -680,14 +680,14 @@ def test_cpu_spec_create_worker_uses_mmap_on_cuda(monkeypatch):
         return region
 
     endpoint = MagicMock()
-    target_calls: list[dict[str, Any]] = []
+    endpoint_calls: list[dict[str, Any]] = []
 
     def fake_worker_ctor(**kwargs):
         worker_calls.append(kwargs)
         return MagicMock()
 
     def fake_endpoint_ctor(**kwargs):
-        target_calls.append(kwargs)
+        endpoint_calls.append(kwargs)
         return endpoint
 
     monkeypatch.setattr(cpu_spec_module, "SharedOffloadRegion", fake_region_ctor)
@@ -704,7 +704,7 @@ def test_cpu_spec_create_worker_uses_mmap_on_cuda(monkeypatch):
     assert region_calls[0]["engine_id"] == "test-engine_0"
     assert region_calls[0]["rank"] == 0
     assert region_calls[0]["kv_bytes_per_chunk"] == worker_kv_bytes_per_block
-    assert target_calls[0]["mmap_region"] is region
+    assert endpoint_calls[0]["mmap_region"] is region
     assert worker_calls[0]["endpoint"] is endpoint
 
 
@@ -723,14 +723,14 @@ def test_cpu_spec_create_worker_uses_tensor_path_without_shared_region(monkeypat
         return MagicMock()
 
     endpoint = MagicMock()
-    target_calls: list[dict[str, Any]] = []
+    endpoint_calls: list[dict[str, Any]] = []
 
     def fake_worker_ctor(**kwargs):
         worker_calls.append(kwargs)
         return MagicMock()
 
     def fake_endpoint_ctor(**kwargs):
-        target_calls.append(kwargs)
+        endpoint_calls.append(kwargs)
         return endpoint
 
     monkeypatch.setattr(cpu_spec_module, "SharedOffloadRegion", fake_region_ctor)
@@ -741,7 +741,7 @@ def test_cpu_spec_create_worker_uses_tensor_path_without_shared_region(monkeypat
 
     # ROCm and non-CUDA-alike platforms use the per-rank pinned-tensor path.
     assert region_calls == []
-    assert target_calls[0]["mmap_region"] is None
+    assert endpoint_calls[0]["mmap_region"] is None
     assert worker_calls[0]["endpoint"] is endpoint
 
 
@@ -759,10 +759,10 @@ def test_cpu_spec_create_worker_skips_mmap_for_empty_cache(monkeypatch):
     worker_calls: list[dict[str, Any]] = []
 
     endpoint = MagicMock()
-    target_calls: list[dict[str, Any]] = []
+    endpoint_calls: list[dict[str, Any]] = []
 
     def fake_endpoint_ctor(**kwargs):
-        target_calls.append(kwargs)
+        endpoint_calls.append(kwargs)
         return endpoint
 
     monkeypatch.setattr(
@@ -780,7 +780,7 @@ def test_cpu_spec_create_worker_skips_mmap_for_empty_cache(monkeypatch):
     spec.create_worker(MagicMock())
 
     assert region_calls == []
-    assert target_calls[0]["mmap_region"] is None
+    assert endpoint_calls[0]["mmap_region"] is None
     assert worker_calls[0]["endpoint"] is endpoint
 
 
