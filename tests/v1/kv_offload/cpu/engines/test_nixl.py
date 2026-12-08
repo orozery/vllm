@@ -321,6 +321,66 @@ def test_abort_finalizes_a_stream_whose_submit_raised() -> None:
         later.done()
 
 
+def test_abort_before_posting_skips_the_transfer() -> None:
+    agent = FakeAgent()
+    agent.block = threading.Event()
+    device = np.arange(16, dtype=np.uint8)
+    host_a = np.zeros(8, dtype=np.uint8)
+    host_b = np.zeros(8, dtype=np.uint8)
+    for array in (device, host_a, host_b):
+        agent.register(array)
+    engine = _engine(
+        agent,
+        [
+            _local(device, count=2),
+            _remote(host_a, "a", PEER_A_BASE),
+            _remote(host_b, "b", PEER_B_BASE),
+        ],
+        device_to_cpu=True,
+    )
+    first = engine.new_stream()
+    first.wait_for_compute()
+    first.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+    _wait_until(lambda: len(agent.xfers) == 1)
+
+    second = engine.new_stream()
+    second.wait_for_compute()
+    second.submit(_batch(device.ctypes.data + 8, PEER_B_BASE, 8), 1)
+    second.abort()
+
+    agent.block.set()
+    first.synchronize()
+    with pytest.raises(RuntimeError, match="aborted"):
+        second.done()
+    # The queued job was never posted, and the first job was released.
+    assert [x["agent"] for x in agent.xfers] == ["a"]
+    assert agent.released == agent.xfers
+
+
+def test_abort_in_flight_drains_and_releases() -> None:
+    agent = FakeAgent()
+    agent.block = threading.Event()
+    device = np.zeros(8, dtype=np.uint8)
+    host = np.zeros(8, dtype=np.uint8)
+    agent.register(device)
+    agent.register(host)
+    engine = _engine(
+        agent,
+        [_local(device), _remote(host, "peer", PEER_A_BASE)],
+        device_to_cpu=True,
+    )
+    stream = engine.new_stream()
+    stream.wait_for_compute()
+    stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)
+    _wait_until(lambda: len(agent.xfers) == 1)
+
+    stream.abort()
+    agent.block.set()
+    with pytest.raises(RuntimeError, match="aborted"):
+        stream.done()
+    assert agent.released == agent.xfers
+
+
 def test_compute_fence_timeout_is_fatal() -> None:
     agent = FakeAgent()
     device = np.zeros(8, dtype=np.uint8)
