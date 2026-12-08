@@ -3,8 +3,8 @@
 """Platform-independent CPU offloading worker.
 
 Copy planning and transfer queues live here. The rows a transfer addresses and
-the copy mechanisms come from a `CPUTarget`; device synchronization and
-pinned host allocation stay behind the target's runtime.
+the copy mechanisms come from a `CPUEndpoint`; device synchronization and
+pinned host allocation stay behind the endpoint's runtime.
 """
 
 from collections import deque
@@ -30,7 +30,7 @@ from vllm.v1.kv_offload.cpu.rows import TensorRows
 from vllm.v1.kv_offload.pointer_utils import iter_pointer_groups
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_offload.cpu.targets.base import CPUTarget
+    from vllm.v1.kv_offload.cpu.endpoints.base import CPUEndpoint
 
 logger = init_logger(__name__)
 
@@ -603,12 +603,12 @@ class CPUOffloadingWorker(OffloadingWorker):
     submit_load API.
     """
 
-    def __init__(self, target: "CPUTarget"):
-        self._target = target
-        canonical_layout = target.canonical_layout
-        cpu_rows = target.cpu_rows
-        blocks_per_chunk = target.blocks_per_chunk
-        layer_refs = target.layer_refs_per_group
+    def __init__(self, endpoint: "CPUEndpoint"):
+        self._endpoint = endpoint
+        canonical_layout = endpoint.canonical_layout
+        cpu_rows = endpoint.cpu_rows
+        blocks_per_chunk = endpoint.blocks_per_chunk
+        layer_refs = endpoint.layer_refs_per_group
 
         def make_handler(device_to_cpu: bool) -> SingleDirectionOffloadingHandler:
             return SingleDirectionOffloadingHandler(
@@ -617,7 +617,7 @@ class CPUOffloadingWorker(OffloadingWorker):
                 layer_refs_per_group=layer_refs,
                 device_to_cpu=device_to_cpu,
                 canonical_layout=canonical_layout,
-                engine=target.create_engine(device_to_cpu),
+                engine=endpoint.create_engine(device_to_cpu),
             )
 
         self._store_handler = make_handler(device_to_cpu=True)
@@ -626,10 +626,10 @@ class CPUOffloadingWorker(OffloadingWorker):
         self._expedited_load_handler = make_handler(device_to_cpu=False)
 
     def start_deferred_setup(self) -> None:
-        self._target.start()
+        self._endpoint.start()
 
     def is_ready(self) -> bool:
-        return self._target.is_ready()
+        return self._endpoint.is_ready()
 
     def submit_store(
         self, job_id: int, device_ptrs: DevicePointers, dst_spec: LoadStoreSpec
@@ -664,7 +664,7 @@ class CPUOffloadingWorker(OffloadingWorker):
 
     def shutdown(self) -> None:
         # Host setup must finish before the rows it touches are released.
-        self._target.stop()
+        self._endpoint.stop()
         handler_failed = False
         fatal: Exception | None = None
         try:
@@ -694,11 +694,11 @@ class CPUOffloadingWorker(OffloadingWorker):
                     exc_info=True,
                 )
         if fatal is None:
-            self._target.cleanup()
+            self._endpoint.cleanup()
 
         if fatal is not None:
             # A mechanism that gave up on a transfer may still touch host
-            # memory, so the target stays alive and the error is not
+            # memory, so the endpoint stays alive and the error is not
             # swallowed (see `CopyStream`'s error contract).
             logger.error("CPU offload shutdown could not quiesce a transfer")
             raise fatal

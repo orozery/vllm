@@ -107,7 +107,7 @@ class OffloadingConnectorWorker:
         if group.world_size != parallel.world_size:
             # Single-node data parallelism keeps the zero-copy path; anything
             # that might span nodes needs the replica's own rank set.
-            if parallel.nnodes > 1 or parallel.data_parallel_size > 1:
+            if parallel.nnodes > 1:
                 raise NotImplementedError(
                     "cross-node offloading cannot isolate this engine's ranks "
                     "from other data-parallel replicas"

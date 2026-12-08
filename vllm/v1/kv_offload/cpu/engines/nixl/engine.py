@@ -17,7 +17,6 @@ Ownership:
 
 from __future__ import annotations
 
-import logging
 import time
 
 import numpy as np
@@ -36,8 +35,6 @@ from vllm.v1.kv_offload.cpu.engines.nixl.types import (
     ComputeFence,
     NixlEngineConfig,
 )
-
-logger = logging.getLogger(__name__)
 
 _SYNC_POLL_S = 1e-4
 

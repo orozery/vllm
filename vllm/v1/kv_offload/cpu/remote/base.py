@@ -17,8 +17,8 @@ from dataclasses import dataclass
 from typing import cast
 
 from vllm.v1.kv_offload.base import CanonicalKVCaches
+from vllm.v1.kv_offload.cpu.endpoints.base import CPUEndpoint
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
-from vllm.v1.kv_offload.cpu.targets.base import CPUTarget
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,14 +43,14 @@ class RemoteBackend(ABC):
         """Register the head region and return the blob remotes import."""
 
     @abstractmethod
-    def create_target(
+    def create_endpoint(
         self,
         kv_caches: CanonicalKVCaches,
         geometry: RemoteGeometry,
         rank: int,
         head_blob: bytes,
-    ) -> CPUTarget:
-        """Register this worker's device memory and build its target."""
+    ) -> CPUEndpoint:
+        """Register this worker's device memory and build its endpoint."""
 
 
 class RemoteBackendFactory:

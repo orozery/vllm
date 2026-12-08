@@ -2,12 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Contract for the CPU side of a worker's transfers.
 
-A target owns where one worker's CPU KV rows live, how to copy to and from
+An endpoint owns where one worker's CPU KV rows live, how to copy to and from
 them, and the memory behind them. It also owns the registration of the memory
 it addresses: its host rows here, and the device ranges when the rows
 themselves live elsewhere. It owns the layout the copy plans are built from
 (`blocks_per_chunk` and `layer_refs_per_group`), so the worker never receives a
-second copy of it. The target outlives the engines it creates: the worker shuts
+second copy of it. The endpoint outlives the engines it creates: the worker shuts
 every engine down before `cleanup()`.
 """
 
@@ -18,7 +18,7 @@ from vllm.v1.kv_offload.cpu.engines.base import CopyEngine
 from vllm.v1.kv_offload.cpu.rows import TensorRows
 
 
-class CPUTarget(ABC):
+class CPUEndpoint(ABC):
     """Where one worker's CPU KV rows live and how to copy to and from them."""
 
     @property

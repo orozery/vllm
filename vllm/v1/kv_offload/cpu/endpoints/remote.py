@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """A worker whose CPU rows live in another node's offload region.
 
-This target only holds placement facts. The remote backend that created it owns
+This endpoint only holds placement facts. The remote backend that created it owns
 the transport: the engines it returns address the rows on the head node.
 """
 
@@ -11,12 +11,12 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from vllm.v1.kv_offload.base import CanonicalKVCacheRef
+from vllm.v1.kv_offload.cpu.endpoints.base import CPUEndpoint
 from vllm.v1.kv_offload.cpu.engines.base import CopyEngine
 from vllm.v1.kv_offload.cpu.rows import TensorRows
-from vllm.v1.kv_offload.cpu.targets.base import CPUTarget
 
 
-class RemoteRegionTarget(CPUTarget):
+class RemoteCPUEndpoint(CPUEndpoint):
     """This worker's rows inside the head node's CPU offload region."""
 
     def __init__(

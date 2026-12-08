@@ -52,11 +52,11 @@ Example out-of-tree tier configuration:
 }
 """
 
-import pickle
 import threading
 from collections.abc import Mapping
 from typing import Any
 
+import msgspec
 from typing_extensions import override
 
 from vllm.logger import init_logger
@@ -70,14 +70,19 @@ from vllm.v1.kv_offload.base import (
     WorkerContext,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.cpu.endpoints.base import CPUEndpoint
+from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
-from vllm.v1.kv_offload.cpu.remote.base import RemoteBackendFactory, RemoteGeometry
+from vllm.v1.kv_offload.cpu.remote.base import (
+    RemoteBackend,
+    RemoteBackendFactory,
+    RemoteGeometry,
+)
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
 )
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
-from vllm.v1.kv_offload.cpu.targets.local import LocalRegionTarget
 from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
@@ -111,6 +116,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     SHARED_REGION_PER_RANK = False
     # create_worker certifies every layer for canonical offload.
     supports_canonical_layout = True
+    # Pins the remote transport that owns the head node's export.
+    _remote_backend: RemoteBackend | None = None  # unref: ignore[unused-attribute]
 
     @classmethod
     @override
@@ -428,8 +435,6 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         # the Ray and multiprocessing paths), so it names a per-replica offload
         # region.
         self._engine_id = config.engine_id
-        # Owns the remote transport, including the head node's export.
-        self._remote_backend: Any | None = None
 
     @override
     def get_manager(self) -> OffloadingManager:
@@ -639,7 +644,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             populate=not self.async_init,
             registrar=runtime,
         )
-        target = LocalRegionTarget(
+        endpoint = LocalCPUEndpoint(
             kv_caches=kv_caches,
             blocks_per_chunk=self.blocks_per_chunk,
             num_cpu_chunks=self.num_chunks,
@@ -651,9 +656,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             runtime=runtime,
         )
         try:
-            return CPUOffloadingWorker(target=target)
+            return CPUOffloadingWorker(endpoint=endpoint)
         except Exception:
-            target.cleanup()
+            endpoint.cleanup()
             raise
 
     def _create_spanning_worker(
@@ -664,8 +669,6 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             str(self.extra_config.get("remote_backend", "nixl")),
             engine_id=self._engine_id,
         )
-        backend.validate()
-        self._remote_backend = backend
         geometry = RemoteGeometry(
             slot_bytes=self.cpu_page_size_per_worker,
             row_stride=self.kv_bytes_per_chunk,
@@ -674,44 +677,59 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         )
         rank = self.config.parallel.rank
         head = context.on_head_node[rank]
-        target: Any | None = None
+        endpoint: CPUEndpoint | None = None
         blob: bytes | None = None
-        if head:
-            runtime = get_device_runtime()
-            region = SharedOffloadRegion(
-                engine_id=self._engine_id,
-                num_chunks=self.num_chunks,
-                rank=rank,
-                kv_bytes_per_chunk=self.kv_bytes_per_chunk,
-                cpu_page_size=self.cpu_page_size_per_worker,
-                num_segments=REGION_SEGMENTS,
-                populate=True,
-                registrar=runtime,
-            )
-            target = LocalRegionTarget(
-                kv_caches=kv_caches,
-                blocks_per_chunk=self.blocks_per_chunk,
-                num_cpu_chunks=self.num_chunks,
-                mmap_region=region,
-                canonical_layout=False,
-                defer_host_setup=False,
-                runtime=runtime,
-                whole_region=rank == 0,
-            )
-            if rank == 0:
-                blob = backend.export(region, geometry)
+        failure: str | None = None
         try:
-            infos = self._exchange_payloads(context, geometry, blob)
+            self._remote_backend = backend
+            backend.validate()
+            if head:
+                runtime = get_device_runtime()
+                region = SharedOffloadRegion(
+                    engine_id=self._engine_id,
+                    num_chunks=self.num_chunks,
+                    rank=rank,
+                    kv_bytes_per_chunk=self.kv_bytes_per_chunk,
+                    cpu_page_size=self.cpu_page_size_per_worker,
+                    num_segments=REGION_SEGMENTS,
+                    populate=True,
+                    registrar=runtime,
+                )
+                endpoint = LocalCPUEndpoint(
+                    kv_caches=kv_caches,
+                    blocks_per_chunk=self.blocks_per_chunk,
+                    num_cpu_chunks=self.num_chunks,
+                    mmap_region=region,
+                    canonical_layout=False,
+                    defer_host_setup=False,
+                    runtime=runtime,
+                    whole_region=rank == 0,
+                )
+                if rank == 0:
+                    blob = backend.export(region, geometry)
+        except Exception as exc:
+            # Every rank must still join the exchange below or the others block.
+            failure = f"{type(exc).__name__}: {exc}"
+            if endpoint is not None:
+                endpoint.cleanup()
+                endpoint = None
+        try:
+            infos = self._exchange_payloads(context, geometry, blob, failure)
+            failures = [info["failure"] for info in infos if info["failure"]]
+            if failures:
+                raise RuntimeError(
+                    f"cross-node CPU offload setup failed: {failures[0]}"
+                )
             if not head:
                 head_blob = infos[0]["blob"]
                 if head_blob is None:
                     raise RuntimeError("the head node did not export its region")
-                target = backend.create_target(kv_caches, geometry, rank, head_blob)
-            assert target is not None
-            return CPUOffloadingWorker(target=target)
+                endpoint = backend.create_endpoint(kv_caches, geometry, rank, head_blob)
+            assert endpoint is not None
+            return CPUOffloadingWorker(endpoint=endpoint)
         except Exception:
-            if target is not None:
-                target.cleanup()
+            if endpoint is not None:
+                endpoint.cleanup()
             raise
 
     def _require_spanning_supported(self, context: WorkerContext) -> None:
@@ -744,15 +762,24 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 )
 
     def _exchange_payloads(
-        self, context: WorkerContext, geometry: RemoteGeometry, blob: bytes | None
+        self,
+        context: WorkerContext,
+        geometry: RemoteGeometry,
+        blob: bytes | None,
+        failure: str | None,
     ) -> list[dict[str, Any]]:
-        payload = pickle.dumps(
-            {"geometry": geometry, "blob": blob},
-            protocol=pickle.HIGHEST_PROTOCOL,
+        geometry_key = (
+            geometry.slot_bytes,
+            geometry.row_stride,
+            geometry.num_chunks,
+            geometry.blocks_per_chunk,
         )
-        infos = [pickle.loads(item) for item in context.exchange(payload)]
+        payload = msgspec.msgpack.encode(
+            {"geometry": geometry_key, "blob": blob, "failure": failure}
+        )
+        infos = [msgspec.msgpack.decode(item) for item in context.exchange(payload)]
         for info in infos:
-            if info["geometry"] != geometry:
+            if tuple(info["geometry"]) != geometry_key:
                 raise ValueError(
                     "cross-node CPU offload workers disagree on the region "
                     "geometry; every rank must have the same KV layout"

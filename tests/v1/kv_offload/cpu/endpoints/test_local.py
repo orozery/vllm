@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Unit tests for the local CPU target and its host-memory setup."""
+"""Unit tests for the local CPU endpoint and its host-memory setup."""
 
 import threading
 import uuid
@@ -23,14 +23,14 @@ from vllm.v1.kv_offload.base import (
     CopyRun,
 )
 from vllm.v1.kv_offload.cpu import shared_offload_region as region_module
-from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
-from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
-from vllm.v1.kv_offload.cpu.targets import local as target_module
-from vllm.v1.kv_offload.cpu.targets.local import (
-    LocalRegionTarget,
+from vllm.v1.kv_offload.cpu.endpoints import local as endpoint_module
+from vllm.v1.kv_offload.cpu.endpoints.local import (
+    LocalCPUEndpoint,
     _canonical_block_sizes,
     pin_mmap_region,
 )
+from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
+from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 
 @pytest.fixture
@@ -49,14 +49,14 @@ def host_register(monkeypatch):
     register = runtime.register_host
     register.return_value = True
     unregister = runtime.unregister_host
-    monkeypatch.setattr(target_module, "MAX_HOST_REGISTER_CHUNK_BYTES", 7 * PAGE_SIZE)
-    monkeypatch.setattr(target_module, "MIN_HOST_REGISTER_SAVED_BYTES", PAGE_SIZE)
+    monkeypatch.setattr(endpoint_module, "MAX_HOST_REGISTER_CHUNK_BYTES", 7 * PAGE_SIZE)
+    monkeypatch.setattr(endpoint_module, "MIN_HOST_REGISTER_SAVED_BYTES", PAGE_SIZE)
     monkeypatch.setattr(region_module, "_NOOP_REGISTRAR", runtime)
     return register, unregister
 
 
-def test_local_target_rows_and_cleanup(iid):
-    """The target exposes one row set per tensor and releases both the rows and
+def test_local_endpoint_rows_and_cleanup(iid):
+    """The endpoint exposes one row set per tensor and releases both the rows and
     the region on cleanup."""
     with _region(iid, num_chunks=4) as region:
         kv_caches = CanonicalKVCaches(
@@ -68,7 +68,7 @@ def test_local_target_rows_and_cleanup(iid):
             ],
             group_data_refs=[],
         )
-        target = LocalRegionTarget(
+        endpoint = LocalCPUEndpoint(
             kv_caches=kv_caches,
             blocks_per_chunk=1,
             num_cpu_chunks=4,
@@ -76,27 +76,27 @@ def test_local_target_rows_and_cleanup(iid):
             runtime=MagicMock(spec=DeviceRuntime),
         )
 
-        assert not target.canonical_layout
-        assert len(target.cpu_rows) == 1
-        assert target.cpu_rows[0].num_rows == 4
-        assert target.cpu_rows[0].size == PAGE_SIZE
-        assert target.cpu_rows[0].base >= region._base.data_ptr()
+        assert not endpoint.canonical_layout
+        assert len(endpoint.cpu_rows) == 1
+        assert endpoint.cpu_rows[0].num_rows == 4
+        assert endpoint.cpu_rows[0].size == PAGE_SIZE
+        assert endpoint.cpu_rows[0].base >= region._base.data_ptr()
 
-        target.cleanup()
+        endpoint.cleanup()
 
-    assert target.cpu_rows == []
+    assert endpoint.cpu_rows == []
     assert region.mmap_obj is None
 
 
 @pytest.mark.parametrize("case", ["ready", "pin_fails", "stopped"])
-def test_local_target_deferred_setup(iid, host_register, monkeypatch, case):
-    """The target turns ready only after its region is pre-faulted and pinned."""
+def test_local_endpoint_deferred_setup(iid, host_register, monkeypatch, case):
+    """The endpoint turns ready only after its region is pre-faulted and pinned."""
     register, _ = host_register
     register.return_value = case != "pin_fails"
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     monkeypatch.setattr(torch.accelerator, "set_device_index", lambda _: None)
     with _region(iid, num_chunks=3, num_workers=2, rank=1, populate=False) as region:
-        target = LocalRegionTarget(
+        endpoint = LocalCPUEndpoint(
             kv_caches=CanonicalKVCaches(tensors=[], group_data_refs=[]),
             blocks_per_chunk=1,
             num_cpu_chunks=3,
@@ -106,17 +106,17 @@ def test_local_target_deferred_setup(iid, host_register, monkeypatch, case):
             runtime=MagicMock(spec=DeviceRuntime),
         )
         if case == "stopped":
-            target._setup_stop.set()
+            endpoint._setup_stop.set()
 
-        target.start()
-        assert target._setup_thread is not None
-        target._setup_thread.join()
+        endpoint.start()
+        assert endpoint._setup_thread is not None
+        endpoint._setup_thread.join()
 
-        assert target.is_ready() == region.is_pinned == (case == "ready")
+        assert endpoint.is_ready() == region.is_pinned == (case == "ready")
         assert register.called == (case != "stopped")
 
 
-def test_local_target_cleans_region_when_construction_fails(iid, monkeypatch):
+def test_local_endpoint_cleans_region_when_construction_fails(iid, monkeypatch):
     """A failure before host setup must release the region the spec created."""
 
     def fail() -> int:
@@ -125,7 +125,7 @@ def test_local_target_cleans_region_when_construction_fails(iid, monkeypatch):
     monkeypatch.setattr(torch.accelerator, "current_device_index", fail)
     with _region(iid, num_chunks=3) as region:
         with pytest.raises(RuntimeError, match="device init failed"):
-            LocalRegionTarget(
+            LocalCPUEndpoint(
                 kv_caches=CanonicalKVCaches(tensors=[], group_data_refs=[]),
                 blocks_per_chunk=1,
                 num_cpu_chunks=3,
@@ -149,7 +149,7 @@ def test_stop_joins_deferred_setup(iid, monkeypatch):
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     monkeypatch.setattr(torch.accelerator, "set_device_index", lambda _: None)
     with _region(iid, num_chunks=3, populate=False) as region:
-        target = LocalRegionTarget(
+        endpoint = LocalCPUEndpoint(
             kv_caches=CanonicalKVCaches(tensors=[], group_data_refs=[]),
             blocks_per_chunk=1,
             num_cpu_chunks=3,
@@ -157,19 +157,19 @@ def test_stop_joins_deferred_setup(iid, monkeypatch):
             defer_host_setup=True,
             runtime=runtime,
         )
-        target.start()
+        endpoint.start()
         assert entered.wait(1.0)
 
-        stopper = threading.Thread(target=target.stop)
+        stopper = threading.Thread(target=endpoint.stop)
         stopper.start()
         assert stopper.is_alive()
 
         release.set()
         stopper.join(2.0)
         assert not stopper.is_alive()
-        assert target._setup_thread is not None
-        assert not target._setup_thread.is_alive()
-        target.cleanup()
+        assert endpoint._setup_thread is not None
+        assert not endpoint._setup_thread.is_alive()
+        endpoint.cleanup()
 
 
 def test_canonical_block_sizes_take_max_per_tensor():
@@ -213,7 +213,7 @@ def test_pin_mmap_region_paces_and_caps_chunks(iid, host_register, monkeypatch):
     fake_time = SimpleNamespace(
         monotonic=lambda: next(clock) / 1000, sleep=sleeps.append
     )
-    monkeypatch.setattr(target_module, "time", fake_time)
+    monkeypatch.setattr(endpoint_module, "time", fake_time)
     with _region(iid, num_chunks=5, cpu_page_size=3 * PAGE_SIZE) as region:
         pin_mmap_region(region, max_chunk_bytes=4 * PAGE_SIZE, pace=2.0)
         assert [c.args[1] for c in register.call_args_list] == [3 * PAGE_SIZE] * 5

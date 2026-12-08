@@ -76,7 +76,7 @@ class RegionIndex:
                 region.row_stride <= 0
                 or region.entries_per_row <= 0
                 or region.count % region.entries_per_row
-                or region.row_stride % region.entry_size
+                or region.entries_per_row * region.entry_size > region.row_stride
             ):
                 raise ValueError("invalid row-structured region")
             (local if region.peer is None else remote).append(region)

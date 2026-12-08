@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock
 
@@ -9,6 +10,9 @@ import torch
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     make_kv_cache_group,
     make_kv_cache_group_from_specs,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
+    worker as worker_module,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
@@ -878,3 +882,64 @@ def test_register_kv_caches_uniform_type(backend):
     assert layer_b_mapping is not None
     assert layer_a_mapping.parallelism_agnostic
     assert not layer_b_mapping.parallelism_agnostic
+
+
+def _fake_worker_self(*, world_size: int, nnodes: int, data_parallel_size: int):
+    return SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(
+                world_size=world_size,
+                nnodes=nnodes,
+                data_parallel_size=data_parallel_size,
+            ),
+            model_config=SimpleNamespace(enable_sleep_mode=False),
+        ),
+        _no_exchange=worker_module.OffloadingConnectorWorker._no_exchange,
+    )
+
+
+def test_worker_context_keeps_zero_copy_for_single_node_data_parallel(monkeypatch):
+    group = SimpleNamespace(world_size=4, cpu_group=object())
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(worker_module, "get_inner_dp_world_group", lambda: group)
+    context = worker_module.OffloadingConnectorWorker._worker_context(
+        _fake_worker_self(world_size=2, nnodes=1, data_parallel_size=2)
+    )
+    assert context.on_head_node == (True, True)
+
+
+def test_worker_context_rejects_a_group_that_spans_nodes(monkeypatch):
+    group = SimpleNamespace(world_size=4, cpu_group=object())
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(worker_module, "get_inner_dp_world_group", lambda: group)
+    with pytest.raises(NotImplementedError, match="cannot isolate"):
+        worker_module.OffloadingConnectorWorker._worker_context(
+            _fake_worker_self(world_size=2, nnodes=2, data_parallel_size=1)
+        )
+
+
+def test_worker_context_exchanges_over_the_replica_group(monkeypatch):
+    group = SimpleNamespace(world_size=2, cpu_group=object())
+
+    def no_inner_group():
+        raise AssertionError
+
+    def all_gather_object(gathered, payload, group=None):
+        for index in range(len(gathered)):
+            gathered[index] = payload
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(worker_module, "get_inner_dp_world_group", no_inner_group)
+    monkeypatch.setattr(worker_module, "get_world_group", lambda: group)
+    monkeypatch.setattr(
+        worker_module,
+        "in_the_same_node_as",
+        lambda cpu_group, source_rank: [True, False],
+    )
+    monkeypatch.setattr(torch.distributed, "all_gather_object", all_gather_object)
+    context = worker_module.OffloadingConnectorWorker._worker_context(
+        _fake_worker_self(world_size=2, nnodes=2, data_parallel_size=1)
+    )
+    assert context.on_head_node == (True, False)
+    assert context.spans_nodes
+    assert context.exchange(b"payload") == [b"payload", b"payload"]

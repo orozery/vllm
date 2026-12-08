@@ -16,10 +16,10 @@ from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.endpoints.local import pin_mmap_region
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.rows import TensorRows
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
-from vllm.v1.kv_offload.cpu.targets.local import pin_mmap_region
 from vllm.v1.kv_offload.cpu.worker import (
     SingleDirectionOffloadingHandler,
     _build_copy_plan,

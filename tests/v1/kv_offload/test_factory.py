@@ -448,20 +448,20 @@ def test_tiering_spec_create_worker_uses_single_slot_for_replicated_layout(monke
         region_calls.append(kwargs)
         return region
 
-    target = MagicMock()
+    endpoint = MagicMock()
     target_calls: list[dict[str, Any]] = []
 
     def fake_worker_ctor(**kwargs):
         worker_calls.append(kwargs)
         return MagicMock()
 
-    def fake_target_ctor(**kwargs):
+    def fake_endpoint_ctor(**kwargs):
         target_calls.append(kwargs)
-        return target
+        return endpoint
 
     monkeypatch.setattr(tiering_spec_module, "SharedOffloadRegion", fake_region_ctor)
     monkeypatch.setattr(tiering_spec_module, "CPUOffloadingWorker", fake_worker_ctor)
-    monkeypatch.setattr(tiering_spec_module, "LocalRegionTarget", fake_target_ctor)
+    monkeypatch.setattr(tiering_spec_module, "LocalCPUEndpoint", fake_endpoint_ctor)
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 5)
 
     kv_caches = MagicMock()
@@ -472,7 +472,7 @@ def test_tiering_spec_create_worker_uses_single_slot_for_replicated_layout(monke
     assert region_calls[0]["populate_shard"] == (1, 2)
     assert region_calls[0]["kv_bytes_per_chunk"] == worker_kv_bytes_per_block
     assert target_calls[0]["mmap_region"] is region
-    assert worker_calls[0]["target"] is target
+    assert worker_calls[0]["endpoint"] is endpoint
 
 
 @pytest.mark.parametrize(
@@ -505,7 +505,7 @@ def test_tiering_spec_create_worker_uses_correct_population_slot(
 
     monkeypatch.setattr(tiering_spec_module, "SharedOffloadRegion", fake_region_ctor)
     monkeypatch.setattr(tiering_spec_module, "CPUOffloadingWorker", MagicMock())
-    monkeypatch.setattr(tiering_spec_module, "LocalRegionTarget", MagicMock())
+    monkeypatch.setattr(tiering_spec_module, "LocalCPUEndpoint", MagicMock())
     monkeypatch.setattr(
         torch.accelerator,
         "current_device_index",
@@ -679,20 +679,20 @@ def test_cpu_spec_create_worker_uses_mmap_on_cuda(monkeypatch):
         region_calls.append(kwargs)
         return region
 
-    target = MagicMock()
+    endpoint = MagicMock()
     target_calls: list[dict[str, Any]] = []
 
     def fake_worker_ctor(**kwargs):
         worker_calls.append(kwargs)
         return MagicMock()
 
-    def fake_target_ctor(**kwargs):
+    def fake_endpoint_ctor(**kwargs):
         target_calls.append(kwargs)
-        return target
+        return endpoint
 
     monkeypatch.setattr(cpu_spec_module, "SharedOffloadRegion", fake_region_ctor)
     monkeypatch.setattr(cpu_spec_module, "CPUOffloadingWorker", fake_worker_ctor)
-    monkeypatch.setattr(cpu_spec_module, "LocalRegionTarget", fake_target_ctor)
+    monkeypatch.setattr(cpu_spec_module, "LocalCPUEndpoint", fake_endpoint_ctor)
     monkeypatch.setattr(cpu_spec_module, "check_shm_free_space", MagicMock())
     monkeypatch.setattr(cpu_spec_module, "_all_workers_barrier", MagicMock())
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 5)
@@ -705,7 +705,7 @@ def test_cpu_spec_create_worker_uses_mmap_on_cuda(monkeypatch):
     assert region_calls[0]["rank"] == 0
     assert region_calls[0]["kv_bytes_per_chunk"] == worker_kv_bytes_per_block
     assert target_calls[0]["mmap_region"] is region
-    assert worker_calls[0]["target"] is target
+    assert worker_calls[0]["endpoint"] is endpoint
 
 
 def test_cpu_spec_create_worker_uses_tensor_path_without_shared_region(monkeypatch):
@@ -722,27 +722,27 @@ def test_cpu_spec_create_worker_uses_tensor_path_without_shared_region(monkeypat
         region_calls.append(kwargs)
         return MagicMock()
 
-    target = MagicMock()
+    endpoint = MagicMock()
     target_calls: list[dict[str, Any]] = []
 
     def fake_worker_ctor(**kwargs):
         worker_calls.append(kwargs)
         return MagicMock()
 
-    def fake_target_ctor(**kwargs):
+    def fake_endpoint_ctor(**kwargs):
         target_calls.append(kwargs)
-        return target
+        return endpoint
 
     monkeypatch.setattr(cpu_spec_module, "SharedOffloadRegion", fake_region_ctor)
     monkeypatch.setattr(cpu_spec_module, "CPUOffloadingWorker", fake_worker_ctor)
-    monkeypatch.setattr(cpu_spec_module, "LocalRegionTarget", fake_target_ctor)
+    monkeypatch.setattr(cpu_spec_module, "LocalCPUEndpoint", fake_endpoint_ctor)
 
     spec.create_worker(MagicMock())
 
     # ROCm and non-CUDA-alike platforms use the per-rank pinned-tensor path.
     assert region_calls == []
     assert target_calls[0]["mmap_region"] is None
-    assert worker_calls[0]["target"] is target
+    assert worker_calls[0]["endpoint"] is endpoint
 
 
 def test_cpu_spec_create_worker_skips_mmap_for_empty_cache(monkeypatch):
@@ -758,12 +758,12 @@ def test_cpu_spec_create_worker_skips_mmap_for_empty_cache(monkeypatch):
     region_calls: list[dict[str, Any]] = []
     worker_calls: list[dict[str, Any]] = []
 
-    target = MagicMock()
+    endpoint = MagicMock()
     target_calls: list[dict[str, Any]] = []
 
-    def fake_target_ctor(**kwargs):
+    def fake_endpoint_ctor(**kwargs):
         target_calls.append(kwargs)
-        return target
+        return endpoint
 
     monkeypatch.setattr(
         cpu_spec_module,
@@ -775,13 +775,13 @@ def test_cpu_spec_create_worker_skips_mmap_for_empty_cache(monkeypatch):
         "CPUOffloadingWorker",
         lambda **kwargs: worker_calls.append(kwargs),
     )
-    monkeypatch.setattr(cpu_spec_module, "LocalRegionTarget", fake_target_ctor)
+    monkeypatch.setattr(cpu_spec_module, "LocalCPUEndpoint", fake_endpoint_ctor)
 
     spec.create_worker(MagicMock())
 
     assert region_calls == []
     assert target_calls[0]["mmap_region"] is None
-    assert worker_calls[0]["target"] is target
+    assert worker_calls[0]["endpoint"] is endpoint
 
 
 @pytest.mark.parametrize(
@@ -840,7 +840,7 @@ def test_cpu_spec_create_worker_region_assignment(
 
     monkeypatch.setattr(cpu_spec_module, "SharedOffloadRegion", fake_region_ctor)
     monkeypatch.setattr(cpu_spec_module, "CPUOffloadingWorker", MagicMock())
-    monkeypatch.setattr(cpu_spec_module, "LocalRegionTarget", MagicMock())
+    monkeypatch.setattr(cpu_spec_module, "LocalCPUEndpoint", MagicMock())
     monkeypatch.setattr(cpu_spec_module, "check_shm_free_space", memory_check)
     monkeypatch.setattr(cpu_spec_module, "_all_workers_barrier", barrier)
     monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: device_index)
@@ -1051,6 +1051,7 @@ def test_tiering_spec_rejects_spanning_with_sleep_mode():
         world_size=4,
         tp_size=4,
     )
+    assert isinstance(spec, TieringOffloadingSpec)
     context = WorkerContext(
         on_head_node=(True, True, False, False),
         exchange=lambda _payload: [b"", b"", b"", b""],
@@ -1071,11 +1072,12 @@ def test_tiering_spec_local_context_uses_the_local_worker(monkeypatch):
         world_size=2,
         tp_size=2,
     )
+    assert isinstance(spec, TieringOffloadingSpec)
     region = MagicMock()
-    target = MagicMock()
+    endpoint = MagicMock()
     worker = MagicMock()
     monkeypatch.setattr(tiering_spec_module, "SharedOffloadRegion", lambda **_: region)
-    monkeypatch.setattr(tiering_spec_module, "LocalRegionTarget", lambda **_: target)
+    monkeypatch.setattr(tiering_spec_module, "LocalCPUEndpoint", lambda **_: endpoint)
     monkeypatch.setattr(tiering_spec_module, "CPUOffloadingWorker", lambda **_: worker)
     context = WorkerContext(
         on_head_node=(True, True),
@@ -1083,3 +1085,138 @@ def test_tiering_spec_local_context_uses_the_local_worker(monkeypatch):
     )
 
     assert spec.create_worker(MagicMock(), context) is worker
+
+
+def _spanning_spec(rank: int, **kwargs: Any) -> TieringOffloadingSpec:
+    spec = _create_spec(
+        spec_name="TieringOffloadingSpec",
+        worker_kv_bytes_per_block=4096,
+        rank=rank,
+        world_size=2,
+        tp_size=2,
+        **kwargs,
+    )
+    assert isinstance(spec, TieringOffloadingSpec)
+    return spec
+
+
+def test_tiering_spec_spanning_head_exports_its_region(monkeypatch):
+    import msgspec
+
+    import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
+    from vllm.v1.kv_offload.base import WorkerContext
+
+    backend = MagicMock()
+    backend.export.return_value = b"head-blob"
+    monkeypatch.setattr(
+        tiering_spec_module.RemoteBackendFactory,
+        "create",
+        lambda name, *, engine_id: backend,
+    )
+    region = MagicMock()
+    endpoint = MagicMock()
+    worker = MagicMock()
+    monkeypatch.setattr(tiering_spec_module, "SharedOffloadRegion", lambda **_: region)
+    monkeypatch.setattr(tiering_spec_module, "LocalCPUEndpoint", lambda **_: endpoint)
+    monkeypatch.setattr(tiering_spec_module, "CPUOffloadingWorker", lambda **_: worker)
+    monkeypatch.setattr(tiering_spec_module, "get_device_runtime", lambda: MagicMock())
+
+    def exchange(payload: bytes) -> list[bytes]:
+        info = msgspec.msgpack.decode(payload)
+        info["blob"] = b"head-blob"
+        return [msgspec.msgpack.encode(info), msgspec.msgpack.encode(info)]
+
+    context = WorkerContext(on_head_node=(True, False), exchange=exchange)
+    assert _spanning_spec(rank=0).create_worker(MagicMock(), context) is worker
+    backend.validate.assert_called_once()
+    backend.export.assert_called_once()
+    backend.create_endpoint.assert_not_called()
+    endpoint.cleanup.assert_not_called()
+
+
+def test_tiering_spec_spanning_remote_imports_the_head_region(monkeypatch):
+    import msgspec
+
+    import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
+    from vllm.v1.kv_offload.base import WorkerContext
+
+    backend = MagicMock()
+    remote_endpoint = MagicMock()
+    backend.create_endpoint.return_value = remote_endpoint
+    monkeypatch.setattr(
+        tiering_spec_module.RemoteBackendFactory,
+        "create",
+        lambda name, *, engine_id: backend,
+    )
+    region_cls = MagicMock()
+    monkeypatch.setattr(tiering_spec_module, "SharedOffloadRegion", region_cls)
+    monkeypatch.setattr(
+        tiering_spec_module,
+        "CPUOffloadingWorker",
+        lambda **kwargs: kwargs["endpoint"],
+    )
+
+    def exchange(payload: bytes) -> list[bytes]:
+        info = msgspec.msgpack.decode(payload)
+        infos = [dict(info), dict(info)]
+        infos[0]["blob"] = b"head-blob"
+        return [msgspec.msgpack.encode(info) for info in infos]
+
+    context = WorkerContext(on_head_node=(True, False), exchange=exchange)
+    kv_caches = MagicMock()
+    assert _spanning_spec(rank=1).create_worker(kv_caches, context) is remote_endpoint
+    region_cls.assert_not_called()
+    (call,) = backend.create_endpoint.call_args_list
+    assert call.args[2:] == (1, b"head-blob")
+
+
+def test_tiering_spec_spanning_setup_failure_still_joins_the_exchange(monkeypatch):
+    import msgspec
+
+    import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
+    from vllm.v1.kv_offload.base import WorkerContext
+
+    backend = MagicMock()
+    backend.validate.side_effect = NotImplementedError("NIXL is not installed")
+    monkeypatch.setattr(
+        tiering_spec_module.RemoteBackendFactory,
+        "create",
+        lambda name, *, engine_id: backend,
+    )
+    payloads: list[dict[str, Any]] = []
+
+    def exchange(payload: bytes) -> list[bytes]:
+        info = msgspec.msgpack.decode(payload)
+        payloads.append(info)
+        info["failure"] = "NotImplementedError: NIXL is not installed"
+        return [msgspec.msgpack.encode(info), msgspec.msgpack.encode(info)]
+
+    context = WorkerContext(on_head_node=(True, False), exchange=exchange)
+    with pytest.raises(RuntimeError, match="NIXL is not installed"):
+        _spanning_spec(rank=0).create_worker(MagicMock(), context)
+    assert len(payloads) == 1
+
+
+def test_tiering_spec_spanning_raises_when_another_rank_failed(monkeypatch):
+    import msgspec
+
+    import vllm.v1.kv_offload.tiering.spec as tiering_spec_module
+    from vllm.v1.kv_offload.base import WorkerContext
+
+    backend = MagicMock()
+    monkeypatch.setattr(
+        tiering_spec_module.RemoteBackendFactory,
+        "create",
+        lambda name, *, engine_id: backend,
+    )
+
+    def exchange(payload: bytes) -> list[bytes]:
+        info = msgspec.msgpack.decode(payload)
+        infos = [dict(info), dict(info)]
+        infos[0]["failure"] = "RuntimeError: region export failed"
+        return [msgspec.msgpack.encode(info) for info in infos]
+
+    context = WorkerContext(on_head_node=(True, False), exchange=exchange)
+    with pytest.raises(RuntimeError, match="region export failed"):
+        _spanning_spec(rank=1).create_worker(MagicMock(), context)
+    backend.create_endpoint.assert_not_called()

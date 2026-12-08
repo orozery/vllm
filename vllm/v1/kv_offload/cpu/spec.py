@@ -20,13 +20,13 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingInfo, CPUOffloadingMetrics
+from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
 )
-from vllm.v1.kv_offload.cpu.targets.local import LocalRegionTarget
 from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
 
 logger = init_logger(__name__)
@@ -329,7 +329,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                 populate=not self.async_init,
                 registrar=runtime,
             )
-        target = LocalRegionTarget(
+        endpoint = LocalCPUEndpoint(
             kv_caches=kv_caches,
             blocks_per_chunk=self.blocks_per_chunk,
             num_cpu_chunks=self.num_chunks,
@@ -340,9 +340,9 @@ class CPUOffloadingSpec(OffloadingSpec):
             runtime=runtime,
         )
         try:
-            return CPUOffloadingWorker(target=target)
+            return CPUOffloadingWorker(endpoint=endpoint)
         except Exception:
-            target.cleanup()
+            endpoint.cleanup()
             raise
 
     @override

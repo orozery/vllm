@@ -25,6 +25,7 @@ from vllm.v1.kv_offload.base import (
     TransferResult,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.engines.base import CopyBatch, CopyEngine, CopyStream
 from vllm.v1.kv_offload.cpu.engines.torch import TorchCopyEngine
 from vllm.v1.kv_offload.cpu.platforms import cuda as cuda_module
@@ -32,7 +33,6 @@ from vllm.v1.kv_offload.cpu.platforms.cuda import CudaRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.platforms.rocm import RocmRuntime
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
-from vllm.v1.kv_offload.cpu.targets.local import LocalRegionTarget
 from vllm.v1.kv_offload.cpu.worker import (
     CPUOffloadingWorker,
     SingleDirectionOffloadingHandler,
@@ -146,7 +146,7 @@ def test_unpinned_cpu_to_device_uses_dma() -> None:
 
 
 def test_worker_shutdown_stops_setup_and_runs_both_handlers() -> None:
-    """Host setup stops, both directions drain, then the target is released."""
+    """Host setup stops, both directions drain, then the endpoint is released."""
     worker = CPUOffloadingWorker.__new__(CPUOffloadingWorker)
     calls: list[str] = []
 
@@ -169,26 +169,26 @@ def test_worker_shutdown_stops_setup_and_runs_both_handlers() -> None:
     load_handler.shutdown.side_effect = record_load_shutdown
     expedited_load_handler.shutdown.side_effect = record_expedited_load_shutdown
 
-    def record_target_stop() -> None:
+    def record_endpoint_stop() -> None:
         calls.append("stop")
 
-    def record_target_cleanup() -> None:
+    def record_endpoint_cleanup() -> None:
         calls.append("region")
 
-    target = MagicMock()
-    target.stop.side_effect = record_target_stop
-    target.cleanup.side_effect = record_target_cleanup
+    endpoint = MagicMock()
+    endpoint.stop.side_effect = record_endpoint_stop
+    endpoint.cleanup.side_effect = record_endpoint_cleanup
     worker._store_handler = store_handler
     worker._load_handler = load_handler
     worker._expedited_load_handler = expedited_load_handler
-    worker._target = target
+    worker._endpoint = endpoint
 
     worker.shutdown()
 
     assert calls == ["stop", "store", "load", "expedited_load", "region"]
     store_handler.shutdown.assert_called_once_with()
     load_handler.shutdown.assert_called_once_with()
-    target.cleanup.assert_called_once_with()
+    endpoint.cleanup.assert_called_once_with()
 
 
 @pytest.mark.parametrize("failing_handler", ["store", "load"])
@@ -231,19 +231,19 @@ def test_worker_logs_handler_error_and_cleans_region(
     def record_region_cleanup() -> None:
         calls.append("region")
 
-    target = MagicMock()
-    target.cleanup.side_effect = record_region_cleanup
+    endpoint = MagicMock()
+    endpoint.cleanup.side_effect = record_region_cleanup
     worker._store_handler = store_handler
     worker._load_handler = load_handler
     worker._expedited_load_handler = MagicMock()
-    worker._target = target
+    worker._endpoint = endpoint
 
     with caplog_vllm.at_level(logging.ERROR, logger="vllm.v1.kv_offload.cpu.worker"):
         worker.shutdown()
 
     other = "load" if failing_handler == "store" else "store"
     getattr(worker, f"_{other}_handler").shutdown.assert_called_once_with()
-    target.cleanup.assert_called_once_with()
+    endpoint.cleanup.assert_called_once_with()
     assert (
         f"Failed to shut down {failing_handler} offloading handler" in caplog_vllm.text
     )
@@ -493,23 +493,23 @@ def test_worker_syncs_before_cleanup_after_handler_failure(
         calls.append("region")
 
     monkeypatch.setattr(torch.accelerator, "synchronize", record_device_sync)
-    target = MagicMock()
-    target.cleanup.side_effect = record_region_cleanup
+    endpoint = MagicMock()
+    endpoint.cleanup.side_effect = record_region_cleanup
     worker._store_handler = store_handler
     worker._load_handler = load_handler
     worker._expedited_load_handler = MagicMock()
-    worker._target = target
+    worker._endpoint = endpoint
 
     with caplog_vllm.at_level(logging.WARNING, logger="vllm.v1.kv_offload.cpu.worker"):
         worker.shutdown()
 
     assert calls == ["sync", "region"]
-    target.cleanup.assert_called_once_with()
+    endpoint.cleanup.assert_called_once_with()
     if device_sync_fails:
         assert "Device sync before CPU offload cleanup failed" in caplog_vllm.text
 
 
-def test_worker_keeps_target_alive_when_shutdown_is_fatal(
+def test_worker_keeps_endpoint_alive_when_shutdown_is_fatal(
     caplog_vllm, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A mechanism that gave up on a transfer may still touch host memory."""
@@ -519,8 +519,8 @@ def test_worker_keeps_target_alive_when_shutdown_is_fatal(
     worker._store_handler = store_handler
     worker._load_handler = MagicMock()
     worker._expedited_load_handler = MagicMock()
-    target = MagicMock()
-    worker._target = target
+    endpoint = MagicMock()
+    worker._endpoint = endpoint
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
 
     with (
@@ -529,7 +529,7 @@ def test_worker_keeps_target_alive_when_shutdown_is_fatal(
     ):
         worker.shutdown()
 
-    target.cleanup.assert_not_called()
+    endpoint.cleanup.assert_not_called()
     assert "could not quiesce a transfer" in caplog_vllm.text
 
 
@@ -613,13 +613,13 @@ def test_transfer(
             registrar=get_device_runtime(),
         )
 
-    target = LocalRegionTarget(
+    endpoint = LocalCPUEndpoint(
         kv_caches=kv_caches,
         blocks_per_chunk=blocks_per_chunk,
         num_cpu_chunks=num_cpu_chunks,
         mmap_region=mmap_region,
     )
-    worker = CPUOffloadingWorker(target=target)
+    worker = CPUOffloadingWorker(endpoint=endpoint)
     if mmap_region is not None:
         assert mmap_region.is_pinned
 
@@ -657,7 +657,7 @@ def test_transfer(
 
     # collect gpu and cpu tensor lists for verification
     gpu_tensors = [t.tensor for t in kv_caches.tensors]
-    cpu_tensors = worker._target._cpu_tensors
+    cpu_tensors = endpoint._cpu_tensors
 
     # randomize all tensors before transfer
     for tensor in gpu_tensors:
@@ -793,12 +793,12 @@ def test_transfer_multi_group(
         tensors=kv_cache_tensors, group_data_refs=kv_cache_groups_data_refs
     )
 
-    target = LocalRegionTarget(
+    endpoint = LocalCPUEndpoint(
         kv_caches=canonical_kv_caches,
         blocks_per_chunk=blocks_per_chunk,
         num_cpu_chunks=num_cpu_chunks,
     )
-    worker = CPUOffloadingWorker(target=target)
+    worker = CPUOffloadingWorker(endpoint=endpoint)
 
     # group 0: aligned, group 1: empty, group 2: unaligned on CPU->GPU
     group_sizes_in_cpu_chunks = [num_mappings_per_group, 0, num_mappings_per_group]
@@ -884,7 +884,7 @@ def test_transfer_multi_group(
 
     # collect gpu and cpu tensor lists for verification
     gpu_tensors = [t.tensor for t in canonical_kv_caches.tensors]
-    cpu_tensors = worker._target._cpu_tensors
+    cpu_tensors = endpoint._cpu_tensors
 
     # randomize all tensors before transfer
     for tensor in gpu_tensors:
@@ -977,13 +977,13 @@ def test_load_waits_for_pending_compute_stream_writes(default_vllm_config) -> No
             [CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page_size_bytes)]
         ],
     )
-    target = LocalRegionTarget(
+    endpoint = LocalCPUEndpoint(
         kv_caches=kv_caches,
         blocks_per_chunk=1,
         num_cpu_chunks=num_blocks,
     )
-    worker = CPUOffloadingWorker(target=target)
-    worker._target._cpu_tensors[0].fill_(sentinel)
+    worker = CPUOffloadingWorker(endpoint=endpoint)
+    endpoint._cpu_tensors[0].fill_(sentinel)
     expected = torch.full((page_size_bytes,), sentinel, dtype=torch.int8)
 
     try:
@@ -1052,12 +1052,12 @@ def test_device_fault_does_not_fail_the_next_kernel_launch(
             [CanonicalKVCacheRef(tensor_idx=0, page_size_bytes=page_size_bytes)]
         ],
     )
-    target = LocalRegionTarget(
+    endpoint = LocalCPUEndpoint(
         kv_caches=kv_caches,
         blocks_per_chunk=1,
         num_cpu_chunks=num_blocks,
     )
-    worker = CPUOffloadingWorker(target=target)
+    worker = CPUOffloadingWorker(endpoint=endpoint)
     handler = worker._store_handler if device_to_cpu else worker._load_handler
     engine = handler._engine
     assert isinstance(engine, TorchCopyEngine)

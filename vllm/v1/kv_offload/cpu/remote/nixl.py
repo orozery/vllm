@@ -4,12 +4,14 @@
 
 from __future__ import annotations
 
-import pickle
 import threading
 
+import msgspec
 import torch
 
 from vllm.v1.kv_offload.base import CanonicalKVCaches
+from vllm.v1.kv_offload.cpu.endpoints.base import CPUEndpoint
+from vllm.v1.kv_offload.cpu.endpoints.remote import RemoteCPUEndpoint
 from vllm.v1.kv_offload.cpu.engines.nixl import (
     NixlAgent,
     NixlCopyEngine,
@@ -24,8 +26,6 @@ from vllm.v1.kv_offload.cpu.remote.base import (
 )
 from vllm.v1.kv_offload.cpu.rows import TensorRows
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
-from vllm.v1.kv_offload.cpu.targets.base import CPUTarget
-from vllm.v1.kv_offload.cpu.targets.remote import RemoteRegionTarget
 
 _MAX_REQUEST_BYTES = 32 << 20
 _MAX_DESCRIPTORS = 8192
@@ -51,7 +51,7 @@ class NixlRemoteBackend(RemoteBackend):
     def __init__(self, engine_id: str):
         self._engine_id = engine_id
         # Keeps the exporter's agent and its registration alive.
-        self._head_agent = None
+        self._head_agent = None  # unref: ignore[unused-attribute]
 
     def validate(self) -> None:
         from vllm.distributed import nixl_utils
@@ -62,7 +62,7 @@ class NixlRemoteBackend(RemoteBackend):
             )
 
     @staticmethod
-    def _agent_name(name: str):
+    def _create_agent(name: str):
         from vllm.distributed import nixl_utils
 
         return nixl_utils.NixlWrapper(
@@ -71,24 +71,23 @@ class NixlRemoteBackend(RemoteBackend):
         )
 
     def export(self, region: SharedOffloadRegion, geometry: RemoteGeometry) -> bytes:
-        agent = self._agent_name(f"{self._engine_id}_head")
+        agent = self._create_agent(f"{self._engine_id}_head")
         base = region._base.data_ptr()
         descs = agent.get_reg_descs([(base, region.total_size_bytes, 0, "")], "DRAM")
         agent.register_memory(descs, backends=["UCX"])
         self._head_agent = agent
-        return pickle.dumps(
-            {"metadata": agent.get_agent_metadata(), "base": base},
-            protocol=pickle.HIGHEST_PROTOCOL,
+        return msgspec.msgpack.encode(
+            {"metadata": agent.get_agent_metadata(), "base": base}
         )
 
-    def create_target(
+    def create_endpoint(
         self,
         kv_caches: CanonicalKVCaches,
         geometry: RemoteGeometry,
         rank: int,
         head_blob: bytes,
-    ) -> CPUTarget:
-        agent = self._agent_name(f"{self._engine_id}_r{rank}")
+    ) -> CPUEndpoint:
+        agent = self._create_agent(f"{self._engine_id}_r{rank}")
         device_index = torch.accelerator.current_device_index()
         registered: set[int] = set()
         regs = []
@@ -104,7 +103,7 @@ class NixlRemoteBackend(RemoteBackend):
             regs.append((tensor.data_ptr(), span, device_index, ""))
         if regs:
             agent.register_memory(agent.get_reg_descs(regs, "VRAM"), backends=["UCX"])
-        head = pickle.loads(head_blob)
+        head = msgspec.msgpack.decode(head_blob)
         head_name = agent.add_remote_agent(head["metadata"])
         head_base = int(head["base"])
 
@@ -179,7 +178,7 @@ class NixlRemoteBackend(RemoteBackend):
                 index=index,
             )
 
-        return RemoteRegionTarget(
+        return RemoteCPUEndpoint(
             cpu_rows=cpu_rows,
             blocks_per_chunk=geometry.blocks_per_chunk,
             layer_refs_per_group=kv_caches.group_data_refs,

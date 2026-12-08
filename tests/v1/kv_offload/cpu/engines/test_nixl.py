@@ -171,6 +171,7 @@ def _engine(
 
 def _batch(src: list[int] | int, dst: list[int] | int, sizes: list[int] | int):
     if isinstance(src, int):
+        assert isinstance(dst, int) and isinstance(sizes, int)
         src, dst, sizes = [src], [dst], [sizes]
     return CopyBatch(
         src_ptrs=np.array(src, dtype=np.uint64),
@@ -377,7 +378,7 @@ def test_abort_in_flight_drains_and_releases() -> None:
     stream.abort()
     agent.block.set()
     with pytest.raises(RuntimeError, match="aborted"):
-        stream.done()
+        stream.synchronize()
     assert agent.released == agent.xfers
 
 
@@ -421,7 +422,7 @@ def test_done_while_posting_is_incomplete() -> None:
         release.wait()
         return original(*args, **kwargs)
 
-    agent.make_prepped_xfer = blocked
+    agent.make_prepped_xfer = blocked  # type: ignore[method-assign]
     stream = engine.new_stream()
     stream.wait_for_compute()
     stream.submit(_batch(device.ctypes.data, PEER_A_BASE, 8), 1)

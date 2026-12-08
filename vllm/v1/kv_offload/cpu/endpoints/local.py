@@ -14,12 +14,12 @@ import torch
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.kv_offload.base import CanonicalKVCacheRef, CanonicalKVCaches
+from vllm.v1.kv_offload.cpu.endpoints.base import CPUEndpoint
 from vllm.v1.kv_offload.cpu.engines.base import CopyEngine
 from vllm.v1.kv_offload.cpu.platforms.base import DeviceRuntime
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
 from vllm.v1.kv_offload.cpu.rows import TensorRows
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
-from vllm.v1.kv_offload.cpu.targets.base import CPUTarget
 
 logger = init_logger(__name__)
 
@@ -137,7 +137,7 @@ def pin_mmap_region(
     )
 
 
-class LocalRegionTarget(CPUTarget):
+class LocalCPUEndpoint(CPUEndpoint):
     """Rows in this worker's own host memory: its view of the shared region, or
     private pinned tensors when there is no region."""
 
