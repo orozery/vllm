@@ -890,6 +890,15 @@ class OffloadingSpec(ABC):
             self.extra_config.get("offload_prompt_only", True)
         )
 
+        # When True, only what loads of complete boundaries read is stored:
+        # the full prompt, and unless offload_prompt_only, the full prompt
+        # followed by its response. Windowed groups (sliding window, chunked
+        # local attention) then store only the retained window below each
+        # boundary instead of every chunk a partial-prefix hit could read.
+        self.offload_complete_boundaries_only: bool = bool(
+            self.extra_config.get("offload_complete_boundaries_only", False)
+        )
+
         # Direction(s) in which this connector's managers may transfer data.
         # A read-only manager never accepts stores; a write-only manager never
         # serves loads.
