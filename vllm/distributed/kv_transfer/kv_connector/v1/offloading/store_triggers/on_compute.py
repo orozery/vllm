@@ -22,7 +22,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
     StoreCandidates,
+    boundary_window_start_chunk,
+    committed_num_tokens,
     final_swa_tail_start_chunk,
+    is_boundary_window_group,
     select_store_candidates,
 )
 from vllm.logger import init_logger
@@ -123,6 +126,24 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         next_idxs = self._next_stored_chunk_idxs.get(req_status.req.request_id)
         if next_idxs is None:
             return 0
+        group_config = self._config.kv_group_configs[config_group_idx]
+        if is_boundary_window_group(self._config, group_config):
+            # The boundary windows are the only reads: the prompt window
+            # around the prompt's end, the sequence window around the
+            # frontier. Both sit at or below the boundary window of the
+            # current committed tokens, so tracking from there is safe, and
+            # the start rises with the frontier to keep the scan bounded.
+            req = req_status.req
+            num_chunks = req_status.storable_chunks(
+                group_config,
+                req_status.group_states[config_group_idx],
+                req_status.num_offloadable_tokens(
+                    committed_num_tokens(req), prompt_only=False
+                ),
+            )
+            return boundary_window_start_chunk(
+                self._config, group_config, req, num_chunks
+            )
         # The final SWA tail at finish can start below the stored progress.
         tail_start = final_swa_tail_start_chunk(
             self._config, req_status, config_group_idx

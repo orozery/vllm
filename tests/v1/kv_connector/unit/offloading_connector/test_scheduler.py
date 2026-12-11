@@ -483,17 +483,24 @@ FINAL_SWA_TAIL_WINDOW = 16
 
 
 def _make_final_swa_tail_scheduler(
-    blocks_per_chunk: int = 1, **parallel_kwargs: int
+    blocks_per_chunk: int = 1,
+    *,
+    offload_prompt_only: bool = False,
+    complete_boundaries_only: bool = False,
+    retention_interval: int | None = None,
+    **parallel_kwargs: int,
 ) -> OffloadingConnectorScheduler:
     """Full attention with 36-token blocks next to a 4-token SWA group with a
     16-token window: the final SWA tail is aligned to 9-block segments."""
     vllm_config = _make_vllm_config(
         extra_config={
             "blocks_per_chunk": blocks_per_chunk,
-            "offload_prompt_only": False,
+            "offload_prompt_only": offload_prompt_only,
+            "offload_complete_boundaries_only": complete_boundaries_only,
         },
         **parallel_kwargs,
     )
+    vllm_config.cache_config.prefix_cache_retention_interval = retention_interval
     vllm_config.speculative_config = None
     vllm_config.kv_events_config = KVEventsConfig(
         enable_kv_cache_events=True, publisher="null"
@@ -561,6 +568,8 @@ def _final_swa_tail_store_block_ids(
     num_computed_tokens: int,
     reuse_while_running: bool,
     reuse: bool,
+    offload_prompt_only: bool = False,
+    complete_boundaries_only: bool = False,
 ) -> tuple[list[int], list[int]]:
     """Run a 1200-token request until it computed num_computed_tokens, and
     finish it.
@@ -576,7 +585,12 @@ def _final_swa_tail_store_block_ids(
 
     """
     prompt_tokens = 1200
-    scheduler = _make_final_swa_tail_scheduler(blocks_per_chunk, **parallel_kwargs)
+    scheduler = _make_final_swa_tail_scheduler(
+        blocks_per_chunk,
+        offload_prompt_only=offload_prompt_only,
+        complete_boundaries_only=complete_boundaries_only,
+        **parallel_kwargs,
+    )
     full_config, swa_config = scheduler.config.kv_group_configs
     request = _make_real_partial_tail_request(scheduler, "req", prompt_tokens)
     num_tokens = max(prompt_tokens, num_computed_tokens + 1)
@@ -1092,6 +1106,197 @@ def test_final_swa_tail_store_skips_reused_blocks(
 
     reused, stores = _final_swa_tail_store_block_ids(*args, reuse=True)
     assert not set(reused) & set(stores)
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("offload_prompt_only", [True, False])
+def test_complete_boundaries_stores_the_prompt_window_when_prefill_ends(
+    offload_prompt_only: bool,
+):
+    """Under offload_complete_boundaries_only, a windowed group stores the
+    prompt window once, at the step prefill completes, before decode slides
+    the GPU window past it; decode steps offer nothing, whatever the prompt
+    clamp. Full-attention groups keep streaming the prompt.
+
+    1200 prompt tokens = 300 SWA chunks; the aligned boundary below is chunk
+    297, so the 16-token window covers chunks 293-299 (window below 297 plus
+    the final partial segment's tail).
+    """
+    scheduler = _make_final_swa_tail_scheduler(
+        offload_prompt_only=offload_prompt_only, complete_boundaries_only=True
+    )
+    full_config, swa_config = scheduler.config.kv_group_configs
+    prompt_tokens = 1200
+    request = _make_real_partial_tail_request(scheduler, "req", prompt_tokens)
+    full_block_ids = list(
+        range(1, cdiv(prompt_tokens, full_config.tokens_per_block) + 1)
+    )
+    swa_block_ids = list(
+        range(
+            FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE,
+            FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE
+            + cdiv(prompt_tokens, swa_config.tokens_per_block),
+        )
+    )
+
+    def stored_swa_block_ids(output: SchedulerOutput) -> list[int]:
+        meta = scheduler.build_connector_meta(output)
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        return [
+            block_id
+            for job in meta.store_jobs.values()
+            if isinstance(job.src_spec, GPULoadStoreSpec)
+            for block_id in job.src_spec.block_ids.tolist()
+            if block_id >= FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE
+        ]
+
+    prefill = SchedulerOutput.make_empty()
+    _schedule_new_request(
+        prefill, request, (full_block_ids, swa_block_ids), prompt_tokens
+    )
+    stored = [
+        block_id
+        for job in scheduler.build_connector_meta(prefill).store_jobs.values()
+        if isinstance(job.src_spec, GPULoadStoreSpec)
+        for block_id in job.src_spec.block_ids.tolist()
+    ]
+    assert any(block_id < FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE for block_id in stored)
+    assert [
+        block_id for block_id in stored if block_id >= FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE
+    ] == [
+        FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE + 293,
+        FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE + 294,
+        FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE + 295,
+        FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE + 296,
+        FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE + 297,
+        FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE + 298,
+        FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE + 299,
+    ]
+
+    request.num_computed_tokens = prompt_tokens
+    request.append_output_token_ids(0)
+    decode = SchedulerOutput.make_empty()
+    decode.scheduled_cached_reqs = CachedRequestData(
+        req_ids=[request.request_id],
+        new_token_ids=[[]],
+        new_block_ids=[None],
+        num_computed_tokens=[request.num_computed_tokens],
+        num_output_tokens=[request.num_output_tokens],
+    )
+    decode.num_scheduled_tokens = {request.request_id: 1}
+    decode.total_num_scheduled_tokens = 1
+    assert stored_swa_block_ids(decode) == []
+
+
+@pytest.mark.cpu_test
+def test_complete_boundaries_stores_the_sequence_window_at_finish():
+    """With the prompt clamp off, the finish drain stores exactly the window
+    below the sequence boundary (the full prompt and response), past the
+    prompt horizon the prompt window stopped at.
+
+    1260 committed tokens = 315 SWA chunks = 35 aligned 9-block segments, so
+    the aligned boundary is chunk 315 and the 16-token window retains the last
+    4 SWA blocks (chunks 311-314); the 5-chunk padded window start at 310 is
+    trimmed by the reachable-block mask.
+    """
+    scheduler = _make_final_swa_tail_scheduler(complete_boundaries_only=True)
+    full_config, swa_config = scheduler.config.kv_group_configs
+    prompt_tokens = 1200
+    num_computed_tokens = 1260
+    request = _make_real_partial_tail_request(scheduler, "req", prompt_tokens)
+    num_tokens = num_computed_tokens + 1
+    full_block_ids = list(range(1, cdiv(num_tokens, full_config.tokens_per_block) + 1))
+    swa_block_ids = list(
+        range(
+            FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE,
+            FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE
+            + cdiv(num_tokens, swa_config.tokens_per_block),
+        )
+    )
+
+    prefill = SchedulerOutput.make_empty()
+    _schedule_new_request(
+        prefill, request, (full_block_ids, swa_block_ids), prompt_tokens
+    )
+    scheduler.build_connector_meta(prefill)
+    request.num_computed_tokens = num_computed_tokens
+    for _ in range(num_tokens - prompt_tokens):
+        request.append_output_token_ids(0)
+
+    request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    scheduler.request_finished(request)
+    finish = SchedulerOutput.make_empty()
+    finish.finished_req_ids = {request.request_id}
+    meta = scheduler.build_connector_meta(finish)
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    swa_stored = [
+        block_id
+        for job_id, job in meta.store_jobs.items()
+        if scheduler._job_statuses[job_id].req_id == request.request_id
+        and isinstance(job.src_spec, GPULoadStoreSpec)
+        for block_id in job.src_spec.block_ids.tolist()
+        if block_id >= FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE
+    ]
+    assert swa_stored == [
+        FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE + 311,
+        FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE + 312,
+        FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE + 313,
+        FINAL_SWA_TAIL_SWA_BLOCK_ID_BASE + 314,
+    ]
+
+
+@pytest.mark.cpu_test
+def test_complete_boundaries_prompt_only_stores_nothing_at_finish():
+    """With offload_prompt_only, the prompt is the last boundary, so the
+    finish drain stores no windowed chunk: the prompt window stored when
+    prefill ended is all there is."""
+    args = (
+        1,
+        {},
+        RequestStatus.FINISHED_LENGTH_CAPPED,
+        1260,
+        False,
+    )
+    _, finish_stores = _final_swa_tail_store_block_ids(
+        *args, reuse=False, offload_prompt_only=True, complete_boundaries_only=True
+    )
+    assert finish_stores == []
+
+
+@pytest.mark.cpu_test
+def test_complete_boundaries_finish_store_skips_reused_blocks():
+    """The sequence-window drain must not copy window blocks the core
+    already gave to another request. The window sits past the prompt
+    horizon, above the prompt window's start, so only reuse tracking that
+    keeps pace with the advancing frontier keeps its blocks safe to read."""
+    args = (
+        1,
+        {},
+        RequestStatus.FINISHED_LENGTH_CAPPED,
+        1260,
+        False,
+    )
+    reusable, clean_stores = _final_swa_tail_store_block_ids(
+        *args, reuse=False, complete_boundaries_only=True
+    )
+    # The window reads blocks that the core can give away.
+    assert set(reusable) & set(clean_stores)
+
+    reused, stores = _final_swa_tail_store_block_ids(
+        *args, reuse=True, complete_boundaries_only=True
+    )
+    assert not set(reused) & set(stores)
+
+
+@pytest.mark.cpu_test
+def test_complete_boundaries_rejects_retention_interval():
+    """Retention keeps replay-boundary tails outside the boundary windows,
+    so boundary restriction refuses to combine with
+    prefix_cache_retention_interval."""
+    with pytest.raises(ValueError, match="offload_complete_boundaries_only"):
+        _make_final_swa_tail_scheduler(
+            complete_boundaries_only=True, retention_interval=16
+        )
 
 
 @pytest.mark.cpu_test
@@ -6565,7 +6770,7 @@ def test_offload_prompt_only(request_runner, async_scheduling: bool):
     """offload_prompt_only=True offloads prompt blocks but never decode blocks.
 
     Setup: a 2-chunk prompt followed by enough decode tokens to fill
-    4 more offloaded chunks. The flag clamps the offloadable token count to the
+    4 more offloaded chunks. The scope clamps the offloadable token count to the
     prompt length, so only the prompt's blocks (GPU offsets 0-5) are ever
     eligible for store; the decode blocks (offsets >= 6) are skipped.
 
@@ -6677,7 +6882,7 @@ def test_stale_block_scan_stops_at_offload_token_limit(
 def test_aborted_session_update_stores_no_reallocated_block(
     request_runner, async_scheduling: bool
 ):
-    """A streaming update raises a session's offload_prompt_only limit over its
+    """A streaming update raises a session's prompt-only limit over its
     last turn's decode. Aborted before it is scheduled again, the session
     stores from those positions, so none of them may still name a
     sliding-window block that was freed and reallocated during the decode.

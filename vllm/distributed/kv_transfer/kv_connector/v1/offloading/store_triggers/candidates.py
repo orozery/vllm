@@ -34,6 +34,46 @@ class StoreCandidates(NamedTuple):
     group_ranges: list[tuple[int, int]]
 
 
+def is_boundary_window_group(
+    config: SchedulerOffloadConfig, group_config: GroupOffloadConfig
+) -> bool:
+    """Whether the group stores only the boundary windows.
+
+    Only windowed groups (sliding window, chunked local attention) can drop
+    their mid-request chunks under offload_complete_boundaries_only; a
+    full-attention load of a complete boundary reads its whole prefix, and
+    recurrent groups hand off state blocks instead.
+    """
+    return (
+        config.offload_complete_boundaries_only
+        and group_config.sliding_window_size_in_chunks is not None
+        and not group_config.requires_cow_source
+    )
+
+
+def boundary_window_start_chunk(
+    config: SchedulerOffloadConfig,
+    group_config: GroupOffloadConfig,
+    req: Request,
+    num_chunks: int,
+) -> int:
+    """First chunk a load of the boundary at chunk `num_chunks` reads.
+
+    The load hits an alignment-aligned boundary at or below it and reads the
+    retained window below that, so a store serving it must cover the window
+    below the aligned end, not just the final partial segment. The
+    reachable-block mask trims any over-extension below the window.
+    """
+    window = group_config.load_window_size_in_chunks(req.num_tokens)
+    assert window is not None
+    alignment_blocks = _final_swa_alignment_blocks(config, group_config)
+    if alignment_blocks is not None and alignment_blocks >= config.blocks_per_chunk:
+        num_chunks = _segment_start_chunk(
+            config.blocks_per_chunk, alignment_blocks, num_chunks
+        )
+    return max(0, num_chunks - window)
+
+
 def select_store_candidates(
     config: SchedulerOffloadConfig,
     scheduler_output: SchedulerOutput,
@@ -60,12 +100,31 @@ def select_store_candidates(
     if req.status is RequestStatus.FINISHED_ABORTED:
         num_tokens_after_batch = req.num_computed_tokens
     elif req.is_finished():
-        num_tokens_after_batch = _committed_num_tokens(req)
+        num_tokens_after_batch = committed_num_tokens(req)
     else:
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens[req.request_id]
         num_tokens_after_batch = req.num_computed_tokens + num_scheduled_tokens
 
-    num_offloadable_tokens = req_status.num_offloadable_tokens(num_tokens_after_batch)
+    # Chunks stream as they are computed, clamped to the prompt under
+    # offload_prompt_only. Boundary restriction stops the stream only for
+    # windowed groups, whose mid-request chunks are dead by their boundary;
+    # their prompt still streams and their response drains at finish,
+    # unclamped unless offload_prompt_only keeps the prompt as the last
+    # boundary.
+    num_offloadable_tokens = req_status.num_offloadable_tokens(
+        num_tokens_after_batch, prompt_only=config.offload_prompt_only
+    )
+    windowed_streaming_tokens = (
+        req_status.num_offloadable_tokens(num_tokens_after_batch, prompt_only=True)
+        if config.offload_complete_boundaries_only
+        else num_offloadable_tokens
+    )
+    # The sequence boundary ends at the sequence end, past the prompt clamp.
+    sequence_boundary_tokens = (
+        req_status.num_offloadable_tokens(num_tokens_after_batch, prompt_only=False)
+        if config.offload_complete_boundaries_only and not config.offload_prompt_only
+        else None
+    )
     prompt_offloadable_tokens = req_status.num_offloadable_tokens(req.num_prompt_tokens)
 
     # Filter out chunks skipped due to sliding window attention / SSM
@@ -86,20 +145,64 @@ def select_store_candidates(
     for config_group_idx, (group_config, group_state, stored_chunk_idx) in enumerate(
         zip(config.kv_group_configs, req_status.group_states, start_chunk_idxs)
     ):
+        boundary_window_group = is_boundary_window_group(config, group_config)
         num_chunks = req_status.storable_chunks(
-            group_config, group_state, num_offloadable_tokens
+            group_config,
+            group_state,
+            windowed_streaming_tokens
+            if boundary_window_group
+            else num_offloadable_tokens,
         )
 
-        start_chunk_idx = stored_chunk_idx
+        if boundary_window_group:
+            if req.is_finished():
+                if sequence_boundary_tokens is None:
+                    # The prompt window was stored when prefill ended, and
+                    # the prompt is the last boundary this scope stores.
+                    group_store_ranges.append((num_chunks, num_chunks))
+                    continue
+                num_chunks = req_status.storable_chunks(
+                    group_config, group_state, sequence_boundary_tokens
+                )
+                # The window was never offered below its start, so unlike the
+                # final SWA tail, stored progress does not lower it.
+                start_chunk_idx = boundary_window_start_chunk(
+                    config, group_config, req, num_chunks
+                )
+            elif (
+                req.num_output_tokens == 0
+                and num_tokens_after_batch >= req.num_prompt_tokens
+            ):
+                # The prompt boundary completes once, when prefill ends; its
+                # window is captured then, before decode slides the GPU
+                # window past it. A fully cached prompt completes it at the
+                # request's first step the same way.
+                num_chunks = req_status.storable_chunks(
+                    group_config, group_state, prompt_offloadable_tokens
+                )
+                start_chunk_idx = boundary_window_start_chunk(
+                    config, group_config, req, num_chunks
+                )
+            else:
+                # A windowed chunk offered mid-request is dead by its
+                # boundary.
+                group_store_ranges.append((num_chunks, num_chunks))
+                continue
+        else:
+            start_chunk_idx = stored_chunk_idx
         prompt_horizon_chunks = (
             prompt_offloadable_tokens // group_config.tokens_per_chunk
         )
         final_swa_alignment_blocks = _final_swa_alignment_blocks(config, group_config)
+        # The boundary-window branches above already placed the start; the
+        # reconsider skip would drop their below-progress chunks, which were
+        # never offered under boundary restriction.
         reconsider_final_swa_tail = (
             req.is_finished()
             and num_chunks != prompt_horizon_chunks
             and config.retention_interval is None
             and final_swa_alignment_blocks is not None
+            and not boundary_window_group
         )
         if config.retention_interval is not None:
             store_horizon_chunks = None
@@ -274,12 +377,12 @@ def final_swa_tail_start_chunk(
     num_chunks = req_status.storable_chunks(
         group_config,
         req_status.group_states[config_group_idx],
-        req_status.num_offloadable_tokens(_committed_num_tokens(req_status.req)),
+        req_status.num_offloadable_tokens(committed_num_tokens(req_status.req)),
     )
     return _segment_start_chunk(config.blocks_per_chunk, alignment_blocks, num_chunks)
 
 
-def _committed_num_tokens(req: Request) -> int:
+def committed_num_tokens(req: Request) -> int:
     """The tokens of a finished request that the GPU prefix cache commits.
 
     For a running request, this is a lower bound of the value at finish.

@@ -112,6 +112,8 @@ class SchedulerOffloadConfig(NamedTuple):
     # Lookahead block hashes already cover positions past the computed tokens.
     num_hash_lookahead_tokens: int = 0
     cache_hit_alignment_tokens: int | None = None
+    # Only what loads of complete boundaries read is stored.
+    offload_complete_boundaries_only: bool = False
 
     @property
     def supports_handoff(self) -> bool:
@@ -208,6 +210,15 @@ class SchedulerOffloadConfig(NamedTuple):
             and spec.tokens_per_hash % dcp_world_size == 0
         )
 
+        if spec.offload_complete_boundaries_only and retention_interval is not None:
+            # 0 is active too: it drops the dense tails but still keeps the
+            # replay-boundary tails, which the boundary windows do not cover.
+            raise ValueError(
+                "offload_complete_boundaries_only is incompatible with "
+                f"prefix_cache_retention_interval ({retention_interval}): "
+                "retention keeps replay-boundary tails that the complete "
+                "boundaries do not cover."
+            )
         if retention_interval is not None and retention_interval != 0:
             if kv_cache_config.has_mamba_layers:
                 raise ValueError(
@@ -259,6 +270,7 @@ class SchedulerOffloadConfig(NamedTuple):
             ),
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             cache_hit_alignment_tokens=cache_hit_alignment,
+            offload_complete_boundaries_only=spec.offload_complete_boundaries_only,
         )
 
 
@@ -435,14 +447,34 @@ class RequestOffloadState:
             limits.append(self.req.num_prompt_tokens)
         return min((n for n in limits if n is not None), default=None)
 
-    def num_offloadable_tokens(self, num_computed_tokens: int) -> int:
+    def num_offloadable_tokens(
+        self, num_computed_tokens: int, *, prompt_only: bool | None = None
+    ) -> int:
+        """Offloadable tokens at `num_computed_tokens` computed tokens.
+
+        prompt_only clamps to the prompt boundary; None follows
+        offload_prompt_only.
+        """
         # Only hashed tokens can be keyed; lookahead hashes lag the tokens.
         num = min(
             num_computed_tokens,
             self.req.num_tokens,
             len(self.req.block_hashes) * self.config.tokens_per_hash,
         )
-        limit = self.offload_token_limit
+        if prompt_only is None:
+            prompt_only = self.config.offload_prompt_only
+        limit = (
+            min(
+                (
+                    n
+                    for n in (self.max_offload_tokens, self.req.num_prompt_tokens)
+                    if n is not None
+                ),
+                default=None,
+            )
+            if prompt_only
+            else self.max_offload_tokens
+        )
         return num if limit is None else min(num, limit)
 
     def register_boundary_key(self, group_idx: int, boundary_tokens: int) -> OffloadKey:
