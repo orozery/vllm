@@ -3372,6 +3372,39 @@ class TestStoreUsage:
             max_store_usage_ratio=ratio,
         )
 
+    @pytest.mark.parametrize(("num_reads", "num_stores"), [(2, 4), (6, 2)])
+    def test_store_leaves_room_for_committed_promotions(
+        self, manager_lock, num_reads, num_stores
+    ):
+        """Two readers share one lazy promotion in an eight-slot, half-capped pool."""
+        primary = self._make_primary()
+        tier = ExampleSecondaryTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=_parent_ctx(primary.get_kv_memoryview(), manager_lock),
+            tier_type="example",
+        )
+        manager = TieringOffloadingManager(
+            lock=manager_lock, primary_tier=primary, secondary_tiers=[tier]
+        )
+        reads = to_keys(range(num_reads))
+        tier.chunks.update(dict.fromkeys(reads, True))
+        readers = [ReqContext("r1"), ReqContext("r2")]
+        for reader in readers:
+            manager.on_new_request(reader)
+            for key in reads:
+                assert manager.lookup(key, reader) is LookupResult.HIT_PENDING
+            assert manager.commit_hits(reads, reader) is not None
+
+        manager.on_new_request(_CTX)
+        writes = to_keys(range(10, 18))
+        out = manager.prepare_store(writes, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        assert out is not None
+        manager.on_schedule_end(ScheduleEndContext((), (), ("r1", "r2")))
+        for key in reads:
+            assert manager.lookup(key, readers[0]) is LookupResult.HIT
+        assert out.keys_to_store == writes[:num_stores]
+        assert out.keys_to_retry == writes[num_stores:]
+
     def test_pending_writes_consume_the_store_usage_cap(self):
         primary = self._make_primary()
         req_ctx = ReqContext(req_id="req")

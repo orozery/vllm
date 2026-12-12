@@ -321,8 +321,11 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         *,
         trigger: StoreTrigger,
         drain: bool = False,
+        pending_loads: set[OffloadKey] | None = None,
     ) -> PrepareStoreOutput | None:
-        output = super().prepare_store(keys, req_context, trigger=trigger, drain=drain)
+        output = self._prepare_store(
+            keys, req_context, trigger=trigger, drain=drain, pending_loads=pending_loads
+        )
         if output is not None:
             self._store_write_pending += len(output.keys_to_store)
         return output
@@ -335,7 +338,7 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> PrepareStoreOutput | None:
         """Prepare a secondary-to-primary write. It has no store trigger."""
-        return self._prepare_store(keys, req_context)
+        return self._prepare_store(keys, req_context, trigger=None)
 
     def complete_write(
         self,
@@ -1459,12 +1462,24 @@ class TieringOffloadingManager(OffloadingManager):
         self._process_finished_jobs()
         state = self._get_req_state(req_context)
 
-        # Step 2: Store to primary tier (new chunks only).
-        # Cascading of these newly-stored chunks to participating tiers
-        # happens later in complete_store(), after the GPU→Primary transfer
-        # completes.
+        # Step 2: Only retryable background stores yield to committed promotions.
+        # Skip the plan walk when the full offer and all promotions fit.
+        inflight = self._inflight_promotion_keys
+        pending_loads: set[OffloadKey] | None = None
+        if (
+            inflight
+            and trigger is StoreTrigger.ON_COMPUTE
+            and not state.request_level_tiers
+            and len(keys) + len(inflight) > self.primary_tier.get_num_available_chunks()
+        ):
+            # Multiple requests can share a promotion.
+            pending_loads = set()
+            for req in self._req_state.values():
+                if req.plan_sources:
+                    pending_loads.update(req.plan_sources.keys() & inflight)
+
         primary_result = self.primary_tier.prepare_store(
-            keys, req_context, trigger=trigger, drain=drain
+            keys, req_context, trigger=trigger, drain=drain, pending_loads=pending_loads
         )
 
         if primary_result is None:
