@@ -396,22 +396,16 @@ class CPUOffloadingManager(OffloadingManager):
         trigger: StoreTrigger,
         drain: bool = False,
     ) -> PrepareStoreOutput | None:
-        return self._prepare_store(
-            keys,
-            req_context,
-            allow_partial=True,
-            record_stored=True,
-            drain=drain,
-        )
+        return self._prepare_store(keys, req_context, trigger=trigger, drain=drain)
 
     def _prepare_store(
         self,
         keys: Collection[OffloadKey],
         req_context: ReqContext,
         *,
-        allow_partial: bool = False,
+        trigger: StoreTrigger | None,
         drain: bool = False,
-        record_stored: bool = False,
+        pending_loads: set[OffloadKey] | None = None,
     ) -> PrepareStoreOutput | None:
         keys = list(keys)
         # Expire elapsed leases before eviction and re-insert, even when an idle
@@ -473,18 +467,16 @@ class CPUOffloadingManager(OffloadingManager):
             )
 
         keys_to_retry: list[OffloadKey] = []
-        if allow_partial:
-            # Offered chunks are not evicted, so they are not room for the offer.
-            num_storable_keys = (
-                self._get_num_free_chunks()
-                + self._num_evictable_cache_chunks
-                - len(evictable_existing_keys)
-            )
-            # Cap the store-attributed occupancy, leaving the rest for loads.
-            used = self._store_usage_chunks()
-            num_storable_keys = min(
-                num_storable_keys, max(0, self._store_chunk_limit - used)
-            )
+        if trigger is not None:
+            # Offered residents are protected only during this call. A pending
+            # load can evict them, so the two reservations can overlap.
+            reserved = len(evictable_existing_keys)
+            if pending_loads:
+                missing = sum(self._policy.get(key) is None for key in pending_loads)
+                reserved = max(reserved, missing)
+            available = self.get_num_available_chunks() - reserved
+            store_budget = self._store_chunk_limit - self._store_usage_chunks()
+            num_storable_keys = max(0, min(available, store_budget))
             if len(keys_to_store) > num_storable_keys:
                 # Store the lowest positions, so that the groups stay aligned.
                 order = {
@@ -576,7 +568,7 @@ class CPUOffloadingManager(OffloadingManager):
         self._num_write_pending_chunks += len(keys_to_store)
         state.inserted_keys.update(keys_to_store)
         # Promotions are not recorded, so a request-scoped invalidate keeps them.
-        if record_stored and state.stored_keys is not None:
+        if trigger is not None and state.stored_keys is not None:
             state.stored_keys.update(keys_to_store)
 
         # build store specs for allocated chunks
