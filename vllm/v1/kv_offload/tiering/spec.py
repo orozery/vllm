@@ -66,6 +66,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingHistogramMetadata,
     OffloadingManager,
     OffloadingMetricMetadata,
+    OffloadingParent,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
@@ -126,7 +127,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     "Histogram of blocking time spent in a per-chunk tier lookup "
                     "that resolved as a hit or miss, labeled by tier, in seconds. "
                     "DEPRECATED in v0.36.0, hidden in v0.37.0 and removed in "
-                    "v0.38.0. Use vllm:kv_offload_tiering_lookup_sync_time_seconds "
+                    "v0.38.0. Use vllm:kv_offload_tiering_lookup_time_seconds "
                     "and vllm:kv_offload_tiering_lookup_keys_queried instead."
                 ),
                 labelnames=(TIER_LABEL,),
@@ -145,19 +146,19 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 ),
             )
         )
-        metrics[TieringOffloadingMetrics.LOOKUP_SYNC_TIME] = OffloadingCounterMetadata(
+        metrics[TieringOffloadingMetrics.LOOKUP_TIME] = OffloadingCounterMetadata(
             documentation=(
-                "Total blocking time spent in tier lookup calls, whatever their "
-                "result, in seconds, labeled by tier."
+                "Total time spent in tier lookup calls, including off-step "
+                "refreshes, whatever their result, in seconds, labeled by tier."
             ),
             labelnames=(TIER_LABEL,),
         )
         metrics[TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED] = (
             OffloadingCounterMetadata(
                 documentation=(
-                    "Number of keys covered by the lookup calls timed in "
-                    "vllm:kv_offload_tiering_lookup_sync_time_seconds, labeled "
-                    "by tier."
+                    "Number of keys covered by the lookup calls counted in "
+                    "vllm:kv_offload_tiering_lookup_time_seconds, "
+                    "including off-step refreshes, labeled by tier."
                 ),
                 labelnames=(TIER_LABEL,),
             )
@@ -432,7 +433,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         self._engine_id = config.engine_id
 
     @override
-    def get_manager(self) -> OffloadingManager:
+    def get_manager(
+        self, offloading_parent: OffloadingParent | None
+    ) -> OffloadingManager:
         """Get the TieringOffloadingManager.
 
         Creates a TieringOffloadingManager with:
@@ -498,6 +501,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     primary_tier=primary_tier,
                     secondary_tiers=secondary_tiers,
                     tier_poll_interval_s=self.tier_poll_interval_s,
+                    offloading_parent=offloading_parent,
                 )
                 self._manager = tiering_manager
             except Exception:

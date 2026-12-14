@@ -107,7 +107,7 @@ def test_tiering_metrics_tracker_records_lookup_sync_time():
     assert stats is not None
     values = stats.data["data"]
     # Every call counts, whatever its result.
-    assert values[TieringOffloadingMetrics.LOOKUP_SYNC_TIME][label] == 1.0
+    assert values[TieringOffloadingMetrics.LOOKUP_TIME][label] == 1.0
     assert values[TieringOffloadingMetrics.LOOKUP_KEYS_QUERIED][label] == 4
     assert values[TieringOffloadingMetrics.CHUNK_QUERIES][label] == 2
     # The deprecated histogram keeps one sample per chunk.

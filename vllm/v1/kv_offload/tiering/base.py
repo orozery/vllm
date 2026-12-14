@@ -54,7 +54,7 @@ class TieringOffloadingMetrics:
     """Metric names for TieringOffloadingManager."""
 
     LOOKUP_SYNC_DELAY = "vllm:kv_offload_tiering_lookup_sync_delay_seconds"
-    LOOKUP_SYNC_TIME = "vllm:kv_offload_tiering_lookup_sync_time_seconds"
+    LOOKUP_TIME = "vllm:kv_offload_tiering_lookup_time_seconds"
     LOOKUP_KEYS_QUERIED = "vllm:kv_offload_tiering_lookup_keys_queried"
     LOOKUP_ASYNC_DELAY = "vllm:kv_offload_tiering_lookup_async_delay_seconds"
     READ_BYTES = "vllm:kv_offload_tiering_read_bytes"
@@ -260,6 +260,15 @@ class ParentManager(ABC):
         report_demand().
         """
 
+    @abstractmethod
+    def refresh_request(self, req_id: str) -> None:
+        """Enqueue a refresh request for this request.
+
+        Called under the manager's lock. Enqueue-only: it runs no connector
+        code on the caller's thread; the manager decides when to ask the
+        connector to refresh the lookup.
+        """
+
 
 class SecondaryTierManager(ABC):
     """Abstract interface for managing a single non-primary offloading tier.
@@ -366,6 +375,9 @@ class SecondaryTierManager(ABC):
         Args:
             key: Offload key to look up.
             req_context: per-request context (e.g. kv_transfer_params).
+
+        May run on the tier-poll thread under the manager's lock; it must not
+        block.
 
         Returns:
             HIT if the chunk is present and ready,

@@ -93,7 +93,7 @@ class TieringMetricsTracker:
     ) -> None:
         # Every sync lookup call counts, whatever its result.
         self._stats.increase_counter(
-            TieringOffloadingMetrics.LOOKUP_SYNC_TIME,
+            TieringOffloadingMetrics.LOOKUP_TIME,
             lookup_duration,
             labelvalues=tier_label,
         )
@@ -133,6 +133,16 @@ class TieringMetricsTracker:
         else:
             state.active_cascade_count += 1
             state.primary_read_chunk_count += len(transfer_job.chunk_ids)
+
+    def on_job_unregistered(self, job_metadata: _JobMetadataLike) -> None:
+        """Undo `on_job_registered` for a job that was never submitted."""
+        transfer_job = job_metadata.transfer_job
+        state = self._tier_states[job_metadata.tier_idx]
+        if transfer_job.is_promotion:
+            state.active_promotion_count -= 1
+        else:
+            state.active_cascade_count -= 1
+            state.primary_read_chunk_count -= len(transfer_job.chunk_ids)
 
     def on_job_finished(
         self, job_metadata: _JobMetadataLike, result: JobResult
