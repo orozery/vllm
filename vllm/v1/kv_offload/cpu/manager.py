@@ -595,6 +595,7 @@ class CPUOffloadingManager(OffloadingManager):
             allow_partial=True,
             record_stored=True,
             drain=drain,
+            trigger=trigger,
         )
 
     def _prepare_store(
@@ -606,6 +607,7 @@ class CPUOffloadingManager(OffloadingManager):
         allow_partial: bool = False,
         drain: bool = False,
         record_stored: bool = False,
+        trigger: StoreTrigger | None = None,
     ) -> PrepareStoreOutput | None:
         if not isinstance(keys, list):
             keys = list(keys)
@@ -648,7 +650,12 @@ class CPUOffloadingManager(OffloadingManager):
         if self.counts is not None:
             admitted_keys: list[OffloadKey] = []
             for key in keys_to_store:
-                if self.counts.get(key, 0) >= self.store_threshold:
+                # A demanded chunk is not a speculative cache candidate: the
+                # reuse the threshold waits for has already happened.
+                if (
+                    trigger is StoreTrigger.ON_DEMAND
+                    or self.counts.get(key, 0) >= self.store_threshold
+                ):
                     admitted_keys.append(key)
                 elif key not in state.counted_keys:
                     self.stores_skipped_in_current_batch += 1

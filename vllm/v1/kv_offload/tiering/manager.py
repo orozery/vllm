@@ -115,6 +115,9 @@ class RequestState:
     req_context: ReqContext
     pending_primary_store_keys: int = 0
     is_finished: bool = False
+    # A staged device claim's store re-creates the primary's per-request state,
+    # so the primary is finished only once the request finalizes without one.
+    primary_finish_deferred: bool = False
     request_level_tiers: set[int] | None = None
     skip_cascade_tiers: set[int] | None = None
     pending_cascade_keys: list[OffloadKey] = field(default_factory=list)
@@ -128,6 +131,26 @@ class RequestState:
 
     # Promotion jobs submitted on account of this request.
     promotion_job_ids: set[JobId] = field(default_factory=set)
+
+    # Keys for which a device claim failed or found nothing at claim time; a
+    # device claim is tried once per request.
+    device_missing: set[OffloadKey] = field(default_factory=set)
+    # Device-held keys a tier claimed, handed to the connector at the next
+    # on_schedule_end().
+    pending_device_claims: set[OffloadKey] = field(default_factory=set)
+    # Keys handed to the connector to store; removed once the primary settles
+    # them or the ON_DEMAND store completes.
+    staged_device_claims: set[OffloadKey] = field(default_factory=set)
+
+    def has_device_work(self) -> bool:
+        """Whether a device claim or a staged claim is still pending."""
+        return bool(self.pending_device_claims or self.staged_device_claims)
+
+    def reset_device(self) -> None:
+        """Drop every device answer and the work queued from it."""
+        self.device_missing.clear()
+        self.pending_device_claims.clear()
+        self.staged_device_claims.clear()
 
 
 PrimaryAllocFn = Callable[
@@ -1039,7 +1062,7 @@ class TieringOffloadingManager(OffloadingManager):
         # Poll first so a promotion that finished since the last call is
         # already reflected as HIT (not stale HIT_PENDING/MISS) below.
         self._maybe_process_finished_jobs()
-        self._record_req_context(req_context)
+        state = self._record_req_context(req_context)
 
         primary_results = self._lookup_tier(
             self.primary_tier,
@@ -1064,7 +1087,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         if unresolved:
             failed = req_context.req_id in self._promotion_failed_requests
-            self._lookup_secondary(
+            unresolved = self._lookup_secondary(
                 keys,
                 req_context,
                 exclude_tier_idx,
@@ -1079,6 +1102,8 @@ class TieringOffloadingManager(OffloadingManager):
                 ),
                 hit_result=LookupResult.MISS if failed else LookupResult.HIT_PENDING,
             )
+            if exclude_tier_idx is not None and state is not None:
+                self._lookup_device(keys, state, unresolved, results)
         return results
 
     def _lookup_tier(
@@ -1141,6 +1166,33 @@ class TieringOffloadingManager(OffloadingManager):
             if not unresolved:
                 break
         return unresolved
+
+    def _lookup_device(
+        self,
+        keys: Sequence[OffloadKey],
+        state: RequestState,
+        unresolved: list[int],
+        results: list[LookupResult],
+    ) -> None:
+        """Record the parent's answer for each key no tier holds.
+
+        The device is one more source a tier may claim from, not a tier: the
+        local request path never reaches it, and its answer is advisory.
+        """
+        parent = self._offloading_parent
+        device_idx = [
+            idx
+            for idx in unresolved
+            if results[idx] is LookupResult.MISS
+            and keys[idx] not in state.device_missing
+        ]
+        if parent is None or not device_idx:
+            return
+        answers = parent.lookup([keys[idx] for idx in device_idx], state.req_context)
+        for idx, answer in zip(device_idx, answers, strict=True):
+            results[idx] = (
+                LookupResult.HIT_PENDING if answer is LookupResult.HIT else answer
+            )
 
     @override
     def commit_hits(
@@ -1298,11 +1350,13 @@ class TieringOffloadingManager(OffloadingManager):
         state.req_context = req_context
         return state
 
-    def _record_req_context(self, req_context: ReqContext) -> None:
-        """Store this call's context on the request's state, if it is tracked."""
+    def _record_req_context(self, req_context: ReqContext) -> RequestState | None:
+        """Store this call's context on the request's state, if it is tracked,
+        and return that state."""
         state = self._req_state.get(req_context.req_id)
         if state is not None:
             state.req_context = req_context
+        return state
 
     def _release_plan(self, req_id: str) -> None:
         """Drop a request's committed plan, releasing everything it took."""
@@ -1399,11 +1453,46 @@ class TieringOffloadingManager(OffloadingManager):
         self._queue_promotion(tier_idx, key, position, req_context)
         return True
 
+    def _claim_device_source(
+        self,
+        missing: list[OffloadKey],
+        req_context: ReqContext,
+        pending: list[OffloadKey],
+    ) -> list[OffloadKey]:
+        """Move keys the device holds, or is still answering for, out of
+        `missing`, and queue their device claims."""
+        parent = self._offloading_parent
+        state = self._req_state.get(req_context.req_id)
+        if parent is None or state is None or not missing:
+            return missing
+        candidates = [key for key in missing if key not in state.device_missing]
+        if not candidates:
+            return missing
+        answers = parent.lookup(candidates, req_context)
+        assert len(answers) == len(candidates)
+        claimed: set[OffloadKey] = set()
+        for key, answer in zip(candidates, answers):
+            if answer is LookupResult.MISS:
+                continue
+            claimed.add(key)
+            pending.append(key)
+            if answer is LookupResult.HIT:
+                state.pending_device_claims.add(key)
+        return [key for key in missing if key not in claimed]
+
     def _is_landing(self, key: OffloadKey, req_context: ReqContext) -> bool:
-        """Whether `key` is queued or being promoted, or written into the
-        primary, so it lands without another claim."""
+        """Whether `key` is queued or being promoted or stored, or written
+        into the primary, so it lands without another claim."""
+        state = self._req_state.get(req_context.req_id)
         return (
             key in self._inflight_promotion_keys
+            or (
+                state is not None
+                and (
+                    key in state.pending_device_claims
+                    or key in state.staged_device_claims
+                )
+            )
             or self.primary_tier.lookup([key], req_context)[0]
             is LookupResult.HIT_PENDING
         )
@@ -1715,6 +1804,49 @@ class TieringOffloadingManager(OffloadingManager):
             submitted.add(entry.req_context.req_id)
         return submitted
 
+    def _reconcile_staged_device_claims(self) -> None:
+        """Settle staged device claims against what the primary now holds.
+
+        A HIT landed; a MISS was dropped by the parent or not taken by the
+        primary, so the key becomes device-missing (a device claim is tried
+        once per request). A HIT_PENDING store is in flight and stays staged
+        until complete_store().
+        """
+        for req_id, state in list(self._req_state.items()):
+            staged = state.staged_device_claims
+            if not staged:
+                continue
+            keys = list(staged)
+            pending: set[OffloadKey] = set()
+            for key, result in zip(
+                keys, self.primary_tier.lookup(keys, state.req_context)
+            ):
+                if result is LookupResult.HIT_PENDING:
+                    pending.add(key)
+                elif result is LookupResult.MISS:
+                    state.device_missing.add(key)
+            staged.intersection_update(pending)
+            self._maybe_finalize_request(req_id)
+
+    def _request_device_stores(self) -> None:
+        """Ask the parent to store the device copies tiers claimed.
+
+        The parent resolves each key at its next step and drops one the device
+        no longer holds; the primary's MISS then makes it device-missing.
+        """
+        parent = self._offloading_parent
+        if parent is None:
+            return
+        for req_id, state in list(self._req_state.items()):
+            claims = state.pending_device_claims
+            if not claims:
+                continue
+            state.pending_device_claims = set()
+            keys = sorted(claims)
+            state.staged_device_claims.update(keys)
+            parent.request_store(keys, state.req_context)
+            self._maybe_finalize_request(req_id)
+
     def _process_ready_lookups(
         self, tiers: Collection[SecondaryTierManager] | None = None
     ) -> None:
@@ -2007,6 +2139,11 @@ class TieringOffloadingManager(OffloadingManager):
         dropped_keys = self.primary_tier.complete_store(
             keys, positions, req_context, trigger=trigger, success=success
         )
+        if trigger is StoreTrigger.ON_DEMAND:
+            state.staged_device_claims.difference_update(keys)
+            # A device claim is tried once: a failed or dropped key is
+            # recomputed by the peer instead of claimed again.
+            state.device_missing.update(keys if not success else dropped_keys)
         if success:
             self._pin_for_plans(keys)
 
@@ -2092,6 +2229,9 @@ class TieringOffloadingManager(OffloadingManager):
                     to_promote.append((source_tier, key))
             else:
                 (pending if result is LookupResult.RETRY else missing).append(key)
+
+        if promote:
+            missing = self._claim_device_source(missing, req_context, pending)
 
         job: TieringTransferJob | None = None
         # Pin residents now: a promotion claims its primary slot later, when it
@@ -2183,9 +2323,14 @@ class TieringOffloadingManager(OffloadingManager):
         *,
         exclude_tier_idx: int | None = None,
     ) -> None:
-        self.primary_tier.on_request_finished(req_context)
         state = self._get_req_state(req_context)
         state.is_finished = True
+        # Nobody waits for a queued claim once the request finished.
+        state.pending_device_claims.clear()
+        if state.staged_device_claims:
+            state.primary_finish_deferred = True
+        else:
+            self.primary_tier.on_request_finished(req_context)
         # A plan that never reached prepare_load gives its pins back now.
         self._release_plan(req_context.req_id)
         self._cancel_request_promotions(req_context.req_id)
@@ -2233,7 +2378,13 @@ class TieringOffloadingManager(OffloadingManager):
             return
         if state.pending_cascade_keys:
             return
+        # A claim the connector is storing, or one still queued, reads and
+        # writes this request's state at the next safe points.
+        if state.has_device_work():
+            return
 
+        if state.primary_finish_deferred:
+            self.primary_tier.on_request_finished(state.req_context)
         for tier_idx, tier in enumerate(self.secondary_tiers):
             if tier_idx == exclude_tier_idx:
                 continue
@@ -2281,6 +2432,9 @@ class TieringOffloadingManager(OffloadingManager):
         # scheduled but a tier still has_pending_work()).
         self._maybe_process_finished_jobs()
 
+        # Settle staged device claims; claims served below stage after this pass.
+        self._reconcile_staged_device_claims()
+
         for tier in self.secondary_tiers:
             tier.serve_external_requests(self._tier_parents[tier])
 
@@ -2298,6 +2452,9 @@ class TieringOffloadingManager(OffloadingManager):
             if self._plan_has_pending_key(req_state):
                 continue
             self._unpin(req_state, list(req_state.commit_pins))
+
+        # Claims served above may include device copies.
+        self._request_device_stores()
 
         # Retries may queue promotions; submit them after the release above,
         # so a promotion finds the space those pins held.
@@ -2336,10 +2493,14 @@ class TieringOffloadingManager(OffloadingManager):
         idle.
         """
         if self._polled_tiers:
-            # Without a live thread, or with another tier a peer lookup can
+            # Without a live thread, or with another source a peer lookup can
             # promote from, only a step makes progress.
             thread = self._tier_poll_thread
-            if thread is None or not thread.is_alive() or len(self.secondary_tiers) > 1:
+            if (
+                thread is None
+                or not thread.is_alive()
+                or self._num_promotion_sources > 1
+            ):
                 return True
             # Promotions emit stored events; see StepResult.pending.
             return any(
@@ -2351,6 +2512,15 @@ class TieringOffloadingManager(OffloadingManager):
             or any(state.pending_cascade_keys for state in self._req_state.values())
             or any(tier.has_pending_work() for tier in self.secondary_tiers)
         )
+
+    @property
+    def _num_promotion_sources(self) -> int:
+        """The tiers a peer lookup can promote from, plus the device itself.
+
+        A queued device claim is handed to the parent only at the next
+        on_schedule_end(), so an engine with a parent must keep stepping.
+        """
+        return len(self.secondary_tiers) + int(self._offloading_parent is not None)
 
     def take_events(self) -> Iterable[OffloadingEvent]:
         """Yield events owned by the primary and secondary tiers.
@@ -2414,6 +2584,8 @@ class TieringOffloadingManager(OffloadingManager):
             state.plan_sources.clear()
             state.pending_commit = None
             state.commit_pins.clear()
+            # The connector dropped its staged claims before resetting us.
+            state.reset_device()
         self._promotion_failed_requests.clear()
         self._metrics.assert_idle()
 
@@ -2424,6 +2596,8 @@ class TieringOffloadingManager(OffloadingManager):
             state.pending_cascade_positions.clear()
             if not state.is_finished:
                 continue
+            if state.primary_finish_deferred:
+                self.primary_tier.on_request_finished(state.req_context)
             for tier in self.secondary_tiers:
                 tier.on_request_finished(state.req_context)
             self._metrics.on_request_finished(state.req_context)

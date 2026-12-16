@@ -225,6 +225,10 @@ class ParentManager(ABC):
     ) -> Sequence[LookupResult]:
         """Check which of `keys` this manager holds, one result per key.
 
+        A key that no tier holds is `HIT_PENDING` if the device holds it,
+        `MISS` if not, and `RETRY` if the parent returned `RETRY`. A device
+        `MISS` for a claimed key is final for the request.
+
         Args:
             keys: the keys to look up.
             req_context: per-request context.
@@ -249,15 +253,19 @@ class ParentManager(ABC):
         reported pending. With `promote`, a key held only by a secondary tier
         is queued for promotion and reported pending (its primary slot is
         claimed when the promotion materializes), or rejected when the primary
-        tier has no room for it; without `promote`, such a key is missing. A
-        `RETRY` key is reported pending for a later claim.
+        tier has no room for it; a key held only by the device is queued for a
+        device copy and reported pending. The parent is asked to store it at
+        the next schedule end and drops it if the device no longer holds it; a
+        device claim is tried once per request. Without `promote`, such keys
+        are missing. A `RETRY` key is reported pending for a later claim.
 
         A caller does not claim again a key its earlier claim still pins.
 
         Args:
             keys: Chunks to claim.
             req_context: Per-request context.
-            promote: Whether a secondary-only key may be promoted.
+            promote: Whether a secondary-only or device-only key may be
+                promoted.
 
         Returns:
             The job pinning the claimed keys (None if nothing was pinned),
@@ -269,8 +277,9 @@ class ParentManager(ABC):
     @abstractmethod
     def is_landing(self, key: OffloadKey, req_context: ReqContext) -> bool:
         """Whether `key` is on its way into the primary tier: a promotion of
-        it is queued or running, or a write into the primary is in flight. A
-        `HIT_PENDING` key that is not landing needs another claim."""
+        it or a device copy of it is queued, staged, or running, or a write
+        into the primary is in flight. A `HIT_PENDING` key that is not landing
+        needs another claim."""
         ...
 
     @abstractmethod
