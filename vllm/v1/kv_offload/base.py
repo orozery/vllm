@@ -644,8 +644,10 @@ class OffloadingManager(ABC):
 
         By the time this is called, the scheduler will issue no more
         submit-side calls for this request, such as prepare_store() and
-        prepare_load(). on_step_end() may still complete transfers already
-        submitted for it afterward.
+        prepare_load(), except for work this manager still holds for the
+        request; a manager that defers such work defers its own cleanup with
+        it. on_step_end() may still complete transfers already submitted for
+        it afterward.
 
         This hook does NOT imply the data has been persisted. Asynchronous
         transfers already submitted for this request may still be in flight.

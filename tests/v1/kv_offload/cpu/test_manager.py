@@ -2179,6 +2179,23 @@ def test_filter_reused_manager():
     assert manager.counts.get(to_keys([1])[0]) == 1
 
 
+def test_a_demanded_store_bypasses_the_reuse_threshold():
+    """A consumer demanded the chunk, so the reuse the threshold waits for
+    has already happened."""
+    manager = make_cpu_manager(num_chunks=4, cache_policy="lru", store_threshold=2)
+
+    first = manager.prepare_store(
+        to_keys([1]), [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert first is not None and first.keys_to_store == []
+
+    demanded = manager.prepare_store(
+        to_keys([2]), [32], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_DEMAND
+    )
+    assert demanded is not None
+    assert demanded.keys_to_store == to_keys([2])
+
+
 def test_filter_reused_manager_oversized_offer_makes_progress():
     """An offer larger than the tracker capacity must not churn forever."""
     manager = make_cpu_manager(
