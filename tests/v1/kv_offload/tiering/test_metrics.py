@@ -18,6 +18,7 @@ from vllm.v1.kv_offload.tiering.manager import (
     TieringTransferJob,
 )
 from vllm.v1.kv_offload.tiering.metrics import TieringMetricsTracker
+from vllm.v1.kv_offload.tiering.reservation import ReservationBook, TransferFlow
 
 _CTX = ReqContext(req_id="test")
 
@@ -318,6 +319,26 @@ def test_tiering_metrics_tracker_reports_active_job_and_primary_usage_gauges():
         p2p_label
     ] == pytest.approx(3 / 6)
     assert values[TieringOffloadingMetrics.ACTIVE_PROMOTION_JOBS][p2p_label] == 1
+
+
+def test_tiering_metrics_tracker_reports_reserved_bytes_per_flow():
+    tracker = TieringMetricsTracker(
+        tier_types=[],
+        num_primary_chunks=4,
+        primary_chunk_size=16,
+    )
+    book = ReservationBook()
+    book.reserve("r", TransferFlow.PROMOTE, 32)
+    book.reserve("r", TransferFlow.LOAD, 16)
+    book.reserve("s", TransferFlow.PROMOTE, 48)
+    tracker.record_reservations(book)
+
+    stats = tracker.take_stats()
+
+    assert stats is not None
+    values = stats.data["data"]
+    assert values[TieringOffloadingMetrics.RESERVED_BYTES][("promote",)] == 80
+    assert values[TieringOffloadingMetrics.RESERVED_BYTES][("load",)] == 16
 
 
 def test_tiering_metrics_tracker_records_promotion_latency_histogram(monkeypatch):

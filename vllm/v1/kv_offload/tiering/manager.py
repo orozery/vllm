@@ -53,6 +53,14 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.tiering.admission.base import (
+    Admit,
+    FlowId,
+    TransferAdmissionPolicy,
+    TransferCandidate,
+    TransferPart,
+)
+from vllm.v1.kv_offload.tiering.admission.unbounded import UnboundedAdmissionPolicy
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
     ClaimResult,
@@ -63,6 +71,7 @@ from vllm.v1.kv_offload.tiering.base import (
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.metrics import TieringMetricsTracker
+from vllm.v1.kv_offload.tiering.reservation import ReservationBook, TransferFlow
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 logger = init_logger(__name__)
@@ -468,6 +477,7 @@ class TieringOffloadingManager(OffloadingManager):
         secondary_tiers: list[SecondaryTierManager] | None = None,
         tier_poll_interval_s: float = DEFAULT_TIER_POLL_INTERVAL_S,
         offloading_parent: OffloadingParent | None = None,
+        admission_policy: TransferAdmissionPolicy | None = None,
     ):
         """Initialize the TieringOffloadingManager.
 
@@ -485,6 +495,8 @@ class TieringOffloadingManager(OffloadingManager):
                 state. The manager calls it at its poll safe points when a
                 tier signals, through its parent handle, that an async lookup
                 has resolved.
+            admission_policy: The promotion admission policy. Defaults to
+                admitting every promotion.
 
         """
         # Guards this manager and every tier it composes, the primary tier
@@ -519,10 +531,18 @@ class TieringOffloadingManager(OffloadingManager):
         self._promotions_held = False
         primary_view = self.primary_tier.get_kv_memoryview()
         assert primary_view.strides is not None
+        self._chunk_size_bytes = primary_view.strides[0]
         self._metrics = TieringMetricsTracker(
             tier_types=[tier.tier_type for tier in self.secondary_tiers],
             num_primary_chunks=self.primary_tier._num_chunks,
-            primary_chunk_size=primary_view.strides[0],
+            primary_chunk_size=self._chunk_size_bytes,
+        )
+        # Bytes each request holds in each transfer flow, and the policy that
+        # decides admissions. The book is the mechanism; the policy admits
+        # everything until a window is set.
+        self._book = ReservationBook()
+        self._admission_policy: TransferAdmissionPolicy = (
+            admission_policy or UnboundedAdmissionPolicy()
         )
 
         # Pending promotion requests accumulated during lookup() calls; flushed
@@ -782,6 +802,13 @@ class TieringOffloadingManager(OffloadingManager):
         self, job_metadata: JobMetadata, completed_job: JobResult
     ) -> None:
         transfer_job = job_metadata.transfer_job
+        # The promote flow holds a job's bytes until the job ends, whatever the
+        # outcome.
+        self._book.release(
+            transfer_job.req_context.req_id,
+            TransferFlow.PROMOTE,
+            len(transfer_job.requested_keys) * self._chunk_size_bytes,
+        )
 
         if transfer_job.is_cancelled:
             assert not transfer_job.is_materialized()
@@ -1127,11 +1154,13 @@ class TieringOffloadingManager(OffloadingManager):
                 self._release_plan(req_id)
                 return None
 
-        if to_promote and not self._admit_promotions(
-            state, [key for _, key in to_promote]
-        ):
-            self._release_plan(req_id)
-            return None
+        if to_promote:
+            by_tier: dict[int, list[OffloadKey]] = {}
+            for tier_idx, key in to_promote:
+                by_tier.setdefault(tier_idx, []).append(key)
+            if not self._admit_promotions(state, by_tier):
+                self._release_plan(req_id)
+                return None
         for tier_idx, key in to_promote:
             self._queue_promotion(tier_idx, key, req_context)
             state.plan_sources[key] = self.secondary_tiers[tier_idx].cache_hit_source
@@ -1232,7 +1261,9 @@ class TieringOffloadingManager(OffloadingManager):
             return False
         if key in self._inflight_promotion_keys:
             return True
-        if not self._admit_promotions(self._req_state[req_context.req_id], [key]):
+        if not self._admit_promotions(
+            self._req_state[req_context.req_id], {tier_idx: [key]}
+        ):
             return False
         self._queue_promotion(tier_idx, key, req_context)
         return True
@@ -1252,13 +1283,28 @@ class TieringOffloadingManager(OffloadingManager):
         return self.primary_tier.is_invalidated(key)
 
     def _admit_promotions(
-        self, state: RequestState, keys: Collection[OffloadKey]
+        self, state: RequestState, keys_by_tier: Mapping[int, Collection[OffloadKey]]
     ) -> bool:
-        """Charge the request's budget for promoting every one of `keys`, or
+        """Charge the request's budget for promoting every one of its keys, or
         charge nothing and return False if it may not promote them all."""
         if state.req_context.req_id in self._promotion_failed_requests:
             return False
+        keys = [key for tier_keys in keys_by_tier.values() for key in tier_keys]
         if any(self._promotion_cannot_hit(key) for key in keys):
+            return False
+        candidate = TransferCandidate(
+            req_id=state.req_context.req_id,
+            parts=tuple(
+                TransferPart(
+                    FlowId(TransferFlow.PROMOTE, tier_idx),
+                    len(tier_keys) * self._chunk_size_bytes,
+                )
+                for tier_idx, tier_keys in keys_by_tier.items()
+            ),
+        )
+        # Defer and Skip both leave the promotion unstarted; a later step
+        # decides to retry a deferred one or to recompute a skipped one.
+        if not isinstance(self._admission_policy.admit(candidate, self._book), Admit):
             return False
         if not state.has_promotion_budget(self.primary_tier, len(keys)):
             return False
@@ -1290,6 +1336,9 @@ class TieringOffloadingManager(OffloadingManager):
             )
         tier_pending[ctx_id].keys.append(key)
         self._inflight_promotion_keys.add(key)
+        self._book.reserve(
+            req_context.req_id, TransferFlow.PROMOTE, self._chunk_size_bytes
+        )
 
     def _plans_containing(
         self, keys: Collection[OffloadKey]
@@ -1443,6 +1492,11 @@ class TieringOffloadingManager(OffloadingManager):
                 # request reports them missing and recomputes instead of
                 # retrying a failing submit forever.
                 self._inflight_promotion_keys.difference_update(entry.keys)
+                self._book.release(
+                    entry.req_context.req_id,
+                    TransferFlow.PROMOTE,
+                    len(entry.keys) * self._chunk_size_bytes,
+                )
                 self._promotion_failed_requests.add(entry.req_context.req_id)
                 for retry_tier_idx, retry_entry in entries[idx + 1 :]:
                     self._pending_load_submissions.setdefault(retry_tier_idx, {})[
@@ -1530,6 +1584,9 @@ class TieringOffloadingManager(OffloadingManager):
 
         """
         spec = self.primary_tier.prepare_load(keys, req_context)
+        self._book.reserve(
+            req_context.req_id, TransferFlow.LOAD, len(keys) * self._chunk_size_bytes
+        )
         self._record_req_context(req_context)
         # The load now pins its own chunks; the plan's pins can go.
         self._release_plan(req_context.req_id)
@@ -1547,6 +1604,9 @@ class TieringOffloadingManager(OffloadingManager):
 
         """
         self.primary_tier.complete_load(keys, req_context)
+        self._book.release(
+            req_context.req_id, TransferFlow.LOAD, len(keys) * self._chunk_size_bytes
+        )
         self._record_req_context(req_context)
 
     @override
@@ -1885,6 +1945,11 @@ class TieringOffloadingManager(OffloadingManager):
             entry = pending_by_ctx.pop(req_id, None)
             if entry is not None:
                 cancelled_keys.update(entry.keys)
+                self._book.release(
+                    req_id,
+                    TransferFlow.PROMOTE,
+                    len(entry.keys) * self._chunk_size_bytes,
+                )
             if not pending_by_ctx:
                 del self._pending_load_submissions[tier_idx]
         self._inflight_promotion_keys.difference_update(cancelled_keys)
@@ -2084,6 +2149,11 @@ class TieringOffloadingManager(OffloadingManager):
         for _, pending_by_ctx in self._pending_load_submissions.items():
             for entry in pending_by_ctx.values():
                 self._inflight_promotion_keys.difference_update(entry.keys)
+                self._book.release(
+                    entry.req_context.req_id,
+                    TransferFlow.PROMOTE,
+                    len(entry.keys) * self._chunk_size_bytes,
+                )
         assert not self._inflight_promotion_keys, (
             "inflight promotion keys survived drain + pending-submission removal"
         )
@@ -2092,6 +2162,12 @@ class TieringOffloadingManager(OffloadingManager):
         # reset below invalidates; their submit_load() has not yet been
         # called so no tier I/O is touching that memory.
         self._pending_load_submissions.clear()
+        assert self._book.total_bytes(TransferFlow.PROMOTE) == 0, (
+            "promotion reservations survived drain + pending-submission removal"
+        )
+        # A load in flight at the reset never reports completion, so the book
+        # cannot pair its release.
+        self._book.clear()
         self._ready_lookups.clear()
         self._issued_lookups.clear()
         for state in self._req_state.values():
@@ -2134,6 +2210,7 @@ class TieringOffloadingManager(OffloadingManager):
             stats = None
 
         self._metrics.record_backpressure(self.secondary_tiers)
+        self._metrics.record_reservations(self._book)
         metrics_stats = self._metrics.take_stats()
         if metrics_stats is not None:
             if stats is None:

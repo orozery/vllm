@@ -84,6 +84,7 @@ from vllm.v1.kv_offload.tiering.manager import (
     TieringOffloadingManager,
     TieringTransferJob,
 )
+from vllm.v1.kv_offload.tiering.reservation import TransferFlow
 from vllm.v1.kv_offload.tiering.spec import TieringOffloadingSpec
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
@@ -781,6 +782,16 @@ class TestTieringOffloadingManager:
             assert self.manager.lookup(key, req_context) is LookupResult.HIT_PENDING
         assert self.manager.commit_hits(keys, req_context) is not None
 
+    def _register_promotion_job(self, job: TieringTransferJob) -> None:
+        """Register a hand-built promotion job the way the admission path
+        would, reserving its bytes before registration."""
+        self.manager._book.reserve(
+            job.req_context.req_id,
+            TransferFlow.PROMOTE,
+            len(job.requested_keys) * self.manager._chunk_size_bytes,
+        )
+        self.manager._register_job(job, 0)
+
     def test_failed_promotion_finalizes_primary_with_failure(self, manager_setup):
         """A failed promotion still finalizes the primary slots with
         success=False; the tier corrects its own verdict."""
@@ -803,7 +814,7 @@ class TestTieringOffloadingManager:
             keys=to_keys([1, 2]),
             alloc_fn=alloc_fn_impl,
         )
-        self.manager._register_job(job, 0)
+        self._register_promotion_job(job)
         # Hand-built job: the tier normally redeems the allocation in
         # submit_load; do it here so the job is materialized.
         job.materialize()
@@ -828,7 +839,7 @@ class TestTieringOffloadingManager:
             alloc_fn=lambda keys, ctx: None,
             is_promotion=True,
         )
-        self.manager._register_job(job, 0)
+        self._register_promotion_job(job)
         failed = JobResult(job_id=job.job_id, success=False)
         with patch.object(
             self.secondary_tier1, "get_finished_jobs", return_value=[failed]
@@ -848,7 +859,7 @@ class TestTieringOffloadingManager:
             alloc_fn=lambda keys, ctx: None,
             is_promotion=True,
         )
-        self.manager._register_job(job, 0)
+        self._register_promotion_job(job)
 
         # No pending stores or cascades, so finalization runs immediately --
         # the in-flight promotion is not part of the finalize gate.
@@ -886,7 +897,7 @@ class TestTieringOffloadingManager:
             alloc_fn=alloc_fn_impl,
         )
 
-        self.manager._register_job(job, 0)
+        self._register_promotion_job(job)
         job.materialize()
 
         ok = JobResult(job_id=job_id, success=True)
@@ -935,6 +946,91 @@ class TestTieringOffloadingManager:
         assert stats is not None
         assert stats.reduce()[CPUOffloadingMetrics.CPU_CACHE_USAGE_PERC] == 0
         assert count_hits(self.primary_tier, failed) == 0
+
+    def test_load_reservation_spans_prepare_to_complete(self, manager_setup):
+        """The load flow holds a prepared load's bytes until its completion."""
+        keys = to_keys([0, 1])
+        self.primary_tier.prepare_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self.primary_tier.complete_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self._start_request()
+
+        self.manager.prepare_load(keys, _CTX)
+        chunk_size = self.manager._chunk_size_bytes
+        assert self.manager._book.total_bytes(TransferFlow.LOAD) == 2 * chunk_size
+
+        self.manager.on_step_end(
+            StepEndContext([CompletedTransfer(keys, _CTX, trigger=None)])
+        )
+        assert self.manager._book.total_bytes(TransferFlow.LOAD) == 0
+
+    def test_promotion_reservation_spans_admission_to_completion(self, manager_setup):
+        """A promotion holds its bytes from admission until its job ends."""
+        keys = to_keys([1, 2])
+        for key in keys:
+            self.secondary_tier1.chunks[key] = True
+        self._start_request()
+        self._commit_promotion(keys)
+
+        chunk_size = self.manager._chunk_size_bytes
+        assert self.manager._book.total_bytes(TransferFlow.PROMOTE) == 2 * chunk_size
+
+        self._simulate_on_schedule_end()
+        assert self.manager._book.total_bytes(TransferFlow.PROMOTE) == 2 * chunk_size
+
+        self._simulate_on_schedule_end()
+        assert self.manager._book.total_bytes(TransferFlow.PROMOTE) == 0
+
+    def test_finished_request_releases_its_queued_promotion_reservation(
+        self, manager_setup
+    ):
+        """A promotion still queued when its request finishes is dropped, and
+        its bytes leave the book with it."""
+        key = to_keys([1])[0]
+        self.secondary_tier1.chunks[key] = True
+        self._start_request()
+        self._commit_promotion([key])
+        assert (
+            self.manager._book.total_bytes(TransferFlow.PROMOTE)
+            == self.manager._chunk_size_bytes
+        )
+
+        self.manager.on_request_finished(_CTX)
+        assert self.manager._book.total_bytes(TransferFlow.PROMOTE) == 0
+
+    def test_finished_request_keeps_its_in_flight_promotion_reservation(
+        self, manager_setup
+    ):
+        """A promotion already in flight when its request finishes still holds
+        its bytes until the job ends."""
+        key = to_keys([1])[0]
+        self.secondary_tier1.chunks[key] = True
+        self._start_request()
+        self._commit_promotion([key])
+        self._simulate_on_schedule_end()
+        assert (
+            self.manager._book.total_bytes(TransferFlow.PROMOTE)
+            == self.manager._chunk_size_bytes
+        )
+
+        self.manager.on_request_finished(_CTX)
+        assert (
+            self.manager._book.total_bytes(TransferFlow.PROMOTE)
+            == self.manager._chunk_size_bytes
+        )
+
+        self._simulate_on_schedule_end()
+        assert self.manager._book.total_bytes(TransferFlow.PROMOTE) == 0
+
+    def test_reset_clears_reservations(self, manager_setup):
+        keys = to_keys([0])
+        self.primary_tier.prepare_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self.primary_tier.complete_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        self._start_request()
+        self.manager.prepare_load(keys, _CTX)
+        assert self.manager._book.total_bytes(TransferFlow.LOAD) > 0
+
+        self.manager.reset_cache()
+        assert self.manager._book.total_bytes(TransferFlow.LOAD) == 0
 
     def test_take_events_aggregates_tier_owned_events(self, manager_setup, monkeypatch):
         primary_event = OffloadingEvent(to_keys([1]), Medium.CPU, removed=False)

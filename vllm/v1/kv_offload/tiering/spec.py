@@ -78,7 +78,12 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
 )
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
+from vllm.v1.kv_offload.tiering.admission.base import TierPolicyConfig
+from vllm.v1.kv_offload.tiering.admission.factory import (
+    TransferAdmissionPolicyFactory,
+)
 from vllm.v1.kv_offload.tiering.base import (
+    FLOW_LABEL,
     TIER_LABEL,
     ParentContext,
     SecondaryTierManager,
@@ -335,8 +340,19 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             )
         )
 
+        metrics[TieringOffloadingMetrics.RESERVED_BYTES] = OffloadingGaugeMetadata(
+            documentation=(
+                "Current bytes reserved in the promote and load flows of the "
+                "offload pipeline, labeled by flow. Bytes in the store and "
+                "cascade flows are not included."
+            ),
+            labelnames=(FLOW_LABEL,),
+        )
+
         for tier_config, tier_cls in cls._get_secondary_tiers(extra_config):
             metrics.update(tier_cls.build_metric_definitions(tier_config))
+
+        metrics.update(TransferAdmissionPolicyFactory.metric_definitions())
 
         metrics[TieringOffloadingMetrics.BACKPRESSURE_STORE_LATENCY_EMA] = (
             OffloadingGaugeMetadata(
@@ -457,6 +473,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             scheduler_mmap: SharedOffloadRegion | None = None
             primary_tier: CPUPrimaryTierOffloadingManager | None = None
             secondary_tiers: list[SecondaryTierManager] = []
+            tier_configs: list[TierPolicyConfig] = []
             try:
                 # Create scheduler-side SharedOffloadRegion (rank=None) so the
                 # primary tier can eagerly create a memoryview over _base.
@@ -489,6 +506,14 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                         tier_config, parent_ctx, self
                     )
                     secondary_tiers.append(tier)
+                    tier_configs.append(
+                        TierPolicyConfig(
+                            tier_config=tier_config,
+                            tier_cls=type(tier),
+                            block_size_bytes=tier.block_size_bytes,
+                            name=f"#{i} ({tier.tier_type})",
+                        )
+                    )
                     logger.info(
                         "Created secondary tier #%d (%s)",
                         i,
@@ -498,12 +523,16 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 # Create TieringOffloadingManager. GPU↔CPU transfers use the inherited
                 # get_worker(). Secondary tier transfers are handled by the
                 # secondary tier managers and need no additional workers here.
+                admission_policy = TransferAdmissionPolicyFactory.create_policy(
+                    self.extra_config, tier_configs
+                )
                 tiering_manager = TieringOffloadingManager(
                     lock=parent_ctx.lock,
                     primary_tier=primary_tier,
                     secondary_tiers=secondary_tiers,
                     tier_poll_interval_s=self.tier_poll_interval_s,
                     offloading_parent=offloading_parent,
+                    admission_policy=admission_policy,
                 )
                 self._manager = tiering_manager
             except Exception:

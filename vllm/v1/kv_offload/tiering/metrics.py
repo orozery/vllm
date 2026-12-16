@@ -17,6 +17,7 @@ from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierManager,
     TieringOffloadingMetrics,
 )
+from vllm.v1.kv_offload.tiering.reservation import ReservationBook, TransferFlow
 
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.tiering.manager import TieringTransferJob
@@ -239,6 +240,14 @@ class TieringMetricsTracker:
                     blocks_dropped,
                     labelvalues=label,
                 )
+
+    def record_reservations(self, book: ReservationBook) -> None:
+        for flow in TransferFlow:
+            self._stats.set_gauge(
+                TieringOffloadingMetrics.RESERVED_BYTES,
+                book.total_bytes(flow),
+                labelvalues=(flow.value,),
+            )
 
     def take_stats(self) -> OffloadingConnectorStats | None:
         active_transfer_stats = OffloadingConnectorStats()

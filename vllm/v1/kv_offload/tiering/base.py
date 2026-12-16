@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 JobId = int
 
 TIER_LABEL = "tier"
+FLOW_LABEL = "flow"
 
 
 @dataclass(slots=True)
@@ -78,6 +79,7 @@ class TieringOffloadingMetrics:
     BACKPRESSURE_STORES_DROPPED = "vllm:kv_offload_tiering_backpressure_stores_dropped"
     BACKPRESSURE_BLOCKS_DROPPED = "vllm:kv_offload_tiering_backpressure_blocks_dropped"
     PROMOTION_LATENCY = "vllm:kv_offload_tiering_promotion_latency_seconds"
+    RESERVED_BYTES = "vllm:kv_offload_tiering_reserved_bytes"
     DEFERRED_RELEASE_CHUNKS = "vllm:kv_offload_tiering_deferred_release_chunks"
     DEFERRED_RELEASE_HOLD = "vllm:kv_offload_tiering_deferred_release_hold_seconds"
 
