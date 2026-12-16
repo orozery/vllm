@@ -415,7 +415,7 @@ class CPUOffloadingManager(OffloadingManager):
     def prepare_store(
         self,
         keys: Collection[OffloadKey],
-        req_context: ReqContext,
+        req_context: ReqContext | None,
         *,
         trigger: StoreTrigger,
         drain: bool = False,
@@ -431,7 +431,7 @@ class CPUOffloadingManager(OffloadingManager):
     def _prepare_store(
         self,
         keys: Collection[OffloadKey],
-        req_context: ReqContext,
+        req_context: ReqContext | None,
         *,
         allow_partial: bool = False,
         drain: bool = False,
@@ -441,9 +441,12 @@ class CPUOffloadingManager(OffloadingManager):
         # Expire elapsed leases before eviction and re-insert, even when an idle
         # engine has not run on_schedule_end.
         self._retention.sweep_expired()
-        state = self._get_request_cache_access(req_context)
+        # A store can belong to no request, and then it records no accesses.
+        state = (
+            None if req_context is None else self._get_request_cache_access(req_context)
+        )
         if self.counts is not None:
-            self._record_accesses(keys, state.counted_keys)
+            self._record_accesses(keys, () if state is None else state.counted_keys)
         # Partition the original offer before admission filtering. Ready
         # resident chunks are request reuses even if their tracker entry was
         # aged out; the threshold applies only to new store candidates.
@@ -457,7 +460,8 @@ class CPUOffloadingManager(OffloadingManager):
                 continue
             elif chunk.is_ready:
                 ready_existing_keys.append(key)
-            else:
+            elif state is not None:
+                # A request-free store has no drain to protect.
                 state.offered_pending_keys.add(key)
 
         if self.counts is not None:
@@ -465,29 +469,41 @@ class CPUOffloadingManager(OffloadingManager):
             for key in keys_to_store:
                 if self.counts.get(key, 0) >= self.store_threshold:
                     admitted_keys.append(key)
-                elif key not in state.counted_keys:
+                elif state is None or key not in state.counted_keys:
                     self.stores_skipped_in_current_batch += 1
             keys_to_store = admitted_keys
-            state.counted_keys.update(keys)
+            if state is not None:
+                state.counted_keys.update(keys)
 
         new_store_misses = [
-            key for key in keys_to_store if key not in state.store_miss_keys
+            key
+            for key in keys_to_store
+            if state is None or key not in state.store_miss_keys
         ]
         if new_store_misses:
             # ARC learns from B1/B2 before insert() removes the ghost entry.
             # Deduplication makes this one policy observation per request.
             self._policy.on_store_miss(new_store_misses, req_context)
-            state.store_miss_keys.update(new_store_misses)
+            if state is not None:
+                state.store_miss_keys.update(new_store_misses)
 
-        recorded_keys = set(keys_to_store)
-        recorded_keys.update(ready_existing_keys)
-        # Record once before any allocation-related early return. Store
-        # candidates are classified as insertions only after allocation succeeds.
-        self._record_request_cache_access(
-            (key for key in keys if key in recorded_keys),
-            req_context,
-            reused_keys=ready_existing_keys,
-        )
+        if req_context is not None:
+            recorded_keys = set(keys_to_store)
+            recorded_keys.update(ready_existing_keys)
+            # Record once before any allocation-related early return. Store
+            # candidates are classified as insertions only after allocation
+            # succeeds.
+            self._record_request_cache_access(
+                (key for key in keys if key in recorded_keys),
+                req_context,
+                reused_keys=ready_existing_keys,
+            )
+        elif ready_existing_keys:
+            # A store without a request can name chunks that this tier already
+            # holds. Such a store runs when the KV cache hands a block to a new
+            # owner, often after the storing request finished. HBM held these
+            # chunks again, so they served a load and were used again.
+            self._policy.on_request_access(ready_existing_keys, req_context)
 
         if not keys_to_store:
             return PrepareStoreOutput(
@@ -499,14 +515,15 @@ class CPUOffloadingManager(OffloadingManager):
         # Chunks from the original input are excluded from eviction candidates:
         # a chunk that was already stored must remain in the cache after this call.
         protected = set(keys)
-        if drain:
+        if drain and state is not None:
             # A drain extends the request's prefix: inserted, reused, or pending
             # when offered. Evicting that prefix would make the stored suffix
             # unreachable.
             protected |= state.seen_keys | state.offered_pending_keys
 
         keys_to_retry: list[OffloadKey] = []
-        if allow_partial:
+        # A store without a request has no next step to retry in.
+        if allow_partial and req_context is not None:
             # Protected chunks are not evicted, so they are not room for the offer.
             num_storable_keys = (
                 self._get_num_free_chunks()
@@ -594,10 +611,11 @@ class CPUOffloadingManager(OffloadingManager):
             self._retention.on_key_inserted(key, chunk)
             self._policy.insert(key, chunk, req_context)
         self._num_write_pending_chunks += len(keys_to_store)
-        state.inserted_keys.update(keys_to_store)
-        # Promotions are not recorded, so a request-scoped invalidate keeps them.
-        if record_stored and state.stored_chunks is not None:
-            state.stored_chunks.update(zip(keys_to_store, chunks))
+        if state is not None:
+            state.inserted_keys.update(keys_to_store)
+            # Promotions are not recorded, so a request-scoped invalidate keeps them.
+            if record_stored and state.stored_chunks is not None:
+                state.stored_chunks.update(zip(keys_to_store, chunks))
 
         # build store specs for allocated chunks
         store_spec = self._get_load_store_spec(keys_to_store, chunks)
@@ -612,7 +630,7 @@ class CPUOffloadingManager(OffloadingManager):
     def complete_store(
         self,
         keys: Collection[OffloadKey],
-        req_context: ReqContext,
+        req_context: ReqContext | None,
         *,
         trigger: StoreTrigger,
         success: bool = True,
@@ -627,7 +645,7 @@ class CPUOffloadingManager(OffloadingManager):
     def _complete_store(
         self,
         keys: Collection[OffloadKey],
-        req_context: ReqContext,
+        req_context: ReqContext | None,
         success: bool = True,
     ) -> list[OffloadKey]:
         stored_keys: list[OffloadKey] = []
@@ -661,16 +679,23 @@ class CPUOffloadingManager(OffloadingManager):
             )
 
         if stored_keys and self.events is not None:
+            # A request-free store (ON_OVERWRITE) names no request or
+            # positions; the store trigger records the payload instead.
+            req_id = None
+            positions = None
+            if req_context is not None:
+                req_id = req_context.req_id
+                positions = [
+                    req_context.get_offload_key_position(key) for key in stored_keys
+                ]
             self.events.append(
                 OffloadingEvent(
                     keys=stored_keys,
                     medium=self.medium,
                     removed=False,
                     removal_expected=True,
-                    req_id=req_context.req_id,
-                    positions=[
-                        req_context.get_offload_key_position(key) for key in stored_keys
-                    ],
+                    req_id=req_id,
+                    positions=positions,
                 )
             )
         return removed_keys
@@ -790,6 +815,7 @@ class CPUOffloadingManager(OffloadingManager):
                 self.quarantine_store(transfer.keys)
                 continue
             if transfer.trigger is None:
+                assert transfer.req_context is not None
                 self.complete_load(transfer.keys, transfer.req_context)
             else:
                 self.complete_store(

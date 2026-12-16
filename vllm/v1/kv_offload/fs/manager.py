@@ -114,7 +114,7 @@ class FSOffloadingManager(OffloadingManager):
     def prepare_store(
         self,
         keys: Collection[OffloadKey],
-        req_context: ReqContext,
+        req_context: ReqContext | None,
         *,
         trigger: StoreTrigger,
         drain: bool = False,
@@ -133,7 +133,7 @@ class FSOffloadingManager(OffloadingManager):
     def complete_store(
         self,
         keys: Collection[OffloadKey],
-        req_context: ReqContext,
+        req_context: ReqContext | None,
         *,
         trigger: StoreTrigger,
         success: bool = True,
@@ -157,6 +157,8 @@ class FSOffloadingManager(OffloadingManager):
                     success=transfer.success,
                 )
                 if self._enable_events and transfer.success:
+                    # FS serves only ON_COMPUTE, whose stores carry a request.
+                    assert transfer.req_context is not None
                     events.append(
                         OffloadingEvent(
                             keys=list(transfer.keys),
