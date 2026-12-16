@@ -38,6 +38,7 @@ Native offload core
 | `OffloadingConnectorWorker` | Executes scheduler metadata: submits loads/stores, reports completions. Common code lives in `worker.py`; platform code sits behind an abstraction. | Eviction, hit policy, request scheduling. |
 | `OffloadingSpec` | Backend factory: creates one manager and one worker; declares capabilities. | Executing transfers or scheduling. |
 | `OffloadingManager` | Scheduler-side cache index: key lifetime, refcounts, lookup/commit/prepare lifecycle. | GPU memory, I/O, model layout. |
+| `OffloadingParent` | The connector-side hooks a manager calls back for work only the adapter can do: refresh a deferred lookup, check the device for keys, claim device copies and store them on demand. | GPU bytes, tier internals. |
 | `OffloadingWorker` | Worker-side async transfer for exactly one medium. | Scheduling, eviction, hashes beyond the spec. |
 | CPU primary tier manager | Chunk pool, refcounts, prepare/complete, eviction delegated to `CachePolicy`. Stays request-stateless where possible. | Secondary tiers, byte movement. |
 | `CachePolicy` | Eviction decision from keys and residency. | Bytes, requests, I/O. |
@@ -56,8 +57,9 @@ Native offload core
    only shared entry point. No I/O, construction, or blocking wait on that
    thread; background drains and off-thread polling only where the tier opts in.
    The tier-poll thread may invoke the connector's in-process `refresh_request`
-   only when every readable secondary tier opts into off-thread polling; that
-   call holds the manager lock and must never cross a process boundary.
+   and `lookup` only when every readable secondary tier opts into off-thread
+   polling; those calls hold the manager lock and must never cross a process
+   boundary.
 2. **Bytes.** Only `OffloadingWorker` touches device memory. Managers deal in
    keys, block ids, specs, and pointers; a secondary tier moves bytes only
    between the primary tier and its own medium, through async jobs.
