@@ -1176,6 +1176,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """
         inputs = req_status.load_plan_inputs(max_num_new_tokens)
         plan = req_status.committed_plan
+        print('DBG plan_load', probe.scheduling, probe.load_tier_filter, inputs, None if plan is None else (plan.num_hit_tokens, plan.inputs == inputs), flush=True)
         if plan is not None:
             if plan.inputs == inputs:
                 num_hit_tokens = self._recommit_plan(req_status, plan)
@@ -1205,6 +1206,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             # Another request is loading some of these chunks; wait for it.
             return None
         committed = self.manager.commit_hits(plan.keys, req_status.make_req_context())
+        print('DBG recommit', plan.num_hit_tokens, None if committed is None else committed.readable, flush=True)
         if committed is None:
             req_status.committed_plan = None
             req_status.load_sources = {}
@@ -1236,6 +1238,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         committed = self.manager.commit_hits(
             keys, req_status.make_req_context(probe.load_tier_filter)
         )
+        print('DBG commit_load', num_hit_tokens, len(keys), committed is not None, probe.load_tier_filter, flush=True)
         if committed is None and probe.load_tier_filter is not _PRIMARY_ONLY:
             logger.debug(
                 "Offloading manager refused to commit %d keys for %s; "
@@ -1307,6 +1310,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
         # Boundary indices: `lo` commits; `hi` is refused or past the hit.
         lo = floor_idx = (local_tokens + floor) // unit
+        print('DBG bisect floor', floor, 'refused', refused_hit_tokens, 'unit', unit, 'avail', self.manager.primary_tier.get_num_available_chunks(), 'unalloc', len(self.manager._unallocated_promotion_keys), flush=True)
         hi = cdiv(local_tokens + refused_hit_tokens, unit)
         if hi - lo <= 1:
             return floor
@@ -1319,6 +1323,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             mid = (lo + hi) // 2
             keys = self._keys_to_commit(req_status, mid * unit)
             committed = self.manager.commit_hits(keys, req_context)
+            print('DBG probe', mid * unit, len(keys), committed is not None, self.manager.primary_tier.get_num_available_chunks(), len(self.manager._unallocated_promotion_keys), flush=True)
             if committed is None:
                 hi = mid
             else:
@@ -1348,6 +1353,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             tuple(keys), num_hit_tokens, inputs
         )
         readable = self._confirm_readable(req_status, num_cached_tokens, probe)
+        print('DBG winner', num_hit_tokens, readable, committed.readable, flush=True)
         if not (readable and committed.readable):
             return None
         return num_hit_tokens
