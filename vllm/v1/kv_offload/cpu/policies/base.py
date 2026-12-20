@@ -66,31 +66,33 @@ class ChunkStatus(ctypes.Structure):
 
 
 class CachePolicy(ABC):
-    """Encapsulates both chunk organization (data structures) and replacement
-    decisions (which chunk to evict). LRU and ARC differ in both dimensions —
-    ARC's ghost lists and target_t1_size live at the intersection of storage
-    and eviction, so they cannot be separated cleanly.
+    """Eviction order over cache entries. An entry is a list of chunks the caller
+    keeps or evicts as a whole, identified by one entry key the caller sets.
+
+    The policy sees only entry keys, entry sizes, and the evictability and
+    lease state the caller reports; it never reads chunk records. LRU and ARC
+    differ in both organization and replacement decisions: ARC's ghost lists
+    and target_t1_size live at the intersection of the two.
+
+    An entry is inserted non-evictable and unretained. `on_request_access` and
+    `on_request_finished` ignore keys that identify no entry.
     """
 
     def __init__(self, cache_capacity: int) -> None:
         self.cache_capacity = cache_capacity
 
     @abstractmethod
-    def get(self, key: OffloadKey) -> ChunkStatus | None:
-        """Find chunk in data structures. Returns None if not present."""
-
-    @abstractmethod
-    def insert(
-        self, key: OffloadKey, chunk: ChunkStatus, req_context: ReqContext
-    ) -> None:
-        """Add a newly allocated chunk with the storing request's context.
+    def insert(self, key: OffloadKey, num_chunks: int, req_context: ReqContext) -> None:
+        """Add the entry identified by key, holding num_chunks newly allocated
+        chunks, with the storing request's context.
 
         For ARC: also removes from ghost lists.
         """
 
     @abstractmethod
     def remove(self, key: OffloadKey) -> None:
-        """Remove a chunk (used to clean up after a failed store)."""
+        """Remove the entry identified by key (used to clean up after a failed
+        store)."""
 
     def on_store_miss(
         self, keys: Iterable[OffloadKey], req_context: ReqContext
@@ -107,9 +109,9 @@ class CachePolicy(ABC):
         keys: Iterable[OffloadKey],
         req_context: ReqContext,
     ) -> None:
-        """Observe first accesses without allocating new chunks.
+        """Observe first accesses without inserting new entries.
 
-        Keys first observed here may not yet be resident. This hook can
+        Keys first observed here may not identify an entry yet. This hook can
         maintain prefix order during a request without committing the
         frequency access handled by `on_request_finished`.
         """
@@ -127,24 +129,23 @@ class CachePolicy(ABC):
 
         `key_groups` contains keys observed for each KV cache group in
         head-to-tail order. `insertion_only_keys` and `reused_keys`
-        distinguish chunks only created by this request from ready chunks it
+        distinguish entries only created by this request from ready entries it
         actually reused, which matters for policies such as ARC where reuse
         changes frequency but insertion and pending observations do not.
         """
 
     @abstractmethod
-    def evict(
-        self, n: int, protected: set[OffloadKey]
-    ) -> list[tuple[OffloadKey, ChunkStatus]] | None:
-        """Evict exactly n chunks, skipping any in protected.
+    def evict(self, n: int, protected: set[OffloadKey]) -> list[OffloadKey] | None:
+        """Evict evictable entries holding at least n chunks in total, skipping
+        entries whose key is in protected.
 
-        Built-in policies prefer eligible non-retained chunks, falling back
-        to eligible retained chunks if needed. Retention is optional for
+        Built-in policies prefer eligible non-retained entries, falling back
+        to eligible retained entries if needed. Retention is optional for
         external policies.
 
-        Returns a list of (key, chunk) for the evicted chunks,
-        or None if n evictions cannot be satisfied. The operation is atomic:
-        if None is returned, no state changes are made.
+        Returns the keys of the evicted entries, or None if n chunks cannot be
+        evicted. The operation is atomic: if None is returned, no state
+        changes are made.
 
         For ARC: ghost list cleanup (trimming to cache_capacity) is performed
         at the end of a successful eviction.
@@ -152,19 +153,21 @@ class CachePolicy(ABC):
 
     @abstractmethod
     def clear(self) -> None:
-        """Remove ALL chunks regardless of ref_cnt.
+        """Remove ALL entries regardless of evictability.
 
         Ghost lists and adaptive state are also reset.
         """
 
     def on_retention_changed(self, key: OffloadKey, retained: bool) -> None:
-        """Called whenever a resident chunk gains its first lease or loses its last."""
+        """Called whenever the entry identified by key gains its first lease
+        or loses its last."""
         return
 
     def mark_evictable(self, key: OffloadKey) -> None:
-        """Called when a chunk's ref_cnt transitions to 0."""
+        """Called when the entry identified by key becomes evictable: no
+        chunk of it is being written or read."""
         return
 
     def mark_non_evictable(self, key: OffloadKey) -> None:
-        """Called when a chunk's ref_cnt transitions from 0."""
+        """Called when the entry identified by key stops being evictable."""
         return

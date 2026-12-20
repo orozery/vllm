@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
-from collections import OrderedDict
 from collections.abc import Sequence
 
 import pytest
@@ -22,7 +21,7 @@ from vllm.v1.kv_offload.cpu import retention as retention_module
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.hints import CPUActions, parse_cpu_actions
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
-from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
+from vllm.v1.kv_offload.cpu.policies.base import CachePolicy
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 
 _TRIGGER = StoreTrigger.ON_COMPUTE
@@ -49,25 +48,19 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> _FakeClock:
 
 
 class _ExternalFIFOPolicy(CachePolicy):
-    """Out-of-tree style policy that ignores chunk.retained."""
+    """Out-of-tree style policy that ignores retention."""
 
     def __init__(self, cache_capacity: int) -> None:
         super().__init__(cache_capacity)
-        self.chunks: OrderedDict[OffloadKey, ChunkStatus] = OrderedDict()
+        # Entry key -> evictable, in insertion order.
+        self.entries: dict[OffloadKey, bool] = {}
         self.retention_events: list[tuple[OffloadKey, bool]] = []
-        self.inserted_retained: list[tuple[OffloadKey, bool]] = []
 
-    def get(self, key: OffloadKey) -> ChunkStatus | None:
-        return self.chunks.get(key)
-
-    def insert(
-        self, key: OffloadKey, chunk: ChunkStatus, req_context: ReqContext
-    ) -> None:
-        self.inserted_retained.append((key, chunk.retained))
-        self.chunks[key] = chunk
+    def insert(self, key: OffloadKey, num_chunks: int, req_context: ReqContext) -> None:
+        self.entries[key] = False
 
     def remove(self, key: OffloadKey) -> None:
-        self.chunks.pop(key, None)
+        self.entries.pop(key, None)
 
     def on_request_finished(
         self,
@@ -78,25 +71,29 @@ class _ExternalFIFOPolicy(CachePolicy):
     ) -> None:
         return
 
-    def evict(
-        self, n: int, protected: set[OffloadKey]
-    ) -> list[tuple[OffloadKey, ChunkStatus]] | None:
+    def evict(self, n: int, protected: set[OffloadKey]) -> list[OffloadKey] | None:
         victims = [
-            (k, c)
-            for k, c in self.chunks.items()
-            if c.ref_cnt == 0 and k not in protected
+            k
+            for k, evictable in self.entries.items()
+            if evictable and k not in protected
         ][:n]
         if len(victims) < n:
             return None
-        for k, _ in victims:
-            del self.chunks[k]
+        for k in victims:
+            del self.entries[k]
         return victims
 
     def clear(self) -> None:
-        self.chunks.clear()
+        self.entries.clear()
 
     def on_retention_changed(self, key: OffloadKey, retained: bool) -> None:
         self.retention_events.append((key, retained))
+
+    def mark_evictable(self, key: OffloadKey) -> None:
+        self.entries[key] = True
+
+    def mark_non_evictable(self, key: OffloadKey) -> None:
+        self.entries[key] = False
 
 
 def _key(n: int) -> OffloadKey:
@@ -587,8 +584,9 @@ def test_policy_hook_fires_on_edges_and_external_policy_still_evicts(
     _store(mgr, [k1], ctx=rf, complete=False)
     mgr.complete_store([k1], rf, trigger=_TRIGGER, success=False)
     clock.advance(10.0)
+    num_events = len(policy.retention_events)
     _store(mgr, [k1])
-    assert policy.inserted_retained[-1] == (k1, False)
+    assert (k1, True) not in policy.retention_events[num_events:]
 
 
 @pytest.mark.parametrize("policy", ["lru", "arc"])

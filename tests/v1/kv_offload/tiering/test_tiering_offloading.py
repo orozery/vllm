@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Unit tests for TieringOffloadingManager and ExampleSecondaryTierManager.
+"""Entry tests for TieringOffloadingManager and ExampleSecondaryTierManager.
 
 These tests verify:
 1. Basic tiered offloading operations (store, load, lookup)
@@ -1058,7 +1058,7 @@ class TestTieringOffloadingManager:
         assert self.secondary_tier2.get_num_chunks() == 3
         # Only the writable tier pins the chunks.
         for key in chunks:
-            chunk = self.primary_tier._policy.get(key)
+            chunk = self.primary_tier._chunks.get(key)
             assert chunk is not None
             assert chunk.ref_cnt == 1
 
@@ -1094,7 +1094,7 @@ class TestTieringOffloadingManager:
         # After complete_store, chunks should have ref_cnt > 0
         # (one for each secondary tier)
         for key in chunks:
-            chunk = self.primary_tier._policy.get(key)
+            chunk = self.primary_tier._chunks.get(key)
             assert chunk is not None
             # ref_cnt should be 2 (one for each secondary tier)
             assert chunk.ref_cnt == 2
@@ -1108,7 +1108,7 @@ class TestTieringOffloadingManager:
         # ref_cnt still held: cascade jobs finished (sync tier) but haven't
         # been polled yet because the per-step guard skipped the second call.
         for key in chunks:
-            chunk = self.primary_tier._policy.get(key)
+            chunk = self.primary_tier._chunks.get(key)
             assert chunk is not None
             assert chunk.ref_cnt == 2
 
@@ -1122,7 +1122,7 @@ class TestTieringOffloadingManager:
 
         # After cascade completes, ref_cnt should be 0
         for key in chunks:
-            chunk = self.primary_tier._policy.get(key)
+            chunk = self.primary_tier._chunks.get(key)
             assert chunk is not None
             assert chunk.ref_cnt == 0
 
@@ -2131,7 +2131,7 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits([chunk], _CTX) is not None
 
         state = self.manager._req_state[_CTX.req_id]
-        chunk_state = self.primary_tier._policy.get(chunk)
+        chunk_state = self.primary_tier._chunks.get(chunk)
         assert chunk_state is not None
         assert state.commit_pins == {chunk}
         assert chunk_state.ref_cnt == 1
@@ -2190,7 +2190,7 @@ class TestTieringOffloadingManager:
         )
         self._simulate_on_schedule_end()
         assert self.manager.commit_hits([chunk], _CTX) is not None
-        chunk_state = self.primary_tier._policy.get(chunk)
+        chunk_state = self.primary_tier._chunks.get(chunk)
         assert chunk_state is not None
         assert chunk_state.ref_cnt == 1
 
@@ -2209,7 +2209,7 @@ class TestTieringOffloadingManager:
         chunk = to_keys([60])[0]
         self._start_request()
         self._store_ready([chunk])
-        chunk_state = self.primary_tier._policy.get(chunk)
+        chunk_state = self.primary_tier._chunks.get(chunk)
         assert chunk_state is not None
         # Copies to the secondary tiers may still hold references of their own.
         base = chunk_state.ref_cnt
@@ -2237,7 +2237,7 @@ class TestTieringOffloadingManager:
         for key in to_keys(range(71, 76)):
             self._store_ready([key], other)
 
-        assert self.primary_tier._policy.get(chunk) is not None
+        assert self.primary_tier._chunks.get(chunk) is not None
         self.manager.prepare_load([chunk], _CTX)
         self.manager.complete_load([chunk], _CTX)
 
@@ -2512,7 +2512,7 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()  # flush both promotions
         self._simulate_on_schedule_end()  # settle tier1 completion
 
-        k1_chunk = self.primary_tier._policy.get(k1)
+        k1_chunk = self.primary_tier._chunks.get(k1)
         assert k1_chunk is not None
         assert len(held_jobs) == 1
         # k1 landed and is pinned; k2 is still in flight, so the unscheduled
@@ -2568,7 +2568,7 @@ class TestTieringOffloadingManager:
         claim = parent.claim_hits([k1], peer, promote=False)
         assert claim.job is not None
         assert list(claim.job.keys) == [k1]
-        k1_chunk = self.primary_tier._policy.get(k1)
+        k1_chunk = self.primary_tier._chunks.get(k1)
         assert k1_chunk is not None
         # Only claim_hits' read pin is held (no extra commit pin).
         assert k1_chunk.ref_cnt == 1
@@ -2595,7 +2595,7 @@ class TestTieringOffloadingManager:
         assert claim.job is not None
         assert list(claim.job.keys) == [resident]
         assert claim.missing_keys == [secondary]
-        resident_chunk = self.primary_tier._policy.get(resident)
+        resident_chunk = self.primary_tier._chunks.get(resident)
         assert resident_chunk is not None
         assert resident_chunk.ref_cnt == 1
 
@@ -3664,7 +3664,7 @@ def test_parse_tier_filter_skips_bad_entries():
 
 
 class TestPromotionAllocation:
-    """Unit tests for TieringOffloadingManager._promotion_allocation."""
+    """Entry tests for TieringOffloadingManager._promotion_allocation."""
 
     def _make_manager(self, num_chunks: int, manager_lock: threading.Lock):
         mmap = _mock_mmap_region(num_chunks)

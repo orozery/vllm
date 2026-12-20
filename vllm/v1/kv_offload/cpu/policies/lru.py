@@ -6,11 +6,7 @@ from itertools import chain
 from typing_extensions import override
 
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
-from vllm.v1.kv_offload.cpu.policies.base import (
-    CachePolicy,
-    ChunkStatus,
-    order_request_keys,
-)
+from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, order_request_keys
 from vllm.v1.kv_offload.cpu.policies.eviction_index import EvictionIndex
 
 _Rank = tuple[int, int]
@@ -20,7 +16,7 @@ _IndexEntry = tuple[_Rank, OffloadKey]
 class LRUCachePolicy(CachePolicy):
     """LRU caching policy with logical recency independent of transfer pinning.
 
-    Eviction takes unretained chunks before retained chunks, in increasing
+    Eviction takes unretained entries before retained entries, in increasing
     (rank, key) order within each class. Recency can be updated while pinned;
     when it later becomes evictable, it is ordered by the rank assigned by the
     request rather than by its transfer-completion time.
@@ -32,14 +28,16 @@ class LRUCachePolicy(CachePolicy):
      - First time the key is added (store).
      - A request-scoped access.
 
-    Each evictable chunk is indexed exactly once, under its current retention
+    Each evictable entry is indexed exactly once, under its current retention
     class and rank. Updates avoid full rebuilds of the eviction order.
     """
 
     def __init__(self, cache_capacity: int):
         super().__init__(cache_capacity)
-        self.chunks: dict[OffloadKey, ChunkStatus] = {}
+        # Sizes of multi-chunk entries; an entry absent here holds one chunk.
+        self._sizes: dict[OffloadKey, int] = {}
         self._ranks: dict[OffloadKey, _Rank] = {}
+        self._retained: set[OffloadKey] = set()
         # Record the indexed class so a lease change can remove the old entry.
         self._evictable: dict[OffloadKey, bool] = {}
         self._indexes: tuple[EvictionIndex[_Rank], EvictionIndex[_Rank]] = (
@@ -65,13 +63,13 @@ class LRUCachePolicy(CachePolicy):
     def _push_evictable(self, key: OffloadKey) -> None:
         """Index an evictable key using its current lease state."""
         self._unindex(key)
-        retained = self.chunks[key].retained
+        retained = key in self._retained
         self._evictable[key] = retained
         self._indexes[retained].add(key, self._ranks[key])
 
     def _update_recency(self, keys: Iterable[OffloadKey]) -> None:
         for key in keys:
-            if key not in self.chunks:
+            if key not in self._ranks:
                 continue
             self._next_rank += 1
             rank = (self._next_rank, 0)
@@ -87,27 +85,21 @@ class LRUCachePolicy(CachePolicy):
         return chain.from_iterable(self._indexes)
 
     @override
-    def get(self, key: OffloadKey) -> ChunkStatus | None:
-        return self.chunks.get(key)
-
-    @override
-    def insert(
-        self, key: OffloadKey, chunk: ChunkStatus, req_context: ReqContext
-    ) -> None:
-        self.chunks[key] = chunk
+    def insert(self, key: OffloadKey, num_chunks: int, req_context: ReqContext) -> None:
+        if num_chunks > 1:
+            self._sizes[key] = num_chunks
         position = req_context.get_offload_key_position(key)
         if position is None:
             self._next_rank += 1
             self._ranks[key] = (self._next_rank, 0)
         else:
             self._ranks[key] = (self._get_request_rank(req_context), -position)
-        if chunk.ref_cnt == 0:
-            self._push_evictable(key)
 
     @override
     def remove(self, key: OffloadKey) -> None:
-        del self.chunks[key]
-        self._ranks.pop(key, None)
+        self._sizes.pop(key, None)
+        del self._ranks[key]
+        self._retained.discard(key)
         self._unindex(key)
 
     @override
@@ -119,7 +111,7 @@ class LRUCachePolicy(CachePolicy):
         request_rank = self._get_request_rank(req_context)
         for key in keys:
             position = req_context.get_offload_key_position(key)
-            if position is None or key not in self.chunks:
+            if position is None or key not in self._ranks:
                 continue
             # All batches share one request rank; later positions precede
             # earlier ones without revisiting the already observed prefix.
@@ -147,8 +139,9 @@ class LRUCachePolicy(CachePolicy):
 
     @override
     def clear(self) -> None:
-        self.chunks.clear()
+        self._sizes.clear()
         self._ranks.clear()
+        self._retained.clear()
         self._evictable.clear()
         for index in self._indexes:
             index.clear()
@@ -156,34 +149,37 @@ class LRUCachePolicy(CachePolicy):
         self._request_ranks.clear()
 
     @override
-    def evict(
-        self, n: int, protected: set[OffloadKey]
-    ) -> list[tuple[OffloadKey, ChunkStatus]] | None:
+    def evict(self, n: int, protected: set[OffloadKey]) -> list[OffloadKey] | None:
         if n <= 0:
             return []
 
         selected: list[OffloadKey] = []
+        num_selected_chunks = 0
         for _, key in self._iter_evictable():
             if key in protected:
                 continue
-            assert self.chunks[key].ref_cnt == 0
             selected.append(key)
-            if len(selected) == n:
+            num_selected_chunks += self._sizes.get(key, 1)
+            if num_selected_chunks >= n:
                 break
-        if len(selected) < n:
+        if num_selected_chunks < n:
             return None
 
-        candidates: list[tuple[OffloadKey, ChunkStatus]] = []
         for key in selected:
-            chunk = self.chunks[key]
             self._unindex(key)
-            del self.chunks[key]
             del self._ranks[key]
-            candidates.append((key, chunk))
-        return candidates
+            self._sizes.pop(key, None)
+            self._retained.discard(key)
+        return selected
 
     @override
     def on_retention_changed(self, key: OffloadKey, retained: bool) -> None:
+        if key not in self._ranks:
+            return
+        if retained:
+            self._retained.add(key)
+        else:
+            self._retained.discard(key)
         previous = self._evictable.get(key)
         if previous is None or previous == retained:
             return
@@ -193,9 +189,6 @@ class LRUCachePolicy(CachePolicy):
 
     @override
     def mark_evictable(self, key: OffloadKey) -> None:
-        # chunks can become evictable when,
-        # store completes - i.e. ref_cnt -1 -> 0 # not in evictable list
-        # all loads complete - i.e ref_cnt 1 -> 0  # not in evictable list
         self._push_evictable(key)
 
     @override

@@ -4,10 +4,11 @@ from collections.abc import Sequence
 
 import pytest
 
+from tests.v1.kv_offload.cpu.helpers import insert_entry
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.policies.arc import ARCCachePolicy
-from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
+from vllm.v1.kv_offload.cpu.policies.base import CachePolicy
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
 
@@ -19,18 +20,14 @@ class _DummyCachePolicy(CachePolicy):
 
     def __init__(self, cache_capacity: int) -> None:
         super().__init__(cache_capacity)
-        self.chunks: dict[OffloadKey, ChunkStatus] = {}
+        # Entry key -> evictable, in insertion order.
+        self.entries: dict[OffloadKey, bool] = {}
 
-    def get(self, key: OffloadKey) -> ChunkStatus | None:
-        return self.chunks.get(key)
-
-    def insert(
-        self, key: OffloadKey, chunk: ChunkStatus, req_context: ReqContext
-    ) -> None:
-        self.chunks[key] = chunk
+    def insert(self, key: OffloadKey, num_chunks: int, req_context: ReqContext) -> None:
+        self.entries[key] = False
 
     def remove(self, key: OffloadKey) -> None:
-        del self.chunks[key]
+        del self.entries[key]
 
     def on_request_finished(
         self,
@@ -41,41 +38,40 @@ class _DummyCachePolicy(CachePolicy):
     ) -> None:
         pass
 
-    def evict(
-        self, n: int, protected: set[OffloadKey]
-    ) -> list[tuple[OffloadKey, ChunkStatus]] | None:
+    def evict(self, n: int, protected: set[OffloadKey]) -> list[OffloadKey] | None:
         candidates = [
-            (key, chunk)
-            for key, chunk in self.chunks.items()
-            if chunk.ref_cnt == 0 and key not in protected
+            key
+            for key, evictable in self.entries.items()
+            if evictable and key not in protected
         ][:n]
         if len(candidates) < n:
             return None
-        for key, _ in candidates:
+        for key in candidates:
             self.remove(key)
         return candidates
 
     def clear(self) -> None:
-        self.chunks.clear()
+        self.entries.clear()
+
+    def mark_evictable(self, key: OffloadKey) -> None:
+        self.entries[key] = True
+
+    def mark_non_evictable(self, key: OffloadKey) -> None:
+        self.entries[key] = False
 
 
 def test_external_policy_can_ignore_retention():
     policy = _DummyCachePolicy(2)
     ctx = ReqContext(req_id="store")
     oldest, newest = OffloadKey(b"old"), OffloadKey(b"new")
-    first, second = ChunkStatus(0), ChunkStatus(1)
-    for key, chunk in ((oldest, first), (newest, second)):
-        chunk.ref_cnt = 0
-        policy.insert(key, chunk, ctx)
+    for key in (oldest, newest):
+        insert_entry(policy, key, ctx)
 
-    first.lease_cnt = 1
-    policy.on_retention_changed(oldest, first.retained)
+    policy.on_retention_changed(oldest, True)
 
-    evicted = policy.evict(1, set())
-    assert evicted is not None
-    assert [key for key, _ in evicted] == [oldest]
-    assert policy.get(oldest) is None
-    assert policy.get(newest) is not None
+    assert policy.evict(1, set()) == [oldest]
+    assert oldest not in policy.entries
+    assert newest in policy.entries
 
 
 @pytest.fixture(autouse=True)

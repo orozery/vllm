@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Mock-based unit tests for ObjectStoreSecondaryTierManager.
+"""Mock-based entry tests for ObjectStoreSecondaryTierManager.
 
 These tests replace the NIXL backend with an in-memory mock so they run
 without storage credentials or a live object store. They verify the manager's
@@ -855,7 +855,7 @@ class TestMockObjTierFailures:
         ):
             manager.complete_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
 
-        block = manager.primary_tier._policy.get(keys[0])
+        block = manager.primary_tier._chunks.get(keys[0])
         assert block is not None
         assert block.ref_cnt == 1
         assert len(manager._transfer_jobs) == 1
@@ -885,7 +885,7 @@ class TestMockObjTierFailures:
         assert job is not None
         obj_tier.submit_store(job)
 
-        block = primary_tier._policy.get(keys[0])
+        block = primary_tier._chunks.get(keys[0])
         assert block is not None
         assert block.ref_cnt == 1
         assert len(manager._transfer_jobs) == 1
