@@ -2294,6 +2294,43 @@ class TestTieringOffloadingManager:
         self.manager.prepare_store(keys, ctx, trigger=trigger)
         self.manager.complete_store(keys, ctx, trigger=trigger, success=True)
 
+    @pytest.fixture
+    def load_windowed_setup(self, manager_lock):
+        """A manager whose load window holds exactly three chunks."""
+        self.primary_tier = CPUPrimaryTierOffloadingManager(
+            num_chunks=5, mmap_region=_mock_mmap_region(5)
+        )
+        self.manager = TieringOffloadingManager(
+            lock=manager_lock,
+            primary_tier=self.primary_tier,
+            admission_policy=StaticAdmissionPolicy(
+                TierBackpressure(), load_window_bytes=3 * 16
+            ),
+        )
+
+    def test_load_window_chunks_reported_while_loads_are_in_flight(
+        self, load_windowed_setup
+    ):
+        keys = to_keys([0, 1])
+        self._start_request()
+        self._store_ready(keys)
+
+        self.manager.prepare_load(keys, _CTX)
+        result = self.manager.on_step_end(StepEndContext())
+
+        assert result.load_window_chunks == 1
+
+        self.manager.complete_load(keys, _CTX)
+        result = self.manager.on_step_end(StepEndContext())
+
+        # An idle load flow reports no window.
+        assert result.load_window_chunks is None
+
+    def test_load_window_chunks_unbounded_without_a_window(self, manager_setup):
+        result = self.manager.on_step_end(StepEndContext())
+
+        assert result.load_window_chunks is None
+
     def test_load_releases_every_commit_pin(self, manager_setup):
         """Commit, prepare_load and complete_load leave no reference behind:
         the load's own pin replaces the commit pin and is dropped at the end."""

@@ -24,7 +24,8 @@ from vllm.v1.kv_offload.tiering.admission.base import (
 )
 from vllm.v1.kv_offload.tiering.reservation import ReservationBook, TransferFlow
 
-WINDOW_CONFIG_KEY = "promotion_window_bytes"
+PROMOTION_WINDOW_KEY = "promotion_window_bytes"
+LOAD_WINDOW_KEY = "load_window_bytes"
 
 
 class StaticAdmissionPolicy(TransferAdmissionPolicy):
@@ -37,18 +38,27 @@ class StaticAdmissionPolicy(TransferAdmissionPolicy):
 
     config_keys: ClassVar[tuple[str, ...]] = (
         backpressure.POLICY_CONFIG_KEY,
-        WINDOW_CONFIG_KEY,
+        PROMOTION_WINDOW_KEY,
+        LOAD_WINDOW_KEY,
     )
 
     def __init__(
         self,
         tier_backpressure: backpressure.TierBackpressure,
-        window_bytes: int | None = None,
+        promotion_window_bytes: int | None = None,
+        load_window_bytes: int | None = None,
     ) -> None:
-        if window_bytes is not None and window_bytes <= 0:
-            raise ValueError(f"window_bytes must be positive, got {window_bytes}")
+        for key, value in (
+            (PROMOTION_WINDOW_KEY, promotion_window_bytes),
+            (LOAD_WINDOW_KEY, load_window_bytes),
+        ):
+            if value is not None and value <= 0:
+                raise ValueError(f"{key} must be positive, got {value}")
         self._backpressure = tier_backpressure
-        self._window_bytes = window_bytes
+        self._windows = {
+            TransferFlow.PROMOTE: promotion_window_bytes,
+            TransferFlow.LOAD: load_window_bytes,
+        }
 
     @classmethod
     @override
@@ -57,11 +67,19 @@ class StaticAdmissionPolicy(TransferAdmissionPolicy):
         extra_config: Mapping[str, Any],
         tiers: Sequence[TierPolicyConfig],
     ) -> StaticAdmissionPolicy:
-        window = extra_config.get(WINDOW_CONFIG_KEY)
+        def optional_int(key: str) -> int | None:
+            value = extra_config.get(key)
+            return None if value is None else int(value)
+
         return cls(
             backpressure.TierBackpressure.from_tiers(extra_config, tiers),
-            None if window is None else int(window),
+            promotion_window_bytes=optional_int(PROMOTION_WINDOW_KEY),
+            load_window_bytes=optional_int(LOAD_WINDOW_KEY),
         )
+
+    @override
+    def window_bytes(self, flow: TransferFlow) -> int | None:
+        return self._windows.get(flow)
 
     @classmethod
     @override
@@ -72,23 +90,24 @@ class StaticAdmissionPolicy(TransferAdmissionPolicy):
 
     @override
     def admit(self, candidate: TransferCandidate, book: ReservationBook) -> Admission:
-        promote_bytes = 0
+        flow_bytes: dict[TransferFlow, int] = {}
         for part in candidate.parts:
-            if part.flow_id.flow is TransferFlow.PROMOTE:
-                promote_bytes += part.num_bytes
-            elif part.flow_id.flow is TransferFlow.CASCADE:
+            flow = part.flow_id.flow
+            if flow is TransferFlow.CASCADE:
                 admission = self._backpressure.admit(part.flow_id, part.num_bytes)
                 if not isinstance(admission, Admit):
                     return admission
-        if self._window_bytes is not None and promote_bytes:
-            if promote_bytes > self._window_bytes:
-                # Hits are never sliced: a promotion larger than the window
+            else:
+                flow_bytes[flow] = flow_bytes.get(flow, 0) + part.num_bytes
+        for flow, num_bytes in flow_bytes.items():
+            window = self._windows[flow]
+            if window is None:
+                continue
+            if num_bytes > window:
+                # Transfers are never sliced: one larger than the window
                 # cannot fit however long it waits.
                 return Skip()
-            if (
-                book.total_bytes(TransferFlow.PROMOTE) + promote_bytes
-                > self._window_bytes
-            ):
+            if book.total_bytes(flow) + num_bytes > window:
                 return Defer()
         return Admit()
 

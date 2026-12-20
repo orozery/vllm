@@ -137,6 +137,10 @@ class TransferAdmissionPolicy(ABC):
         """Metrics this policy emits, registered when the spec builds them."""
         return {}
 
+    def window_bytes(self, flow: TransferFlow) -> int | None:
+        """The byte window this policy holds `flow` to, or None when unbounded."""
+        return None
+
     @abstractmethod
     def admit(
         self, candidate: TransferCandidate, book: ReservationBook

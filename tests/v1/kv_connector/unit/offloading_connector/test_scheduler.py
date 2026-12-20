@@ -71,6 +71,8 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     OffloadingConnectorScheduler,
     _create_req_context,
+    _LookupProbe,
+    _ManagerResults,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     RequestOffloadState,
@@ -10044,3 +10046,23 @@ def test_sparse_mamba_decode_checkpoint_roundtrip_async_mtp(
         assert recomputed_tokens == followup.num_prompt_tokens - external_tokens
     finally:
         engine.shutdown()
+
+
+def test_load_window_defers_a_load_that_does_not_fit():
+    """A load larger than the reported load window waits, uncommitted."""
+    scheduler = OffloadingConnectorScheduler.__new__(OffloadingConnectorScheduler)
+    scheduler._manager_results = _ManagerResults()
+    scheduler._manager_results.load_window_chunks = 1
+    scheduler._keys_to_commit = lambda status, tokens: ["a", "b"]
+    commit = MagicMock(return_value={"a": object(), "b": object()})
+    scheduler.manager = SimpleNamespace(commit_hits=commit)
+    status = SimpleNamespace(
+        num_locally_computed_tokens=0,
+        make_req_context=lambda: object(),
+        req=SimpleNamespace(request_id="req"),
+        load_sources={},
+        partial_tail_boundary=None,
+    )
+
+    assert scheduler._commit_load(status, 10, _LookupProbe()) is None
+    commit.assert_not_called()

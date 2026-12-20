@@ -2037,6 +2037,18 @@ class TieringOffloadingManager(OffloadingManager):
         self._ready_lookups.discard(req_id)
         self._issued_lookups.discard(req_id)
 
+    def _load_window_chunks(self) -> int | None:
+        """Offload chunks a load may start with now, or None when unbounded.
+
+        The window paces concurrent loads; an idle load flow admits whatever
+        fits the GPU, so the first load is never held back by its own size.
+        """
+        window = self._admission_policy.window_bytes(TransferFlow.LOAD)
+        in_flight = self._book.total_bytes(TransferFlow.LOAD)
+        if window is None or in_flight == 0:
+            return None
+        return max(0, (window - in_flight) // self._chunk_size_bytes)
+
     @override
     def on_step_end(self, context: StepEndContext) -> StepResult:
         for transfer in context.transfers:
@@ -2058,6 +2070,7 @@ class TieringOffloadingManager(OffloadingManager):
             pending=self.has_pending_work(),
             events=list(self.take_events()),
             stats=self.get_stats(),
+            load_window_chunks=self._load_window_chunks(),
         )
 
     @override

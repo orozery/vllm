@@ -137,6 +137,8 @@ class _ManagerResults:
     pending: bool = True
     events: list[OffloadingEvent] = field(default_factory=list)
     stats: OffloadingConnectorStats | None = None
+    # Chunks a load may start with now, or None when unbounded.
+    load_window_chunks: int | None = None
     # Whether the cached events / stats need a new StepResult: before the first
     # one, after take_events() / take_stats() consumes them, or after a
     # schedule() runs so what is cached predates it.
@@ -145,6 +147,7 @@ class _ManagerResults:
 
     def add(self, result: StepResult) -> None:
         self.pending = result.pending
+        self.load_window_chunks = result.load_window_chunks
         self.events.extend(result.events)
         if result.stats is not None:
             if self.stats is None:
@@ -1159,13 +1162,26 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """Commit the keys the load will read.
 
         Returns the hit count once the committed set is readable, None while
-        pending, and 0 if the set cannot be committed.
+        pending or while the load window lacks room, and 0 if the set cannot
+        be committed.
         """
         num_cached_tokens = req_status.num_locally_computed_tokens + num_hit_tokens
         keys = self._keys_to_commit(req_status, num_cached_tokens)
         if not keys:
             # Nothing to read from offloaded memory; prefill instead.
             return 0
+
+        # The load window paces concurrent loads. A load that does not fit it
+        # waits for in-flight loads to finish; it is never sliced.
+        window = self._manager_results.load_window_chunks
+        if window is not None and len(keys) > window:
+            logger.debug(
+                "Load window holds %d of %d chunks for %s; waiting",
+                window,
+                len(keys),
+                req_status.req.request_id,
+            )
+            return None
 
         # Commit to the keys this load reads; None means they cannot all be served.
         sources = self.manager.commit_hits(keys, req_status.make_req_context())

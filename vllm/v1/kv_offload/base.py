@@ -270,6 +270,9 @@ class StepResult:
     events: list[OffloadingEvent] = field(default_factory=list)
     # Metrics collected since the previous StepResult, or None if disabled.
     stats: "OffloadingConnectorStats | None" = None
+    # Offload chunks a load may start with now before it overruns the load
+    # window, or None when unbounded. A load whose chunks exceed it waits.
+    load_window_chunks: int | None = None
 
 
 """
