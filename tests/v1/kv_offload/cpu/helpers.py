@@ -10,7 +10,9 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalPageMapping,
     CopyRun,
+    OffloadKey,
 )
+from vllm.v1.kv_offload.cpu.policies.base import ChunkStatus, Segment
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 PAGE_SIZE = mmap.PAGESIZE
@@ -82,3 +84,12 @@ def _nhd_mapping() -> CanonicalPageMapping:
         CopyRun(512, 2304, 128, 4, 128, 512),
     )
     return CanonicalPageMapping(4096, 1024, runs, 1, 0, True)
+
+
+def _chunks(
+    segments: list[Segment] | None,
+) -> list[tuple[OffloadKey, ChunkStatus]] | None:
+    """Flatten evicted segments to (key, chunk) pairs."""
+    if segments is None:
+        return None
+    return [pair for s in segments for pair in zip(s.keys, s.chunks)]

@@ -7,6 +7,7 @@ from functools import partial
 import numpy as np
 import pytest
 
+from tests.v1.kv_offload.cpu.helpers import _chunks
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     LoadStoreSpec,
@@ -24,7 +25,7 @@ from vllm.v1.kv_offload.cpu import manager as manager_module
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec, CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.policies.arc import ARCCachePolicy
-from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
+from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus, Segment
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -977,14 +978,14 @@ def test_retained_chunks_are_evicted_last(retention_policy):
         assert not chunk.retained
         if key != pending:
             chunk.ref_cnt = 1 if key == pinned else 0
-        policy.insert(key, chunk, _EMPTY_REQ_CTX)
+        policy.insert(Segment([key], [chunk]), _EMPTY_REQ_CTX)
 
     set_lease_count(policy, old, 1)
     set_lease_count(policy, new, 1)
-    assert policy.evict(4, {protected}) is None
+    assert _chunks(policy.evict(4, {protected})) is None
 
     # The failed batch leaves both eviction classes available in policy order.
-    evicted = policy.evict(3, {protected})
+    evicted = _chunks(policy.evict(3, {protected}))
     assert evicted is not None
     assert [key for key, _ in evicted] == [ordinary, old, new]
     assert all(policy.get(key) is not None for key in (pinned, pending, protected))
@@ -997,7 +998,7 @@ def test_releasing_last_lease_restores_eviction_order(retention_policy, in_fligh
     for i, key in enumerate((old, new)):
         chunk = ChunkStatus(i)
         chunk.ref_cnt = 0
-        policy.insert(key, chunk, _EMPTY_REQ_CTX)
+        policy.insert(Segment([key], [chunk]), _EMPTY_REQ_CTX)
 
     set_lease_count(policy, old, 2)
     set_lease_count(policy, old, 1)
@@ -1011,7 +1012,7 @@ def test_releasing_last_lease_restores_eviction_order(retention_policy, in_fligh
         chunk.ref_cnt = 0
         policy.mark_evictable(old)
 
-    evicted = policy.evict(2, set())
+    evicted = _chunks(policy.evict(2, set()))
     assert evicted is not None
     assert [key for key, _ in evicted] == [old, new]
 
@@ -1025,9 +1026,9 @@ def test_retention_preserves_tail_first_order_within_class(retention_policy):
         chunk.ref_cnt = 0
         if key != middle:
             chunk.lease_cnt = 1
-        policy.insert(key, chunk, ctx)
+        policy.insert(Segment([key], [chunk]), ctx)
 
-    evicted = policy.evict(3, set())
+    evicted = _chunks(policy.evict(3, set()))
     assert evicted is not None
     assert [key for key, _ in evicted] == [middle, tail, head]
 
@@ -1058,11 +1059,11 @@ def test_arc_prefers_non_retained_t2_chunk_over_retained_t1_chunk():
     for i, key in enumerate((recent, frequent)):
         chunk = ChunkStatus(i)
         chunk.ref_cnt = 0
-        policy.insert(key, chunk, _EMPTY_REQ_CTX)
+        policy.insert(Segment([key], [chunk]), _EMPTY_REQ_CTX)
     policy.on_request_finished([[frequent]], set(), {frequent}, _EMPTY_REQ_CTX)
     set_lease_count(policy, recent, 1)
 
-    evicted = policy.evict(2, set())
+    evicted = _chunks(policy.evict(2, set()))
     assert evicted is not None
     assert [key for key, _ in evicted] == [frequent, recent]
 
@@ -1079,10 +1080,10 @@ def test_lru_batch_eviction_failure_is_atomic():
     manager.complete_store(keys, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
 
     protected = set(keys[1:])
-    assert policy.evict(2, protected) is None
+    assert _chunks(policy.evict(2, protected)) is None
     assert all(manager.lookup(key, _EMPTY_REQ_CTX) is LookupResult.HIT for key in keys)
 
-    evicted = policy.evict(1, protected)
+    evicted = _chunks(policy.evict(1, protected))
     assert evicted is not None
     assert [key for key, _ in evicted] == [keys[0]]
 
@@ -1103,7 +1104,7 @@ def test_lru_repeated_pin_cycles_keep_one_index_entry():
         manager.complete_load([key], _EMPTY_REQ_CTX)
 
     assert len(list(policy._iter_evictable())) == 1
-    evicted = policy.evict(1, set())
+    evicted = _chunks(policy.evict(1, set()))
     assert evicted is not None
     assert [evicted_key for evicted_key, _ in evicted] == [key]
 
@@ -1386,7 +1387,7 @@ class TestARCPolicy:
             (counting_t2, arc_policy._indexes[True][True]),
         )
 
-        evicted = arc_policy.evict(num_evictions, protected)
+        evicted = _chunks(arc_policy.evict(num_evictions, protected))
 
         assert evicted is not None
         assert [key for key, _ in evicted] == expected_t1 + expected_t2
@@ -1427,7 +1428,7 @@ class TestARCPolicy:
             (counting_t2, arc_policy._indexes[True][True]),
         )
 
-        evicted = arc_policy.evict(3, protected)
+        evicted = _chunks(arc_policy.evict(3, protected))
 
         assert evicted is not None
         assert [key for key, _ in evicted] == [t1_order[0], *t2_order]
@@ -1514,7 +1515,7 @@ class TestARCPolicy:
         before_t1 = list(arc_policy.t1.items())
         protected = set(keys[1:])
 
-        assert arc_policy.evict(2, protected) is None
+        assert _chunks(arc_policy.evict(2, protected)) is None
         assert list(arc_policy.t1.items()) == before_t1
         assert not arc_policy.t2
         assert not arc_policy.b1
@@ -3357,12 +3358,12 @@ def test_lru_insert_orders_positioned_chunks_without_followup_access(ready_on_in
         chunk = ChunkStatus(chunk_id)
         if ready_on_insert:
             chunk.ref_cnt = 0
-        policy.insert(key, chunk, ctx)
+        policy.insert(Segment([key], [chunk]), ctx)
         if not ready_on_insert:
             chunk.ref_cnt = 0
             policy.mark_evictable(key)
 
-    evicted = policy.evict(2, set())
+    evicted = _chunks(policy.evict(2, set()))
     assert evicted is not None
     assert [key for key, _ in evicted] == [tail, middle]
     assert policy.get(head) is not None

@@ -20,7 +20,7 @@ from vllm.v1.kv_offload.cpu import retention as retention_module
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.hints import CPUActions, parse_cpu_actions
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
-from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
+from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus, Segment
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 
 _TRIGGER = StoreTrigger.ON_COMPUTE
@@ -58,11 +58,10 @@ class _ExternalFIFOPolicy(CachePolicy):
     def get(self, key: OffloadKey) -> ChunkStatus | None:
         return self.chunks.get(key)
 
-    def insert(
-        self, key: OffloadKey, chunk: ChunkStatus, req_context: ReqContext
-    ) -> None:
-        self.inserted_retained.append((key, chunk.retained))
-        self.chunks[key] = chunk
+    def insert(self, segment: Segment, req_context: ReqContext) -> None:
+        for key, chunk in zip(segment.keys, segment.chunks):
+            self.inserted_retained.append((key, chunk.retained))
+            self.chunks[key] = chunk
 
     def remove(self, key: OffloadKey) -> None:
         self.chunks.pop(key, None)
@@ -76,9 +75,7 @@ class _ExternalFIFOPolicy(CachePolicy):
     ) -> None:
         return
 
-    def evict(
-        self, n: int, protected: set[OffloadKey]
-    ) -> list[tuple[OffloadKey, ChunkStatus]] | None:
+    def evict(self, n: int, protected: set[OffloadKey]) -> list[Segment] | None:
         victims = [
             (k, c)
             for k, c in self.chunks.items()
@@ -88,7 +85,7 @@ class _ExternalFIFOPolicy(CachePolicy):
             return None
         for k, _ in victims:
             del self.chunks[k]
-        return victims
+        return [Segment([k], [c]) for k, c in victims]
 
     def clear(self) -> None:
         self.chunks.clear()

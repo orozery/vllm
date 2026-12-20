@@ -4,10 +4,11 @@ from collections.abc import Sequence
 
 import pytest
 
+from tests.v1.kv_offload.cpu.helpers import _chunks
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.policies.arc import ARCCachePolicy
-from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
+from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus, Segment
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
 
@@ -24,10 +25,8 @@ class _DummyCachePolicy(CachePolicy):
     def get(self, key: OffloadKey) -> ChunkStatus | None:
         return self.chunks.get(key)
 
-    def insert(
-        self, key: OffloadKey, chunk: ChunkStatus, req_context: ReqContext
-    ) -> None:
-        self.chunks[key] = chunk
+    def insert(self, segment: Segment, req_context: ReqContext) -> None:
+        self.chunks.update(zip(segment.keys, segment.chunks))
 
     def remove(self, key: OffloadKey) -> None:
         del self.chunks[key]
@@ -41,9 +40,7 @@ class _DummyCachePolicy(CachePolicy):
     ) -> None:
         pass
 
-    def evict(
-        self, n: int, protected: set[OffloadKey]
-    ) -> list[tuple[OffloadKey, ChunkStatus]] | None:
+    def evict(self, n: int, protected: set[OffloadKey]) -> list[Segment] | None:
         candidates = [
             (key, chunk)
             for key, chunk in self.chunks.items()
@@ -53,7 +50,7 @@ class _DummyCachePolicy(CachePolicy):
             return None
         for key, _ in candidates:
             self.remove(key)
-        return candidates
+        return [Segment([key], [chunk]) for key, chunk in candidates]
 
     def clear(self) -> None:
         self.chunks.clear()
@@ -66,12 +63,12 @@ def test_external_policy_can_ignore_retention():
     first, second = ChunkStatus(0), ChunkStatus(1)
     for key, chunk in ((oldest, first), (newest, second)):
         chunk.ref_cnt = 0
-        policy.insert(key, chunk, ctx)
+        policy.insert(Segment([key], [chunk]), ctx)
 
     first.lease_cnt = 1
     policy.on_retention_changed(oldest, first.retained)
 
-    evicted = policy.evict(1, set())
+    evicted = _chunks(policy.evict(1, set()))
     assert evicted is not None
     assert [key for key, _ in evicted] == [oldest]
     assert policy.get(oldest) is None

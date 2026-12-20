@@ -6,6 +6,7 @@ from collections.abc import Iterator
 
 import pytest
 
+from tests.v1.kv_offload.cpu.helpers import _chunks
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     OffloadKey,
@@ -15,7 +16,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.policies.arc import ARCCachePolicy
-from vllm.v1.kv_offload.cpu.policies.base import ChunkStatus
+from vllm.v1.kv_offload.cpu.policies.base import ChunkStatus, Segment
 from vllm.v1.kv_offload.cpu.policies.eviction_index import EvictionIndex
 
 
@@ -100,7 +101,7 @@ def test_arc_unpin_restores_logical_order_in_t1_and_t2():
     t1_keys = [_key(i) for i in range(4)]
     t2_keys = [_key(100 + i) for i in range(4)]
     for i, key in enumerate(t1_keys + t2_keys):
-        policy.insert(key, _ready_chunk(i), ctx)
+        policy.insert(Segment([key], [_ready_chunk(i)]), ctx)
     policy.on_request_finished((tuple(t2_keys),), set(), set(t2_keys), ctx)
     t2_oldest = next(iter(policy.t2))
 
@@ -113,8 +114,8 @@ def test_arc_unpin_restores_logical_order_in_t1_and_t2():
     newer_t1 = _key(200)
     newer_t2 = _key(201)
     ctx2 = ReqContext(req_id="newer")
-    policy.insert(newer_t1, _ready_chunk(200), ctx2)
-    policy.insert(newer_t2, _ready_chunk(201), ctx2)
+    policy.insert(Segment([newer_t1], [_ready_chunk(200)]), ctx2)
+    policy.insert(Segment([newer_t2], [_ready_chunk(201)]), ctx2)
     policy.on_request_finished(((newer_t2,),), set(), {newer_t2}, ctx2)
 
     # Unpin both old chunks: they must return to the front of their partitions.
@@ -124,11 +125,11 @@ def test_arc_unpin_restores_logical_order_in_t1_and_t2():
     policy.mark_evictable(t2_oldest)
     _assert_index_invariant(policy)
 
-    evicted = policy.evict(1, set())
+    evicted = _chunks(policy.evict(1, set()))
     assert evicted is not None and [k for k, _ in evicted] == [t1_keys[0]]
 
     policy.target_t1_size = 16
-    evicted = policy.evict(1, set())
+    evicted = _chunks(policy.evict(1, set()))
     assert evicted is not None and [k for k, _ in evicted] == [t2_oldest]
     _assert_index_invariant(policy)
 
@@ -143,7 +144,7 @@ def test_arc_retention_changes_while_non_evictable_and_evictable():
 
     # Write-pending chunk gains a lease before becoming evictable.
     c0 = ChunkStatus(0)
-    policy.insert(k_pending_gain, c0, ctx)
+    policy.insert(Segment([k_pending_gain], [c0]), ctx)
     c0.lease_cnt = 1
     policy.on_retention_changed(k_pending_gain, True)
     c0.ref_cnt = 0
@@ -152,7 +153,7 @@ def test_arc_retention_changes_while_non_evictable_and_evictable():
     # Write-pending chunk inserted with a lease loses it before becoming ready.
     c1 = ChunkStatus(1)
     c1.lease_cnt = 1
-    policy.insert(k_pending_drop, c1, ctx)
+    policy.insert(Segment([k_pending_drop], [c1]), ctx)
     c1.lease_cnt = 0
     policy.on_retention_changed(k_pending_drop, False)
     c1.ref_cnt = 0
@@ -160,15 +161,15 @@ def test_arc_retention_changes_while_non_evictable_and_evictable():
 
     # Evictable chunk gains a lease, newer chunk arrives, then lease drops.
     c2 = _ready_chunk(2)
-    policy.insert(k_evictable_toggle, c2, ctx)
+    policy.insert(Segment([k_evictable_toggle], [c2]), ctx)
     c2.lease_cnt = 1
     policy.on_retention_changed(k_evictable_toggle, True)
-    policy.insert(k_newer, _ready_chunk(3), ctx)
+    policy.insert(Segment([k_newer], [_ready_chunk(3)]), ctx)
     c2.lease_cnt = 0
     policy.on_retention_changed(k_evictable_toggle, False)
 
     _assert_index_invariant(policy)
-    evicted = policy.evict(4, set())
+    evicted = _chunks(policy.evict(4, set()))
     assert evicted is not None
     assert [k for k, _ in evicted] == [
         k_pending_drop,
@@ -185,7 +186,7 @@ def test_arc_t1_to_t2_promotion_updates_index_bucket(pinned: bool, retained: boo
     policy = ARCCachePolicy(8)
     k = _key(0)
     c = _ready_chunk(0, lease_cnt=int(retained))
-    policy.insert(k, c, ReqContext(req_id="r0"))
+    policy.insert(Segment([k], [c]), ReqContext(req_id="r0"))
     if pinned:
         policy.mark_non_evictable(k)
         c.ref_cnt = 1
@@ -201,7 +202,7 @@ def test_arc_t1_to_t2_promotion_updates_index_bucket(pinned: bool, retained: boo
         _assert_index_invariant(policy)
 
     assert policy._evictable[k] == (True, retained)
-    assert policy.evict(1, set()) == [(k, c)]
+    assert _chunks(policy.evict(1, set())) == [(k, c)]
     _assert_index_invariant(policy)
 
 
@@ -210,16 +211,16 @@ def test_arc_failed_and_non_positive_eviction_preserve_index():
     ctx = ReqContext(req_id="r")
     keys = [_key(i) for i in range(4)]
     for i, k in enumerate(keys):
-        policy.insert(k, _ready_chunk(i, lease_cnt=int(i < 2)), ctx)
+        policy.insert(Segment([k], [_ready_chunk(i, lease_cnt=int(i < 2))]), ctx)
     policy.mark_non_evictable(keys[3])
     policy.t1[keys[3]].ref_cnt = 1
     _assert_index_invariant(policy)
 
     before_t1 = list(policy.t1)
-    assert policy.evict(0, set()) == []
-    assert policy.evict(-2, set()) == []
-    assert policy.evict(4, set()) is None
-    assert policy.evict(3, {keys[0]}) is None
+    assert _chunks(policy.evict(0, set())) == []
+    assert _chunks(policy.evict(-2, set())) == []
+    assert _chunks(policy.evict(4, set())) is None
+    assert _chunks(policy.evict(3, {keys[0]})) is None
     assert list(policy.t1) == before_t1
     _assert_index_invariant(policy)
 
@@ -228,7 +229,7 @@ def test_arc_repeated_pin_and_retention_cycles_keep_one_index_entry():
     policy = ARCCachePolicy(4)
     k = _key(0)
     c = _ready_chunk(0)
-    policy.insert(k, c, ReqContext(req_id="r"))
+    policy.insert(Segment([k], [c]), ReqContext(req_id="r"))
 
     for i in range(200):
         policy.mark_non_evictable(k)
@@ -247,7 +248,7 @@ def test_arc_repeated_pin_and_retention_cycles_keep_one_index_entry():
     )
     assert total_indexed == 1
     _assert_index_invariant(policy)
-    assert policy.evict(1, set()) == [(k, c)]
+    assert _chunks(policy.evict(1, set())) == [(k, c)]
     _assert_index_invariant(policy)
 
 
@@ -258,14 +259,16 @@ def test_arc_evict_skips_retained_chunks_in_o_k():
     ctx = ReqContext(req_id="init")
     keys = [_key(i) for i in range(n_total)]
     for i, k in enumerate(keys):
-        policy.insert(k, _ready_chunk(i, lease_cnt=int(i < n_retained)), ctx)
+        policy.insert(
+            Segment([k], [_ready_chunk(i, lease_cnt=int(i < n_retained))]), ctx
+        )
     promoted = keys[: n_retained // 2] + keys[n_retained : n_retained + 8]
     policy.on_request_finished((tuple(promoted),), set(), set(promoted), ctx)
     policy.target_t1_size = n_total // 2
 
     wrapped = _wrap_indexes(policy)
     protected = {keys[n_retained + 8], keys[n_retained + 9]}
-    evicted = policy.evict(8, protected)
+    evicted = _chunks(policy.evict(8, protected))
 
     assert evicted is not None and len(evicted) == 8
     assert all(not c.retained for _, c in evicted)
@@ -281,17 +284,17 @@ def test_arc_evict_skips_write_pending_and_pinned_chunks_in_o_k():
     policy = ARCCachePolicy(n_total)
     ctx = ReqContext(req_id="init")
     for i in range(n_pending):
-        policy.insert(_key(i), ChunkStatus(i), ctx)
+        policy.insert(Segment([_key(i)], [ChunkStatus(i)]), ctx)
     for i in range(n_pending, n_pending + n_pinned):
         c = _ready_chunk(i)
-        policy.insert(_key(i), c, ctx)
+        policy.insert(Segment([_key(i)], [c]), ctx)
         policy.mark_non_evictable(_key(i))
         c.ref_cnt = 1
     for i in range(n_pending + n_pinned, n_total):
-        policy.insert(_key(i), _ready_chunk(i), ctx)
+        policy.insert(Segment([_key(i)], [_ready_chunk(i)]), ctx)
 
     wrapped = _wrap_indexes(policy)
-    evicted = policy.evict(8, set())
+    evicted = _chunks(policy.evict(8, set()))
 
     assert evicted is not None and len(evicted) == 8
     assert sum(w.yielded for part in wrapped for w in part) == 8
@@ -302,10 +305,10 @@ def test_arc_evict_all_retained_enters_retained_bucket_directly():
     policy = ARCCachePolicy(n_total)
     ctx = ReqContext(req_id="init")
     for i in range(n_total):
-        policy.insert(_key(i), _ready_chunk(i, lease_cnt=1), ctx)
+        policy.insert(Segment([_key(i)], [_ready_chunk(i, lease_cnt=1)]), ctx)
 
     wrapped = _wrap_indexes(policy)
-    evicted = policy.evict(8, set())
+    evicted = _chunks(policy.evict(8, set()))
 
     assert evicted is not None and len(evicted) == 8
     assert wrapped[0][0].yielded == 0
@@ -320,16 +323,16 @@ def test_arc_evict_ineligible_t1_falls_back_to_t2_in_o_k():
     ctx = ReqContext(req_id="init")
     t2_keys = [_key(i) for i in range(n_t2)]
     for i, k in enumerate(t2_keys):
-        policy.insert(k, _ready_chunk(i), ctx)
+        policy.insert(Segment([k], [_ready_chunk(i)]), ctx)
     policy.on_request_finished((tuple(t2_keys),), set(), set(t2_keys), ctx)
 
     for i in range(n_t2, n_t2 + n_t1):
         c = _ready_chunk(i, lease_cnt=1) if i % 2 == 0 else ChunkStatus(i)
-        policy.insert(_key(i), c, ctx)
+        policy.insert(Segment([_key(i)], [c]), ctx)
     policy.target_t1_size = 0
 
     wrapped = _wrap_indexes(policy)
-    evicted = policy.evict(8, set())
+    evicted = _chunks(policy.evict(8, set()))
 
     assert evicted is not None and len(evicted) == 8
     assert wrapped[0][0].yielded == 0
@@ -382,3 +385,10 @@ def test_arc_manager_store_with_many_retained_chunks_stays_o_k():
     assert wrapped[0][1].yielded == 0
     assert wrapped[1][1].yielded == 0
     assert wrapped[0][0].yielded + wrapped[1][0].yielded == 8
+
+
+def test_arc_rejects_multi_chunk_segments():
+    policy = ARCCachePolicy(cache_capacity=4)
+    segment = Segment([_key(0), _key(1)], [_ready_chunk(0), _ready_chunk(1)])
+    with pytest.raises(AssertionError, match="single-chunk"):
+        policy.insert(segment, ReqContext(req_id="r"))

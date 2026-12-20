@@ -3,6 +3,7 @@
 import ctypes
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 
@@ -65,11 +66,23 @@ class ChunkStatus(ctypes.Structure):
         return self.ref_cnt >= 0
 
 
+@dataclass(slots=True, eq=False)
+class Segment:
+    """Chunks that a policy keeps or evicts as a whole, in token order,
+    identified by the last key."""
+
+    keys: list[OffloadKey]
+    chunks: list[ChunkStatus]
+
+
 class CachePolicy(ABC):
     """Encapsulates both chunk organization (data structures) and replacement
-    decisions (which chunk to evict). LRU and ARC differ in both dimensions —
+    decisions (which segment to evict). LRU and ARC differ in both dimensions —
     ARC's ghost lists and target_t1_size live at the intersection of storage
     and eviction, so they cannot be separated cleanly.
+
+    Segments hold disjoint keys. Apart from `get`, the calls that take keys
+    take segment keys and ignore other keys.
     """
 
     def __init__(self, cache_capacity: int) -> None:
@@ -80,17 +93,17 @@ class CachePolicy(ABC):
         """Find chunk in data structures. Returns None if not present."""
 
     @abstractmethod
-    def insert(
-        self, key: OffloadKey, chunk: ChunkStatus, req_context: ReqContext
-    ) -> None:
-        """Add a newly allocated chunk with the storing request's context.
+    def insert(self, segment: Segment, req_context: ReqContext) -> None:
+        """Add a segment of newly allocated chunks with the storing request's
+        context.
 
         For ARC: also removes from ghost lists.
         """
 
     @abstractmethod
     def remove(self, key: OffloadKey) -> None:
-        """Remove a chunk (used to clean up after a failed store)."""
+        """Remove the segment identified by key (used to clean up after a failed
+        store)."""
 
     def on_store_miss(
         self, keys: Iterable[OffloadKey], req_context: ReqContext
@@ -133,18 +146,16 @@ class CachePolicy(ABC):
         """
 
     @abstractmethod
-    def evict(
-        self, n: int, protected: set[OffloadKey]
-    ) -> list[tuple[OffloadKey, ChunkStatus]] | None:
-        """Evict exactly n chunks, skipping any in protected.
+    def evict(self, n: int, protected: set[OffloadKey]) -> list[Segment] | None:
+        """Evict whole segments holding at least n chunks, skipping any segment
+        with a key in protected.
 
-        Built-in policies prefer eligible non-retained chunks, falling back
-        to eligible retained chunks if needed. Retention is optional for
+        Built-in policies prefer eligible non-retained segments, falling back
+        to eligible retained segments if needed. Retention is optional for
         external policies.
 
-        Returns a list of (key, chunk) for the evicted chunks,
-        or None if n evictions cannot be satisfied. The operation is atomic:
-        if None is returned, no state changes are made.
+        Returns the evicted segments, or None if n chunks cannot be evicted.
+        The operation is atomic: if None is returned, no state changes are made.
 
         For ARC: ghost list cleanup (trimming to cache_capacity) is performed
         at the end of a successful eviction.
@@ -158,13 +169,15 @@ class CachePolicy(ABC):
         """
 
     def on_retention_changed(self, key: OffloadKey, retained: bool) -> None:
-        """Called whenever a resident chunk gains its first lease or loses its last."""
+        """Called whenever the segment identified by key gains its first lease
+        or loses its last."""
         return
 
     def mark_evictable(self, key: OffloadKey) -> None:
-        """Called when a chunk's ref_cnt transitions to 0."""
+        """Called when the segment identified by key becomes evictable: no
+        chunk of it is in use any more."""
         return
 
     def mark_non_evictable(self, key: OffloadKey) -> None:
-        """Called when a chunk's ref_cnt transitions from 0."""
+        """Called when the segment identified by key stops being evictable."""
         return

@@ -38,7 +38,7 @@ from vllm.v1.kv_offload.cpu.hints import (
     INVALIDATE_ACTION_TYPE,
     RETAIN_ACTION_TYPE,
 )
-from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
+from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus, Segment
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.retention import HintKeyOutcomes, RetentionLeases
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -554,11 +554,16 @@ class CPUOffloadingManager(OffloadingManager):
                 return None
 
             # cache-policy removes only idle chunks.
-            self._num_evictable_cache_chunks -= len(evicted)
+            evicted_chunks = [
+                (key, chunk)
+                for segment in evicted
+                for key, chunk in zip(segment.keys, segment.chunks)
+            ]
+            self._num_evictable_cache_chunks -= len(evicted_chunks)
             assert self._num_evictable_cache_chunks >= 0
 
             now = monotonic()
-            for key, chunk in evicted:
+            for key, chunk in evicted_chunks:
                 self._chunk_stats.observe_histogram(
                     CPUOffloadingMetrics.CPU_CHUNK_LIFETIME,
                     now - chunk.ready_time,
@@ -584,7 +589,7 @@ class CPUOffloadingManager(OffloadingManager):
 
         for key, chunk in zip(keys_to_store, chunks):
             self._retention.on_key_inserted(key, chunk)
-            self._policy.insert(key, chunk, req_context)
+            self._policy.insert(Segment([key], [chunk]), req_context)
         self._num_write_pending_chunks += len(keys_to_store)
         state.inserted_keys.update(keys_to_store)
         # Promotions are not recorded, so a request-scoped invalidate keeps them.

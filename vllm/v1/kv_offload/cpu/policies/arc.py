@@ -11,6 +11,7 @@ from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 from vllm.v1.kv_offload.cpu.policies.base import (
     CachePolicy,
     ChunkStatus,
+    Segment,
     order_request_keys,
 )
 from vllm.v1.kv_offload.cpu.policies.eviction_index import EvictionIndex
@@ -25,7 +26,7 @@ class _RunningT1Keys:
 
 
 class ARCCachePolicy(CachePolicy):
-    """ARC (Adaptive Replacement Cache) cache policy.
+    """ARC (Adaptive Replacement Cache) cache policy over single-chunk segments.
 
     Data Structures:
         T1: Recent cache containing chunks accessed once.
@@ -151,9 +152,11 @@ class ARCCachePolicy(CachePolicy):
         return self.t1.get(key) or self.t2.get(key)
 
     @override
-    def insert(
-        self, key: OffloadKey, chunk: ChunkStatus, req_context: ReqContext
-    ) -> None:
+    def insert(self, segment: Segment, req_context: ReqContext) -> None:
+        # T1/T2 and the ghost lists are sized in segments, so a multi-chunk
+        # segment would skew the adaptation.
+        assert len(segment.keys) == 1, "ARC keeps single-chunk segments"
+        key, chunk = segment.keys[0], segment.chunks[0]
         self.t1[key] = chunk
         self._next_rank += 1
         self._ranks[key] = self._next_rank
@@ -277,9 +280,7 @@ class ARCCachePolicy(CachePolicy):
         self._indexes[in_t2][retained].discard(key)
 
     @override
-    def evict(
-        self, n: int, protected: set[OffloadKey]
-    ) -> list[tuple[OffloadKey, ChunkStatus]] | None:
+    def evict(self, n: int, protected: set[OffloadKey]) -> list[Segment] | None:
         if n <= 0:
             return []
         if n > len(self._evictable):
@@ -441,7 +442,7 @@ class ARCCachePolicy(CachePolicy):
             return None
 
         # Apply all evictions now that we know n candidates exist.
-        result: list[tuple[OffloadKey, ChunkStatus]] = []
+        result: list[Segment] = []
         for key, chunk, from_t1 in candidates:
             self._unindex(key)
             del self._ranks[key]
@@ -452,7 +453,7 @@ class ARCCachePolicy(CachePolicy):
             else:
                 del self.t2[key]
                 self.b2[key] = None
-            result.append((key, chunk))
+            result.append(Segment([key], [chunk]))
 
         # Trim ghost lists to cache_capacity.
         for ghost in (self.b1, self.b2):

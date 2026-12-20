@@ -331,9 +331,14 @@ Implement `CachePolicy` (`vllm/v1/kv_offload/cpu/policies/base.py`) in your own 
 }
 ```
 
-Custom policies must implement `insert(self, key, chunk, req_context)`. The request
-context provides each key's token position through `get_offload_key_position(key)`
-so a policy can establish prefix ordering during insertion. Policies that do not
+Custom policies must implement `insert(self, segment, req_context)`, and `evict`
+returns whole `Segment`s holding at least the requested number of chunks. A
+`Segment` is the chunks a policy keeps or evicts together, identified by its last
+key; the CPU tier currently inserts one chunk per segment, and the calls that take a
+key (other than `get`) take that segment key.
+The request context provides each key's token position through
+`get_offload_key_position(key)` so a policy can establish prefix ordering during
+insertion. Policies that do not
 use request-specific insertion ordering can accept and ignore `req_context`.
 
 Custom policies must also implement `on_request_finished`, which receives the

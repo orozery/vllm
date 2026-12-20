@@ -9,12 +9,21 @@ from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 from vllm.v1.kv_offload.cpu.policies.base import (
     CachePolicy,
     ChunkStatus,
+    Segment,
     order_request_keys,
 )
 from vllm.v1.kv_offload.cpu.policies.eviction_index import EvictionIndex
 
 _Rank = tuple[int, int]
 _IndexEntry = tuple[_Rank, OffloadKey]
+
+
+def _is_idle(chunks: Iterable[ChunkStatus]) -> bool:
+    # A loop is ~2.5x cheaper than all() with a generator on this hot path.
+    for chunk in chunks:  # noqa: SIM110
+        if chunk.ref_cnt != 0:
+            return False
+    return True
 
 
 class LRUCachePolicy(CachePolicy):
@@ -39,6 +48,9 @@ class LRUCachePolicy(CachePolicy):
     def __init__(self, cache_capacity: int):
         super().__init__(cache_capacity)
         self.chunks: dict[OffloadKey, ChunkStatus] = {}
+        # Multi-chunk segments, under their last key. A key not here is a
+        # segment of its own. A segment is ranked and indexed under its last key.
+        self._segments: dict[OffloadKey, Segment] = {}
         self._ranks: dict[OffloadKey, _Rank] = {}
         # Record the indexed class so a lease change can remove the old entry.
         self._evictable: dict[OffloadKey, bool] = {}
@@ -65,13 +77,17 @@ class LRUCachePolicy(CachePolicy):
     def _push_evictable(self, key: OffloadKey) -> None:
         """Index an evictable key using its current lease state."""
         self._unindex(key)
-        retained = self.chunks[key].retained
+        segment = self._segments.get(key)
+        if segment is None:
+            retained = self.chunks[key].retained
+        else:
+            retained = any(chunk.retained for chunk in segment.chunks)
         self._evictable[key] = retained
         self._indexes[retained].add(key, self._ranks[key])
 
     def _update_recency(self, keys: Iterable[OffloadKey]) -> None:
         for key in keys:
-            if key not in self.chunks:
+            if key not in self._ranks:
                 continue
             self._next_rank += 1
             rank = (self._next_rank, 0)
@@ -91,22 +107,25 @@ class LRUCachePolicy(CachePolicy):
         return self.chunks.get(key)
 
     @override
-    def insert(
-        self, key: OffloadKey, chunk: ChunkStatus, req_context: ReqContext
-    ) -> None:
-        self.chunks[key] = chunk
+    def insert(self, segment: Segment, req_context: ReqContext) -> None:
+        self.chunks.update(zip(segment.keys, segment.chunks))
+        key = segment.keys[-1]
+        if len(segment.keys) > 1:
+            self._segments[key] = segment
         position = req_context.get_offload_key_position(key)
         if position is None:
             self._next_rank += 1
             self._ranks[key] = (self._next_rank, 0)
         else:
             self._ranks[key] = (self._get_request_rank(req_context), -position)
-        if chunk.ref_cnt == 0:
+        if _is_idle(segment.chunks):
             self._push_evictable(key)
 
     @override
     def remove(self, key: OffloadKey) -> None:
-        del self.chunks[key]
+        segment = self._segments.pop(key, None)
+        for segment_key in (key,) if segment is None else segment.keys:
+            del self.chunks[segment_key]
         self._ranks.pop(key, None)
         self._unindex(key)
 
@@ -119,7 +138,7 @@ class LRUCachePolicy(CachePolicy):
         request_rank = self._get_request_rank(req_context)
         for key in keys:
             position = req_context.get_offload_key_position(key)
-            if position is None or key not in self.chunks:
+            if position is None or key not in self._ranks:
                 continue
             # All batches share one request rank; later positions precede
             # earlier ones without revisiting the already observed prefix.
@@ -148,6 +167,7 @@ class LRUCachePolicy(CachePolicy):
     @override
     def clear(self) -> None:
         self.chunks.clear()
+        self._segments.clear()
         self._ranks.clear()
         self._evictable.clear()
         for index in self._indexes:
@@ -156,34 +176,41 @@ class LRUCachePolicy(CachePolicy):
         self._request_ranks.clear()
 
     @override
-    def evict(
-        self, n: int, protected: set[OffloadKey]
-    ) -> list[tuple[OffloadKey, ChunkStatus]] | None:
+    def evict(self, n: int, protected: set[OffloadKey]) -> list[Segment] | None:
         if n <= 0:
             return []
 
-        selected: list[OffloadKey] = []
+        selected: list[Segment] = []
+        num_selected_chunks = 0
         for _, key in self._iter_evictable():
-            if key in protected:
+            segment = self._segments.get(key)
+            if segment is None:
+                if key in protected:
+                    continue
+                segment = Segment([key], [self.chunks[key]])
+            elif not protected.isdisjoint(segment.keys):
                 continue
-            assert self.chunks[key].ref_cnt == 0
-            selected.append(key)
-            if len(selected) == n:
+            assert _is_idle(segment.chunks)
+            selected.append(segment)
+            num_selected_chunks += len(segment.keys)
+            if num_selected_chunks >= n:
                 break
-        if len(selected) < n:
+        if num_selected_chunks < n:
             return None
 
-        candidates: list[tuple[OffloadKey, ChunkStatus]] = []
-        for key in selected:
-            chunk = self.chunks[key]
+        for segment in selected:
+            key = segment.keys[-1]
             self._unindex(key)
-            del self.chunks[key]
             del self._ranks[key]
-            candidates.append((key, chunk))
-        return candidates
+            self._segments.pop(key, None)
+            for segment_key in segment.keys:
+                del self.chunks[segment_key]
+        return selected
 
     @override
     def on_retention_changed(self, key: OffloadKey, retained: bool) -> None:
+        if key not in self._ranks:
+            return
         previous = self._evictable.get(key)
         if previous is None or previous == retained:
             return
