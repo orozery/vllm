@@ -100,7 +100,7 @@ class StaticAdmissionPolicy(TransferAdmissionPolicy):
             else:
                 flow_bytes[flow] = flow_bytes.get(flow, 0) + part.num_bytes
         for flow, num_bytes in flow_bytes.items():
-            window = self._windows[flow]
+            window = self._windows.get(flow)
             if window is None:
                 continue
             if num_bytes > window:

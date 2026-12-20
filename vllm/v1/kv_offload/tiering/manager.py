@@ -124,6 +124,9 @@ class RequestState:
     is_finished: bool = False
     request_level_tiers: set[int] | None = None
     skip_cascade_tiers: set[int] | None = None
+    # Set once the policy drops a store for this request: stores cannot wait,
+    # so the rest of the request's prefix stays off the primary tier too.
+    skip_store: bool = False
     pending_cascade_keys: list[OffloadKey] = field(default_factory=list)
     # Committed plan's key -> source map, populated only by commit_hits().
     plan_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
@@ -999,6 +1002,13 @@ class TieringOffloadingManager(OffloadingManager):
         # never complete.
         if not tier.access_mode.can_write:
             return False
+        state = self._req_state.get(req_context.req_id)
+        if (
+            state is not None
+            and state.skip_cascade_tiers is not None
+            and tier_idx in state.skip_cascade_tiers
+        ):
+            return False
         candidate = TransferCandidate(
             req_id=req_context.req_id,
             parts=(
@@ -1008,7 +1018,15 @@ class TieringOffloadingManager(OffloadingManager):
                 ),
             ),
         )
-        return isinstance(self._admission_policy.admit(candidate, self._book), Admit)
+        if isinstance(self._admission_policy.admit(candidate, self._book), Admit):
+            return True
+        # A dropped cascade keeps the request's prefix valid, so stop offering
+        # the rest of it to this tier.
+        if state is not None:
+            if state.skip_cascade_tiers is None:
+                state.skip_cascade_tiers = set()
+            state.skip_cascade_tiers.add(tier_idx)
+        return False
 
     @override
     def lookup(
@@ -1719,6 +1737,10 @@ class TieringOffloadingManager(OffloadingManager):
         For request-level tiers, chunks already present in the primary tier
         are immediately cascaded via submit_store().
 
+        A store the policy refuses, or defers, is dropped and sticks: the
+        request's later stores are dropped too, so what was stored keeps a
+        valid prefix.
+
         Args:
             keys: Chunks to prepare for storing.
             req_context: Per-request context.
@@ -1747,6 +1769,25 @@ class TieringOffloadingManager(OffloadingManager):
         self._processed_jobs_this_step = True
         self._process_finished_jobs()
         state = self._get_req_state(req_context)
+        if state.skip_store:
+            return None
+        admission = self._admission_policy.admit(
+            TransferCandidate(
+                req_id=req_context.req_id,
+                parts=(
+                    TransferPart(
+                        FlowId(TransferFlow.STORE),
+                        len(keys) * self._chunk_size_bytes,
+                    ),
+                ),
+            ),
+            self._book,
+        )
+        if not isinstance(admission, Admit):
+            # A store cannot wait, so a deferred one is dropped; the drop
+            # sticks so what was stored keeps a valid prefix.
+            state.skip_store = True
+            return None
 
         # Step 2: Store to primary tier (new chunks only).
         # Cascading of these newly-stored chunks to participating tiers

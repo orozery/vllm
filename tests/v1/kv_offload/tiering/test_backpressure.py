@@ -322,11 +322,13 @@ class TestBackpressure:
 
         all_keys = []
         next_id = 0
-        for num_keys in [1, 2, 3, 1, 2, 3, 1, 2]:
+        for batch, num_keys in enumerate([1, 2, 3, 1, 2, 3, 1, 2]):
             keys = to_keys(range(next_id, next_id + num_keys))
             next_id += num_keys
             all_keys.extend(keys)
-            self._store_blocks(keys)
+            # One request per batch: a dropped cascade sticks for the rest of
+            # its request's prefix.
+            self._store_blocks(keys, ReqContext(req_id=f"batch{batch}"))
 
         assert len(self.tier._held_jobs) == 2
         assert all(
@@ -520,11 +522,34 @@ class TestBackpressure:
         self._store_blocks(keys1)
         assert all(k not in self.tier.blocks for k in keys1)
 
-        # Clear pressure — next store should cascade.
+        # Clear pressure — a new request's store cascades.
         bp._under_pressure = False
         keys2 = to_keys(range(70, 72))
-        self._store_blocks(keys2)
+        self._store_blocks(keys2, ReqContext(req_id="after"))
         assert all(k in self.tier.blocks for k in keys2)
+
+    def test_a_dropped_cascade_sticks_for_the_rest_of_the_prefix(self, setup):
+        """Once a cascade is dropped, the rest of that request's prefix stays
+        off the tier, so what was stored keeps a valid prefix."""
+        bp = _ema_detector(self.detector)
+        bp._under_pressure = True
+        bp.store_latency_ema = _BP_HIGH_WATER_S * 4
+
+        dropped = to_keys([90, 91])
+        self._store_blocks(dropped)
+        assert all(k not in self.tier.blocks for k in dropped)
+        assert self.manager._req_state[_CTX.req_id].skip_cascade_tiers == {0}
+
+        # Clearing pressure does not reopen this request's prefix.
+        bp._under_pressure = False
+        more = to_keys([92, 93])
+        self._store_blocks(more)
+        assert all(k not in self.tier.blocks for k in more)
+
+        # A new request is served.
+        fresh = to_keys([94, 95])
+        self._store_blocks(fresh, ReqContext(req_id="fresh"))
+        assert all(k in self.tier.blocks for k in fresh)
 
     def test_dropped_store_count_tracked(self, setup):
         bp = _ema_detector(self.detector)
@@ -535,11 +560,11 @@ class TestBackpressure:
         assert isinstance(policy, DropAccountingPolicy)
         assert policy.pop_stores_dropped() == (0, 0)
 
-        self._store_blocks(to_keys([80]))
+        self._store_blocks(to_keys([80]), ReqContext(req_id="first"))
         assert policy._stores_dropped == 1
         assert policy._blocks_dropped == 1
 
-        self._store_blocks(to_keys([81, 82]))
+        self._store_blocks(to_keys([81, 82]), ReqContext(req_id="second"))
         assert policy._stores_dropped == 2
         assert policy._blocks_dropped == 3
 

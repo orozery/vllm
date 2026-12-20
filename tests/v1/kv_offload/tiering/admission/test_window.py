@@ -113,3 +113,9 @@ def test_window_rejects_a_non_positive_size():
         _policy(0)
     with pytest.raises(ValueError, match="load_window_bytes must be positive"):
         StaticAdmissionPolicy(TierBackpressure(), load_window_bytes=0)
+
+
+def test_stores_are_admitted_unbounded():
+    candidate = _candidate(10 * _WINDOW, TransferFlow.STORE)
+
+    assert isinstance(_policy().admit(candidate, ReservationBook()), Admit)

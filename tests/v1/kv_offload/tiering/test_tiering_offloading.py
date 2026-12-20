@@ -74,8 +74,11 @@ from vllm.v1.kv_offload.tiering.admission.backpressure import (
     TierBackpressure,
 )
 from vllm.v1.kv_offload.tiering.admission.base import (
+    Admission,
     Admit,
+    Defer,
     JobSample,
+    Skip,
     StepSample,
     TransferAdmissionPolicy,
     TransferCandidate,
@@ -103,6 +106,19 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 _CTX = ReqContext(req_id="test")
 _MOCK_OFFLOADING_SPEC = MagicMock()
+
+
+class _StoreRefusingPolicy(TransferAdmissionPolicy):
+    """Refuses the store flow and records the candidates it saw."""
+
+    def __init__(self, admission: Admission | None = None) -> None:
+        self.candidates: list[TransferCandidate] = []
+        self._admission = admission or Skip()
+
+    def admit(self, candidate: TransferCandidate, book) -> Admission:
+        flow = candidate.parts[0].flow_id.flow
+        self.candidates.append(candidate)
+        return self._admission if flow is TransferFlow.STORE else Admit()
 
 
 class _RecordingPolicy(TransferAdmissionPolicy):
@@ -776,6 +792,47 @@ def test_factory_forwards_access_mode_to_example_tier():
 
 class TestTieringOffloadingManager:
     """Tests for TieringOffloadingManager."""
+
+    @pytest.fixture
+    def store_refusing_setup(self, manager_lock):
+        """A manager whose policy refuses the store flow."""
+        self.policy = _StoreRefusingPolicy()
+        self.primary_tier = CPUPrimaryTierOffloadingManager(
+            num_chunks=5, mmap_region=_mock_mmap_region(5)
+        )
+        self.manager = TieringOffloadingManager(
+            lock=manager_lock,
+            primary_tier=self.primary_tier,
+            admission_policy=self.policy,
+        )
+
+    def test_store_skip_sticks_for_the_request(self, store_refusing_setup):
+        self._start_request()
+        trigger = StoreTrigger.ON_COMPUTE
+        assert (
+            self.manager.prepare_store(to_keys([0, 1]), _CTX, trigger=trigger) is None
+        )
+        assert self.manager._req_state[_CTX.req_id].skip_store
+
+        seen = len(self.policy.candidates)
+        assert self.manager.prepare_store(to_keys([2]), _CTX, trigger=trigger) is None
+        assert len(self.policy.candidates) == seen
+
+    def test_store_defer_is_a_skip(self, manager_lock):
+        policy = _StoreRefusingPolicy(Defer())
+        primary = CPUPrimaryTierOffloadingManager(
+            num_chunks=5, mmap_region=_mock_mmap_region(5)
+        )
+        manager = TieringOffloadingManager(
+            lock=manager_lock, primary_tier=primary, admission_policy=policy
+        )
+        manager.on_new_request(_CTX)
+
+        assert (
+            manager.prepare_store(to_keys([0]), _CTX, trigger=StoreTrigger.ON_COMPUTE)
+            is None
+        )
+        assert manager._req_state[_CTX.req_id].skip_store
 
     @pytest.fixture
     def manager_setup(self, manager_lock):
