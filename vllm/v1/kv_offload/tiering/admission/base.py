@@ -96,6 +96,19 @@ class JobSample:
     success: bool
 
 
+@dataclass(frozen=True, slots=True)
+class StepSample:
+    """One scheduler step, as the policy observes it."""
+
+    # Load bytes the scheduler wanted this step, including unmet demand.
+    demand_bytes: int
+    # Duration of the step.
+    step_s: float
+    # Whether the scheduler plans one step ahead (async scheduling), which
+    # adds a step to every lead time.
+    async_scheduling: bool = False
+
+
 class TransferAdmissionPolicy(ABC):
     """Decides which transfers are admitted.
 
@@ -148,6 +161,10 @@ class TransferAdmissionPolicy(ABC):
 
     def on_job_finished(self, sample: JobSample) -> None:
         """Observe a transfer job that ended."""
+        return
+
+    def on_step(self, sample: StepSample) -> None:
+        """Observe one scheduler step's demand and duration."""
         return
 
     def reset(self) -> None:

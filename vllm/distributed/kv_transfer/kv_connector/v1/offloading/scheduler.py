@@ -312,6 +312,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
             and not self.config.offload_prompt_only
         )
         self._current_batch_load_jobs: dict[int, TransferJob] = {}
+        # Offload chunks this step wants to load, whether started or deferred
+        # by the load window.
+        self._current_batch_load_chunks = 0
+        self._deferred_load_chunks = 0
         # Requests loading synchronously in the current engine step
         self._current_batch_sync_loads: set[ReqId] = set()
         self._current_batch_sync_load_bytes = 0
@@ -1181,6 +1185,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 len(keys),
                 req_status.req.request_id,
             )
+            self._deferred_load_chunks += len(keys)
             return None
 
         # Commit to the keys this load reads; None means they cannot all be served.
@@ -1491,6 +1496,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         src_spec = self.manager.prepare_load(
             keys_to_load, req_status.make_req_context()
         )
+        self._current_batch_load_chunks += len(keys_to_load)
         dst_spec = GPULoadStoreSpec(
             dst_block_ids, group_sizes=group_sizes, block_indices=block_indices
         )
@@ -1770,6 +1776,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
             new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],
             preempted_req_ids=scheduler_output.preempted_req_ids or (),
             live_plan_req_ids=self._live_plan_req_ids(scheduler_output),
+            demand_chunks=(
+                self._current_batch_load_chunks + self._deferred_load_chunks
+            ),
+            async_scheduling=self.config.async_scheduling,
         )
 
         # Flush jobs for preempted requests.
@@ -1848,6 +1858,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 if not req_status.transfer_jobs:
                     self._remove_request(req_id)
         self._current_batch_load_jobs = {}
+        self._current_batch_load_chunks = 0
+        self._deferred_load_chunks = 0
         self._current_batch_sync_loads = set()
         self._current_batch_sync_load_bytes = 0
         self._current_batch_jobs_to_flush = set()

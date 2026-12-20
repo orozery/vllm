@@ -61,6 +61,7 @@ from vllm.v1.kv_offload.tiering.admission.base import (
     FlowId,
     JobSample,
     Skip,
+    StepSample,
     TransferAdmissionPolicy,
     TransferCandidate,
     TransferPart,
@@ -131,6 +132,10 @@ class RequestState:
 
     # Promotion jobs submitted on account of this request.
     promotion_job_ids: set[JobId] = field(default_factory=set)
+
+    # When this request's current GPU load started, for the policy's
+    # load-latency measurement; None when no load is in flight.
+    load_started_at: float | None = None
 
     # Remaining promotion demand budget for the current scheduler step;
     # None until the request's first promotion check of the step.
@@ -540,6 +545,10 @@ class TieringOffloadingManager(OffloadingManager):
         # Reset at the end of each step in on_schedule_end().
         self._processed_jobs_this_step: bool = False
 
+        # When the previous step ended, for the policy's demand measurement;
+        # None until the first on_schedule_end().
+        self._last_step_end: float | None = None
+
         # Per-request state for prepared GPU->primary stores and finalization.
         # Secondary tiers are finalized only after pending primary stores reach
         # complete_store(), since complete_store() can still submit cascades.
@@ -854,6 +863,21 @@ class TieringOffloadingManager(OffloadingManager):
                 True,
             )
             self._pin_for_plans(successful_keys)
+            finished_at = completed_job.finished_at
+            if finished_at is None:
+                finished_at = time.monotonic()
+            self._admission_policy.on_job_finished(
+                JobSample(
+                    flow_id=FlowId(TransferFlow.PROMOTE, job_metadata.tier_idx),
+                    num_bytes=(
+                        completed_job.transfer_bytes
+                        if completed_job.transfer_bytes is not None
+                        else len(successful_keys) * chunk_bytes
+                    ),
+                    elapsed_s=max(0.0, finished_at - transfer_job.submit_time),
+                    success=True,
+                )
+            )
         if not failed_keys:
             assert completed_job.deferred_release is None
         elif completed_job.deferred_release is not None:
@@ -1619,10 +1643,12 @@ class TieringOffloadingManager(OffloadingManager):
 
         """
         spec = self.primary_tier.prepare_load(keys, req_context)
+        state = self._record_req_context(req_context)
+        if state is not None:
+            state.load_started_at = time.monotonic()
         self._book.reserve(
             req_context.req_id, TransferFlow.LOAD, len(keys) * self._chunk_size_bytes
         )
-        self._record_req_context(req_context)
         # The load consumes everything the plan promoted for it, so the
         # promotion window returns those bytes now.
         self._release_plan(req_context.req_id)
@@ -1643,7 +1669,17 @@ class TieringOffloadingManager(OffloadingManager):
         self._book.release(
             req_context.req_id, TransferFlow.LOAD, len(keys) * self._chunk_size_bytes
         )
-        self._record_req_context(req_context)
+        state = self._record_req_context(req_context)
+        if state is not None and state.load_started_at is not None:
+            self._admission_policy.on_job_finished(
+                JobSample(
+                    flow_id=FlowId(TransferFlow.LOAD),
+                    num_bytes=len(keys) * self._chunk_size_bytes,
+                    elapsed_s=max(0.0, time.monotonic() - state.load_started_at),
+                    success=True,
+                )
+            )
+            state.load_started_at = None
 
     @override
     def prepare_store(
@@ -2081,6 +2117,17 @@ class TieringOffloadingManager(OffloadingManager):
         Called once per scheduler step, as the last manager call of the step,
         from OffloadingConnectorScheduler.build_connector_meta().
         """
+        now = time.monotonic()
+        if self._last_step_end is not None:
+            self._admission_policy.on_step(
+                StepSample(
+                    demand_bytes=context.demand_chunks * self._chunk_size_bytes,
+                    step_s=now - self._last_step_end,
+                    async_scheduling=context.async_scheduling,
+                )
+            )
+        self._last_step_end = now
+
         # Catch-all poll: guarantees jobs are processed even on steps where
         # lookup()/prepare_store() were never called (e.g. no requests
         # scheduled but a tier still has_pending_work()).
@@ -2262,6 +2309,11 @@ class TieringOffloadingManager(OffloadingManager):
         self._processed_jobs_this_step = False
 
         self._admission_policy.reset()
+        # A load in flight at the reset never completes, so its start time
+        # would outlive it.
+        for state in self._req_state.values():
+            state.load_started_at = None
+        self._last_step_end = None
         self._promotions_held = bool(self.secondary_tiers)
 
     @override

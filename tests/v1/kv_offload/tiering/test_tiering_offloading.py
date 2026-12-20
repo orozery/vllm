@@ -72,6 +72,13 @@ from vllm.v1.kv_offload.tiering.admission.backpressure import (
     EMABackpressureDetector,
     TierBackpressure,
 )
+from vllm.v1.kv_offload.tiering.admission.base import (
+    Admit,
+    JobSample,
+    StepSample,
+    TransferAdmissionPolicy,
+    TransferCandidate,
+)
 from vllm.v1.kv_offload.tiering.admission.static import StaticAdmissionPolicy
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
@@ -95,6 +102,23 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 _CTX = ReqContext(req_id="test")
 _MOCK_OFFLOADING_SPEC = MagicMock()
+
+
+class _RecordingPolicy(TransferAdmissionPolicy):
+    """Admits everything and records what the manager observes."""
+
+    def __init__(self) -> None:
+        self.jobs: list[JobSample] = []
+        self.steps: list[StepSample] = []
+
+    def admit(self, candidate: TransferCandidate, book) -> Admit:
+        return Admit()
+
+    def on_job_finished(self, sample: JobSample) -> None:
+        self.jobs.append(sample)
+
+    def on_step(self, sample: StepSample) -> None:
+        self.steps.append(sample)
 
 
 def _parent_ctx(view, lock=None):
@@ -798,6 +822,51 @@ class TestTieringOffloadingManager:
             secondary_tiers=[self.secondary_tier1],
             admission_policy=StaticAdmissionPolicy(TierBackpressure(), 2 * 16),
         )
+
+    @pytest.fixture
+    def recorded_setup(self, manager_lock):
+        self.policy = _RecordingPolicy()
+        self.primary_tier = CPUPrimaryTierOffloadingManager(
+            num_chunks=5, mmap_region=_mock_mmap_region(5)
+        )
+        parent_ctx = _parent_ctx(self.primary_tier.get_kv_memoryview(), manager_lock)
+        self.secondary_tier1 = ExampleSecondaryTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=parent_ctx,
+            tier_type="example",
+        )
+        self.manager = TieringOffloadingManager(
+            lock=manager_lock,
+            primary_tier=self.primary_tier,
+            secondary_tiers=[self.secondary_tier1],
+            admission_policy=self.policy,
+        )
+
+    def test_manager_feeds_policy_measurements(self, recorded_setup):
+        keys = to_keys([0, 1])
+        for key in keys:
+            self.secondary_tier1.chunks[key] = True
+        self._start_request()
+        self._promote_and_land(keys, _CTX)
+
+        promote = [
+            job for job in self.policy.jobs if job.flow_id.flow is TransferFlow.PROMOTE
+        ]
+        assert promote and promote[-1].num_bytes == 2 * self.manager._chunk_size_bytes
+        assert promote[-1].flow_id.tier == 0
+        assert promote[-1].elapsed_s >= 0
+
+        self.manager.prepare_load(keys, _CTX)
+        self.manager.complete_load(keys, _CTX)
+        load = [
+            job for job in self.policy.jobs if job.flow_id.flow is TransferFlow.LOAD
+        ]
+        assert load and load[-1].num_bytes == 2 * self.manager._chunk_size_bytes
+
+        self.manager.on_schedule_end(ScheduleEndContext((), (), ()))
+        self.manager.on_schedule_end(ScheduleEndContext((), (), (), demand_chunks=3))
+        assert self.policy.steps[-1].demand_bytes == 3 * self.manager._chunk_size_bytes
+        assert self.policy.steps[-1].step_s >= 0
 
     def _promote_and_land(self, keys, req_context):
         """Commit, flush, and reap a request's promotions."""

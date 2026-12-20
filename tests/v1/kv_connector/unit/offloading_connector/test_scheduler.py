@@ -351,6 +351,7 @@ def test_swa_offload_window_covers_unaligned_hit(
             prefix_match_unit=None,
         ),
         parallel_config=SimpleNamespace(world_size=1, decode_context_parallel_size=1),
+        scheduler_config=SimpleNamespace(async_scheduling=False),
     )
     sched = OffloadingConnectorScheduler(
         spec,
@@ -10053,6 +10054,7 @@ def test_load_window_defers_a_load_that_does_not_fit():
     scheduler = OffloadingConnectorScheduler.__new__(OffloadingConnectorScheduler)
     scheduler._manager_results = _ManagerResults()
     scheduler._manager_results.load_window_chunks = 1
+    scheduler._deferred_load_chunks = 0
     scheduler._keys_to_commit = lambda status, tokens: ["a", "b"]
     commit = MagicMock(return_value={"a": object(), "b": object()})
     scheduler.manager = SimpleNamespace(commit_hits=commit)
@@ -10066,3 +10068,4 @@ def test_load_window_defers_a_load_that_does_not_fit():
 
     assert scheduler._commit_load(status, 10, _LookupProbe()) is None
     commit.assert_not_called()
+    assert scheduler._deferred_load_chunks == 2

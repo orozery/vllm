@@ -198,6 +198,11 @@ class ScheduleEndContext(NamedTuple):
     # and those whose async load was accepted but deferred. A plan whose
     # request is absent releases its commit pins.
     live_plan_req_ids: Collection[str]
+    # Offload chunks the scheduler wanted to load this step, including those
+    # a load window deferred. Zero when the connector reports no demand.
+    demand_chunks: int = 0
+    # Whether the scheduler plans one step ahead (async scheduling).
+    async_scheduling: bool = False
 
 
 class LoadStoreSpec:

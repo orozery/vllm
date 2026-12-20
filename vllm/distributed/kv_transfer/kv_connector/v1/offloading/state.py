@@ -128,6 +128,8 @@ class SchedulerOffloadConfig(NamedTuple):
     num_hash_lookahead_tokens: int = 0
     cache_hit_alignment_tokens: int | None = None
     store_triggers: tuple[StoreTrigger, ...] = (StoreTrigger.ON_COMPUTE,)
+    # The scheduler plans one step ahead, so every lead time gains a step.
+    async_scheduling: bool = False
 
     @property
     def supports_handoff(self) -> bool:
@@ -278,6 +280,7 @@ class SchedulerOffloadConfig(NamedTuple):
             retention_interval=retention_interval,
             dcp_world_size=dcp_world_size,
             sync_load_budget_bytes=sync_load_budget_bytes,
+            async_scheduling=vllm_config.scheduler_config.async_scheduling,
             # Sized for the pipeline stage with the most bytes per token.
             kv_bytes_per_token=max(
                 sum(

@@ -131,6 +131,14 @@ class TransferAdmissionPolicyFactory:
         return definitions
 
 
+# Registered in precedence order: the first policy whose config keys are
+# present is selected, so a policy that composes another (adaptive owns the
+# same backpressure detectors) must come first.
+TransferAdmissionPolicyFactory.register_policy(
+    "adaptive",
+    "vllm.v1.kv_offload.tiering.admission.adaptive",
+    "AdaptivePacingPolicy",
+)
 TransferAdmissionPolicyFactory.register_policy(
     "static",
     "vllm.v1.kv_offload.tiering.admission.static",
