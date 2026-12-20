@@ -56,6 +56,10 @@ class ReservationBook:
     def total_bytes(self, flow: TransferFlow) -> int:
         return self._total[flow]
 
+    def bytes_for(self, req_id: str, flow: TransferFlow) -> int:
+        held = self._by_request.get(req_id)
+        return held[flow] if held is not None else 0
+
     def clear(self) -> None:
         """Drop every reservation, e.g. when the primary tier is reset."""
         self._by_request.clear()

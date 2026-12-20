@@ -75,6 +75,7 @@ from vllm.v1.kv_offload.tiering.p2p.session.protocol import (
     DisconnectMsg,
 )
 from vllm.v1.kv_offload.tiering.p2p.session.server import StoreDrainResult
+from vllm.v1.kv_offload.tiering.reservation import TransferFlow
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -787,7 +788,7 @@ class TestPromotionLatency:
             req_context=ctx,
             alloc_fn=primary_alloc_fn,
         )
-        tiering_manager._register_job(job, tier_idx=0)
+        _register_promotion(tiering_manager, job)
 
         reported_results: list[JobResult] = []
         get_finished_jobs = p2p_tier.get_finished_jobs
@@ -809,6 +810,17 @@ class TestPromotionLatency:
         assert stats is not None
         observations = stats.data["data"][TieringOffloadingMetrics.PROMOTION_LATENCY]
         assert len(observations[("1:p2p", "success")]) == 1
+
+
+def _register_promotion(tiering, job, tier_idx: int = 0) -> None:
+    """Register a hand-built promotion job the way the admission path would,
+    reserving its bytes first."""
+    tiering._book.reserve(
+        job.req_context.req_id,
+        TransferFlow.PROMOTE,
+        len(job.requested_keys) * tiering._chunk_size_bytes,
+    )
+    tiering._register_job(job, tier_idx)
 
 
 def test_pd_partial_promotion_does_not_refetch_tail(manager_lock):
@@ -869,7 +881,9 @@ def test_pd_partial_promotion_does_not_refetch_tail(manager_lock):
             if msg[TYPE_KEY] == FetchMsg.TYPE
         ]
 
-    expected = [LookupResult.HIT_PENDING, LookupResult.HIT_PENDING, LookupResult.MISS]
+    # Discovery is not shaped by the primary's free space: the whole prompt
+    # is reported present.
+    expected = [LookupResult.HIT_PENDING] * len(prompt)
     assert prefix_lookup() == expected
     # Committing the chunks the primary can take issues the single PD fetch.
     assert tiering.commit_hits(prompt[:2], ctx) is not None
@@ -878,10 +892,15 @@ def test_pd_partial_promotion_does_not_refetch_tail(manager_lock):
     )
     assert sent_fetch_rounds() == [0]
 
-    # Free space before the deferred rescan: the tail must still MISS.
+    # Free space before the deferred rescan: the fetched chunks are pending,
+    # the tail is absent, and the rescan must not fetch it a second time.
     primary.complete_write([filler], other, success=False)
     assert primary._get_num_free_chunks() == 1
-    assert prefix_lookup() == expected
+    assert prefix_lookup() == [
+        LookupResult.HIT_PENDING,
+        LookupResult.HIT_PENDING,
+        LookupResult.MISS,
+    ]
     tiering.on_schedule_end(
         ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=())
     )
@@ -946,7 +965,7 @@ def test_timed_out_load_holds_chunks_until_abort_ack(monkeypatch, manager_lock):
         req_context=ctx,
         alloc_fn=alloc_fn,
     )
-    tiering._register_job(job, tier_idx=0)
+    _register_promotion(tiering, job)
     p2p_tier.submit_load(job)
     free_before = primary._get_num_free_chunks()
 
@@ -3481,7 +3500,7 @@ def test_reset_cache_aborts_load_from_silent_peer(monkeypatch, manager_lock):
         alloc_fn=alloc_fn,
     )
     tiering.on_new_request(ctx)
-    tiering._register_job(job, tier_idx=0)
+    _register_promotion(tiering, job)
     p2p_tier.submit_load(job)
 
     sleeps = [0]

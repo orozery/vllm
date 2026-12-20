@@ -55,9 +55,12 @@ from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.admission.backpressure import TierBackpressure
 from vllm.v1.kv_offload.tiering.admission.base import (
+    Admission,
     Admit,
+    Defer,
     FlowId,
     JobSample,
+    Skip,
     TransferAdmissionPolicy,
     TransferCandidate,
     TransferPart,
@@ -133,10 +136,6 @@ class RequestState:
     # None until the request's first promotion check of the step.
     _promotion_budget: int | None = None
     _evictable_primary_hits: set[OffloadKey] = field(default_factory=set)
-    # Keys this step's lookups found only on a secondary tier that the budget
-    # covers. A promotion's charge removes a key; the per-step budget reset
-    # clears the rest.
-    _promotion_candidates: set[OffloadKey] = field(default_factory=set)
 
     def on_evictable_primary_hit(self, key: OffloadKey):
         self._evictable_primary_hits.add(key)
@@ -157,30 +156,14 @@ class RequestState:
         remaining = self._promotion_budget - num_promotions
         return remaining - len(self._evictable_primary_hits) >= 0
 
-    def on_promotion_candidate(
-        self, primary_tier: CPUOffloadingManager, key: OffloadKey
-    ) -> bool:
-        """Record a key found only on a secondary tier; return true if the
-        budget covers promoting it along with the other candidates."""
-        if key in self._promotion_candidates:
-            return True
-        if not self.has_promotion_budget(
-            primary_tier, len(self._promotion_candidates) + 1
-        ):
-            return False
-        self._promotion_candidates.add(key)
-        return True
-
     def on_initiate_promotions(self, keys: Collection[OffloadKey]) -> None:
         """Charge the budget for promotions of `keys`."""
         assert self._promotion_budget is not None
         self._promotion_budget -= len(keys)
-        self._promotion_candidates.difference_update(keys)
 
     def reset_promotion_budget(self):
         self._promotion_budget = None
         self._evictable_primary_hits.clear()
-        self._promotion_candidates.clear()
 
 
 PrimaryAllocFn = Callable[
@@ -810,23 +793,25 @@ class TieringOffloadingManager(OffloadingManager):
         self, job_metadata: JobMetadata, completed_job: JobResult
     ) -> None:
         transfer_job = job_metadata.transfer_job
-        # The promote flow holds a job's bytes until the job ends, whatever the
-        # outcome.
-        self._book.release(
-            transfer_job.req_context.req_id,
-            TransferFlow.PROMOTE,
-            len(transfer_job.requested_keys) * self._chunk_size_bytes,
-        )
+        req_id = transfer_job.req_context.req_id
+        requested = transfer_job.requested_keys
+        chunk_bytes = self._chunk_size_bytes
 
         if transfer_job.is_cancelled:
             assert not transfer_job.is_materialized()
+            # Nothing landed: the whole reservation leaves the window.
+            self._book.release(
+                req_id, TransferFlow.PROMOTE, len(requested) * chunk_bytes
+            )
             return
 
-        self._inflight_promotion_keys.difference_update(transfer_job.requested_keys)
+        self._inflight_promotion_keys.difference_update(requested)
 
         if not transfer_job.is_materialized():
             ## Promotion failed. lets not doom the request into a retry loop.
-            req_id = transfer_job.req_context.req_id
+            self._book.release(
+                req_id, TransferFlow.PROMOTE, len(requested) * chunk_bytes
+            )
             if req_id in self._req_state:
                 self._promotion_failed_requests.add(req_id)
             self._maybe_update_plan_sources(
@@ -849,6 +834,18 @@ class TieringOffloadingManager(OffloadingManager):
         # their entries so they are reported as host hits.
         already_in_primary = set(transfer_job.requested_keys) - set(transfer_job.keys)
         self._maybe_update_plan_sources(job_metadata, failed_keys | already_in_primary)
+
+        # Landed data the plan still holds stays in the promotion window until
+        # its load consumes it; everything else leaves now.
+        state = self._req_state.get(req_id)
+        held = (
+            sum(key in state.plan_sources for key in successful_keys)
+            if state is not None
+            else 0
+        )
+        self._book.release(
+            req_id, TransferFlow.PROMOTE, (len(requested) - held) * chunk_bytes
+        )
 
         if successful_keys:
             self.primary_tier.complete_write(
@@ -1078,11 +1075,8 @@ class TieringOffloadingManager(OffloadingManager):
                 )
                 if req_context.req_id in self._promotion_failed_requests:
                     return LookupResult.MISS
-                # Report only what the request's commit could promote, so the
-                # walk shrinks to a set the commit will accept.
-                state = self._req_state[req_context.req_id]
-                if not state.on_promotion_candidate(self.primary_tier, key):
-                    return LookupResult.MISS
+                # Discovery only: whether the request can promote this chunk is
+                # decided at commit, which may defer instead of recomputing.
                 return LookupResult.HIT_PENDING
             if result is LookupResult.RETRY:
                 any_retry = True
@@ -1105,11 +1099,13 @@ class TieringOffloadingManager(OffloadingManager):
     ) -> Mapping[OffloadKey, CacheHitSource] | None:
         """Record the set a request will read and return its provenance.
 
-        Promotes every key held only by a secondary tier, all or nothing: if
-        a key is not present, or the request cannot promote every key that
-        needs it, the whole set is released, nothing is queued, and None is
-        returned. Readable keys are pinned now; a promoted key is pinned
-        when it lands.
+        Promotes every key held only by a secondary tier, all or nothing. If
+        a key is not present, the whole set is released, nothing is queued,
+        and None is returned. A promotion the policy or the primary tier
+        cannot start now keeps the set in the plan, unqueued, and its tier
+        sources are returned, so the caller waits and commits again instead
+        of recomputing. Readable keys are pinned now; a promoted key stays in
+        the promotion window when it lands, pinned until its load consumes it.
 
         Runs while the request is considered for scheduling, before its device
         blocks are allocated; an unscheduled request's pins are released at
@@ -1122,7 +1118,8 @@ class TieringOffloadingManager(OffloadingManager):
 
         Returns:
             A mapping from each key to the tier it came from, or None if part
-            of the set cannot be served from offloaded cache.
+            of the set cannot be served from offloaded cache. A deferred
+            promotion appears in the mapping under its tier source.
 
         """
         self._maybe_process_finished_jobs()
@@ -1159,11 +1156,16 @@ class TieringOffloadingManager(OffloadingManager):
             by_tier: dict[int, list[OffloadKey]] = {}
             for tier_idx, key in to_promote:
                 by_tier.setdefault(tier_idx, []).append(key)
-            if not self._admit_promotions(state, by_tier):
+            admission = self._admit_promotions(state, by_tier)
+            if isinstance(admission, Skip):
                 self._release_plan(req_id)
                 return None
+            if isinstance(admission, Admit):
+                for tier_idx, key in to_promote:
+                    self._queue_promotion(tier_idx, key, req_context)
+            # A Defer keeps the plan without queueing: the returned sources
+            # hold the keys pending, so the caller waits and commits again.
         for tier_idx, key in to_promote:
-            self._queue_promotion(tier_idx, key, req_context)
             state.plan_sources[key] = self.secondary_tiers[tier_idx].cache_hit_source
 
         for key in keys:
@@ -1215,6 +1217,34 @@ class TieringOffloadingManager(OffloadingManager):
         if state is not None:
             self._unpin(state, list(state.commit_pins))
             state.plan_sources.clear()
+        self._release_landed_promotions(req_id)
+
+    def _release_landed_promotions(self, req_id: str) -> None:
+        """Return the request's unconsumed promotion bytes to the window.
+
+        A promotion's bytes leave with its plan, unless an in-flight job still
+        owns them; that job releases them when it ends.
+        """
+        in_flight = (
+            sum(
+                len(meta.transfer_job.requested_keys)
+                for meta in self._jobs.values()
+                if meta.transfer_job.is_promotion
+                and meta.transfer_job.req_context.req_id == req_id
+            )
+            * self._chunk_size_bytes
+        )
+        queued = (
+            sum(
+                len(entry.keys)
+                for pending_by_ctx in self._pending_load_submissions.values()
+                if (entry := pending_by_ctx.get(req_id)) is not None
+            )
+            * self._chunk_size_bytes
+        )
+        held = self._book.bytes_for(req_id, TransferFlow.PROMOTE)
+        assert held >= queued + in_flight, "pending promotions exceed the reservation"
+        self._book.release(req_id, TransferFlow.PROMOTE, held - queued - in_flight)
 
     def _promotion_allocation(
         self,
@@ -1243,7 +1273,7 @@ class TieringOffloadingManager(OffloadingManager):
         tier_idx: int,
         key: OffloadKey,
         req_context: ReqContext,
-    ) -> bool:
+    ) -> Admission:
         """Queue a chunk for promotion if the request may promote it.
 
         Args:
@@ -1252,22 +1282,20 @@ class TieringOffloadingManager(OffloadingManager):
             req_context: Per-request context forwarded to the promotion job.
 
         Returns:
-            True if promotion was scheduled or already in flight.
-            False if the request's promotion demand this step exceeds primary
-            tier availability, if promotion already failed for the request,
-            or if primary still holds an invalidated chunk of the key.
+            Admit if the promotion is queued or already in flight, Defer if a
+            shortage may clear later, or Skip if the chunk can never land.
 
         """
         if self._promotion_cannot_hit(key):
-            return False
+            return Skip()
         if key in self._inflight_promotion_keys:
-            return True
-        if not self._admit_promotions(
+            return Admit()
+        admission = self._admit_promotions(
             self._req_state[req_context.req_id], {tier_idx: [key]}
-        ):
-            return False
-        self._queue_promotion(tier_idx, key, req_context)
-        return True
+        )
+        if isinstance(admission, Admit):
+            self._queue_promotion(tier_idx, key, req_context)
+        return admission
 
     def _is_landing(self, key: OffloadKey, req_context: ReqContext) -> bool:
         """Whether `key` is queued or being promoted, or written into the
@@ -1285,14 +1313,17 @@ class TieringOffloadingManager(OffloadingManager):
 
     def _admit_promotions(
         self, state: RequestState, keys_by_tier: Mapping[int, Collection[OffloadKey]]
-    ) -> bool:
-        """Charge the request's budget for promoting every one of its keys, or
-        charge nothing and return False if it may not promote them all."""
+    ) -> Admission:
+        """Decide whether the request may promote every one of its keys now.
+
+        A shortage waits for the window or for capacity to free, because only
+        the policy may choose recompute.
+        """
         if state.req_context.req_id in self._promotion_failed_requests:
-            return False
+            return Skip()
         keys = [key for tier_keys in keys_by_tier.values() for key in tier_keys]
         if any(self._promotion_cannot_hit(key) for key in keys):
-            return False
+            return Skip()
         candidate = TransferCandidate(
             req_id=state.req_context.req_id,
             parts=tuple(
@@ -1303,14 +1334,17 @@ class TieringOffloadingManager(OffloadingManager):
                 for tier_idx, tier_keys in keys_by_tier.items()
             ),
         )
-        # Defer and Skip both leave the promotion unstarted; a later step
-        # decides to retry a deferred one or to recompute a skipped one.
-        if not isinstance(self._admission_policy.admit(candidate, self._book), Admit):
-            return False
+        admission = self._admission_policy.admit(candidate, self._book)
+        if not isinstance(admission, Admit):
+            return admission
         if not state.has_promotion_budget(self.primary_tier, len(keys)):
-            return False
+            # A set larger than the whole primary tier can never be promoted
+            # whole, however long it waits.
+            if len(keys) > self.primary_tier._num_chunks:
+                return Skip()
+            return Defer()
         state.on_initiate_promotions(keys)
-        return True
+        return admission
 
     def _queue_promotion(
         self,
@@ -1589,7 +1623,8 @@ class TieringOffloadingManager(OffloadingManager):
             req_context.req_id, TransferFlow.LOAD, len(keys) * self._chunk_size_bytes
         )
         self._record_req_context(req_context)
-        # The load now pins its own chunks; the plan's pins can go.
+        # The load consumes everything the plan promoted for it, so the
+        # promotion window returns those bytes now.
         self._release_plan(req_context.req_id)
         return spec
 
@@ -1875,12 +1910,14 @@ class TieringOffloadingManager(OffloadingManager):
             self._register_job(job, tier_idx)
 
         rejected: list[OffloadKey] = []
-        # A key the request's promotion budget cannot cover is rejected.
+        # Only a skip is final; an admitted or deferred key is pending.
         for source_tier, key in to_promote:
-            if self._initiate_promotion(source_tier, key, req_context):
-                pending.append(key)
-            else:
+            if isinstance(
+                self._initiate_promotion(source_tier, key, req_context), Skip
+            ):
                 rejected.append(key)
+            else:
+                pending.append(key)
         return ClaimResult(job, pending, missing, rejected)
 
     @override
@@ -2052,6 +2089,9 @@ class TieringOffloadingManager(OffloadingManager):
                 continue
             if self._plan_has_pending_key(req_state):
                 continue
+            if self._book.bytes_for(req_id, TransferFlow.PROMOTE):
+                # Promoted data the plan has not consumed stays pinned.
+                continue
             self._unpin(req_state, list(req_state.commit_pins))
 
         # Retries may queue promotions; submit them after the release above,
@@ -2174,12 +2214,13 @@ class TieringOffloadingManager(OffloadingManager):
         # reset below invalidates; their submit_load() has not yet been
         # called so no tier I/O is touching that memory.
         self._pending_load_submissions.clear()
-        for flow in (TransferFlow.PROMOTE, TransferFlow.CASCADE):
-            assert self._book.total_bytes(flow) == 0, (
-                f"{flow.value} reservations survived drain"
-            )
-        # A load in flight at the reset never reports completion, so the book
-        # cannot pair its release.
+        # Cascades are job-scoped, so the drain above released every one. A
+        # promotion can instead be held by a live plan whose data the reset
+        # evicts; it goes with the book below, as does a load in flight, which
+        # never reports completion.
+        assert self._book.total_bytes(TransferFlow.CASCADE) == 0, (
+            "cascade reservations survived drain"
+        )
         self._book.clear()
         self._ready_lookups.clear()
         self._issued_lookups.clear()
