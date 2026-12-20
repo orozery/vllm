@@ -7,6 +7,7 @@ from functools import partial
 import numpy as np
 import pytest
 
+from tests.v1.kv_offload.cpu.helpers import insert_unit
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     LoadStoreSpec,
@@ -24,7 +25,6 @@ from vllm.v1.kv_offload.cpu import manager as manager_module
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec, CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.policies.arc import ARCCachePolicy
-from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -222,7 +222,7 @@ def test_on_step_end_quarantines_a_fatal_store():
     manager = make_cpu_manager(num_chunks=4)
     stored = to_keys([1])
     manager.prepare_store(stored, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
-    stored_chunk_id = manager._policy.get(stored[0]).chunk_id
+    stored_chunk_id = manager._chunks[stored[0]].chunk_id
 
     manager.on_step_end(
         StepEndContext(
@@ -959,77 +959,54 @@ def retention_policy(retention_policy_name):
     return CachePolicyFactory.get_cache_policy_cls(retention_policy_name)(6)
 
 
-def set_lease_count(policy: CachePolicy, key: OffloadKey, count: int) -> None:
-    chunk = policy.get(key)
-    assert chunk is not None
+def set_lease_count(manager: CPUOffloadingManager, key: OffloadKey, count: int) -> None:
+    chunk = manager._chunks[key]
     was_retained = chunk.retained
     chunk.lease_cnt = count
     if was_retained != chunk.retained:
-        policy.on_retention_changed(key, chunk.retained)
+        manager._policy.on_retention_changed(key, chunk.retained)
 
 
 def test_retained_chunks_are_evicted_last(retention_policy):
     policy = retention_policy
     old, ordinary, pinned, pending, protected, new = to_keys(list(range(6)))
-    for i, key in enumerate((old, ordinary, pinned, pending, protected, new)):
-        chunk = ChunkStatus(i)
-        assert chunk.lease_cnt == 0
-        assert not chunk.retained
-        if key != pending:
-            chunk.ref_cnt = 1 if key == pinned else 0
-        policy.insert(key, chunk, _EMPTY_REQ_CTX)
+    for key in (old, ordinary, pinned, pending, protected, new):
+        insert_unit(policy, key, _EMPTY_REQ_CTX, ready=key not in (pinned, pending))
 
-    set_lease_count(policy, old, 1)
-    set_lease_count(policy, new, 1)
+    policy.on_retention_changed(old, True)
+    policy.on_retention_changed(new, True)
     assert policy.evict(4, {protected}) is None
 
     # The failed batch leaves both eviction classes available in policy order.
-    evicted = policy.evict(3, {protected})
-    assert evicted is not None
-    assert [key for key, _ in evicted] == [ordinary, old, new]
-    assert all(policy.get(key) is not None for key in (pinned, pending, protected))
+    assert policy.evict(3, {protected}) == [ordinary, old, new]
+    assert {pinned, pending, protected} <= policy._ranks.keys()
 
 
 @pytest.mark.parametrize("in_flight", [False, True])
 def test_releasing_last_lease_restores_eviction_order(retention_policy, in_flight):
     policy = retention_policy
     old, new = to_keys([1, 2])
-    for i, key in enumerate((old, new)):
-        chunk = ChunkStatus(i)
-        chunk.ref_cnt = 0
-        policy.insert(key, chunk, _EMPTY_REQ_CTX)
+    for key in (old, new):
+        insert_unit(policy, key, _EMPTY_REQ_CTX)
 
-    set_lease_count(policy, old, 2)
-    set_lease_count(policy, old, 1)
-    chunk = policy.get(old)
-    assert chunk is not None and chunk.retained and chunk.is_ready
+    policy.on_retention_changed(old, True)
     if in_flight:
-        chunk.ref_cnt = 1
         policy.mark_non_evictable(old)
-    set_lease_count(policy, old, 0)
+    policy.on_retention_changed(old, False)
     if in_flight:
-        chunk.ref_cnt = 0
         policy.mark_evictable(old)
 
-    evicted = policy.evict(2, set())
-    assert evicted is not None
-    assert [key for key, _ in evicted] == [old, new]
+    assert policy.evict(2, set()) == [old, new]
 
 
 def test_retention_preserves_tail_first_order_within_class(retention_policy):
     policy = retention_policy
     head, middle, tail = to_keys([1, 2, 3])
     ctx = make_req_context("running", positions={head: 16, middle: 32, tail: 48})
-    for i, key in enumerate((head, middle, tail)):
-        chunk = ChunkStatus(i)
-        chunk.ref_cnt = 0
-        if key != middle:
-            chunk.lease_cnt = 1
-        policy.insert(key, chunk, ctx)
+    for key in (head, middle, tail):
+        insert_unit(policy, key, ctx, retained=key != middle)
 
-    evicted = policy.evict(3, set())
-    assert evicted is not None
-    assert [key for key, _ in evicted] == [middle, tail, head]
+    assert policy.evict(3, set()) == [middle, tail, head]
 
 
 def test_store_makes_room_when_every_chunk_is_retained(retention_policy_name):
@@ -1039,7 +1016,7 @@ def test_store_makes_room_when_every_chunk_is_retained(retention_policy_name):
     assert manager.prepare_store(old_keys, _EMPTY_REQ_CTX, trigger=trigger) is not None
     manager.complete_store(old_keys, _EMPTY_REQ_CTX, trigger=trigger)
     for key in old_keys:
-        set_lease_count(manager._policy, key, 1)
+        set_lease_count(manager, key, 1)
 
     new_keys = to_keys([3, 4])
     output = manager.prepare_store(new_keys, _EMPTY_REQ_CTX, trigger=trigger)
@@ -1055,16 +1032,12 @@ def test_store_makes_room_when_every_chunk_is_retained(retention_policy_name):
 def test_arc_prefers_non_retained_t2_chunk_over_retained_t1_chunk():
     policy = ARCCachePolicy(2)
     recent, frequent = to_keys([1, 2])
-    for i, key in enumerate((recent, frequent)):
-        chunk = ChunkStatus(i)
-        chunk.ref_cnt = 0
-        policy.insert(key, chunk, _EMPTY_REQ_CTX)
+    for key in (recent, frequent):
+        insert_unit(policy, key, _EMPTY_REQ_CTX)
     policy.on_request_finished([[frequent]], set(), {frequent}, _EMPTY_REQ_CTX)
-    set_lease_count(policy, recent, 1)
+    policy.on_retention_changed(recent, True)
 
-    evicted = policy.evict(2, set())
-    assert evicted is not None
-    assert [key for key, _ in evicted] == [frequent, recent]
+    assert policy.evict(2, set()) == [frequent, recent]
 
 
 def test_lru_batch_eviction_failure_is_atomic():
@@ -1082,9 +1055,7 @@ def test_lru_batch_eviction_failure_is_atomic():
     assert policy.evict(2, protected) is None
     assert all(manager.lookup(key, _EMPTY_REQ_CTX) is LookupResult.HIT for key in keys)
 
-    evicted = policy.evict(1, protected)
-    assert evicted is not None
-    assert [key for key, _ in evicted] == [keys[0]]
+    assert policy.evict(1, protected) == [keys[0]]
 
 
 def test_lru_repeated_pin_cycles_keep_one_index_entry():
@@ -1103,9 +1074,7 @@ def test_lru_repeated_pin_cycles_keep_one_index_entry():
         manager.complete_load([key], _EMPTY_REQ_CTX)
 
     assert len(list(policy._iter_evictable())) == 1
-    evicted = policy.evict(1, set())
-    assert evicted is not None
-    assert [evicted_key for evicted_key, _ in evicted] == [key]
+    assert policy.evict(1, set()) == [key]
 
 
 def test_reset_discards_stale_request_access_classification():
@@ -1364,15 +1333,16 @@ class TestARCPolicy:
         num_evictions = 124
         num_t1_evictions = len(arc_policy.t1) - int(arc_policy.target_t1_size) + 1
         num_t2_evictions = num_evictions - num_t1_evictions
+        chunks = cpu_manager._chunks
         expected_t1 = [
             key
-            for key, chunk in arc_policy.t1.items()
-            if chunk.ref_cnt == 0 and key not in protected
+            for key in arc_policy.t1
+            if chunks[key].ref_cnt == 0 and key not in protected
         ][:num_t1_evictions]
         expected_t2 = [
             key
-            for key, chunk in arc_policy.t2.items()
-            if chunk.ref_cnt == 0 and key not in protected
+            for key in arc_policy.t2
+            if chunks[key].ref_cnt == 0 and key not in protected
         ][:num_t2_evictions]
         # Pinned keys are absent from the evictable indexes; only protected
         # evictable keys preceding the last selected key are skipped.
@@ -1388,8 +1358,7 @@ class TestARCPolicy:
 
         evicted = arc_policy.evict(num_evictions, protected)
 
-        assert evicted is not None
-        assert [key for key, _ in evicted] == expected_t1 + expected_t2
+        assert evicted == expected_t1 + expected_t2
         assert counting_t1.items_yielded == expected_t1_scans
         assert counting_t2.items_yielded == expected_t2_scans
 
@@ -1414,8 +1383,8 @@ class TestARCPolicy:
         # the target, so each remaining selection must retry T1 then use T2.
         eligible_t1 = [
             key
-            for key, chunk in arc_policy.t1.items()
-            if chunk.ref_cnt == 0 and key not in protected
+            for key in arc_policy.t1
+            if cpu_manager._chunks[key].ref_cnt == 0 and key not in protected
         ]
         assert eligible_t1 == t1_order[:1]
         assert len(t1_order) - 1 >= int(arc_policy.target_t1_size)
@@ -1429,8 +1398,7 @@ class TestARCPolicy:
 
         evicted = arc_policy.evict(3, protected)
 
-        assert evicted is not None
-        assert [key for key, _ in evicted] == [t1_order[0], *t2_order]
+        assert evicted == [t1_order[0], *t2_order]
         # Only the 3 evictable T1 entries are indexed; the 3 pinned entries are
         # never scanned.
         assert counting_t1.items_yielded == 3
@@ -2465,7 +2433,7 @@ def test_arc_pending_chunk_is_not_a_frequency_hit():
     assert output is not None and not output.keys_to_store
     manager.on_request_finished(observer_ctx)
 
-    chunk = policy.get(key)
+    chunk = manager._chunks.get(key)
     assert chunk is not None and not chunk.is_ready
     assert key in policy.t1
     assert key not in policy.t2
@@ -2973,7 +2941,7 @@ def test_arc_shared_prefix_tree_drains_all_running_branches_before_prefix(
 
     # Retained intermediate k_b (lease_cnt > 0) still drains non-retained k_c before k1.
     manager, _, _, _, _ = build_manager()
-    set_lease_count(manager._policy, k_b, 1)
+    set_lease_count(manager, k_b, 1)
     output = manager.prepare_store(
         to_keys([10, 11, 12]),
         make_req_context("pressure-retained"),
@@ -2984,8 +2952,8 @@ def test_arc_shared_prefix_tree_drains_all_running_branches_before_prefix(
 
     # Second pass: retained=True clears owners_scanned and drains k_c before k_b.
     manager, _, _, _, _ = build_manager()
-    set_lease_count(manager._policy, k_b, 1)
-    set_lease_count(manager._policy, k_c, 1)
+    set_lease_count(manager, k_b, 1)
+    set_lease_count(manager, k_c, 1)
     output = manager.prepare_store(
         to_keys([10, 11, 12, 13]),
         make_req_context("pressure-retained-pass"),
@@ -3347,25 +3315,16 @@ def test_lru_incremental_stores_do_not_rescan_the_prefix():
     assert 0 < position_lookups <= 3 * len(keys)
 
 
-@pytest.mark.parametrize("ready_on_insert", [False, True])
-def test_lru_insert_orders_positioned_chunks_without_followup_access(ready_on_insert):
+def test_lru_insert_orders_positioned_chunks_without_followup_access():
     """Insertion alone orders new chunks, including out-of-order backfills."""
     policy = LRUCachePolicy(cache_capacity=3)
     head, middle, tail = to_keys([1, 2, 3])
     ctx = make_req_context("insert", positions={head: 16, middle: 32, tail: 48})
-    for chunk_id, key in enumerate([head, tail, middle]):
-        chunk = ChunkStatus(chunk_id)
-        if ready_on_insert:
-            chunk.ref_cnt = 0
-        policy.insert(key, chunk, ctx)
-        if not ready_on_insert:
-            chunk.ref_cnt = 0
-            policy.mark_evictable(key)
+    for key in [head, tail, middle]:
+        insert_unit(policy, key, ctx)
 
-    evicted = policy.evict(2, set())
-    assert evicted is not None
-    assert [key for key, _ in evicted] == [tail, middle]
-    assert policy.get(head) is not None
+    assert policy.evict(2, set()) == [tail, middle]
+    assert head in policy._ranks
 
 
 def test_store_trigger_and_success_are_keyword_only():

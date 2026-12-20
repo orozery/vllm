@@ -331,9 +331,19 @@ Implement `CachePolicy` (`vllm/v1/kv_offload/cpu/policies/base.py`) in your own 
 }
 ```
 
-Custom policies must implement `insert(self, key, chunk, req_context)`. The request
-context provides each key's token position through `get_offload_key_position(key)`
-so a policy can establish prefix ordering during insertion. Policies that do not
+A policy orders cache units for eviction. A unit is a list of chunks kept or
+evicted as a whole, identified by one unit key that the caller sets; the CPU tier
+currently inserts one chunk per unit. The policy sees only unit keys and sizes:
+the CPU tier owns the chunk records and reports each unit's state through
+`mark_evictable`, `mark_non_evictable` and `on_retention_changed`. A unit is
+inserted non-evictable.
+
+Custom policies must implement `insert(self, key, num_chunks, req_context)`,
+`remove(self, key)`, and `evict(self, n, protected)`, which returns the keys of
+evictable units holding at least `n` chunks, or `None` without changing state.
+The request context provides each key's token position through
+`get_offload_key_position(key)` so a policy can establish prefix ordering during
+insertion. Policies that do not
 use request-specific insertion ordering can accept and ignore `req_context`.
 
 Custom policies must also implement `on_request_finished`, which receives the

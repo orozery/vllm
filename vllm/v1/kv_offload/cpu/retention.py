@@ -3,7 +3,7 @@
 import heapq
 import time
 from collections import Counter
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -54,8 +54,12 @@ class RetentionLeases:
     refreshed, so a re-store while the lease is live is retained again.
     """
 
-    def __init__(self, policy: CachePolicy) -> None:
+    def __init__(
+        self, policy: CachePolicy, chunks: Mapping[OffloadKey, ChunkStatus]
+    ) -> None:
         self._policy = policy
+        # The manager's resident chunks, read-only here.
+        self._chunks = chunks
         self._leases: dict[str, _Lease] = {}
         self._key_to_leases: dict[OffloadKey, set[str]] = {}
         # (expires_at, lease_id); entries older than the lease are skipped.
@@ -88,8 +92,7 @@ class RetentionLeases:
         keys = self._leases.pop(lease_id).keys
         for key in keys:
             self._unlink(key, lease_id)
-            if (chunk := self._policy.get(key)) is not None:
-                # Update lease_cnt first: policies read chunk.retained in the hook.
+            if (chunk := self._chunks.get(key)) is not None:
                 chunk.lease_cnt -= 1
                 assert chunk.lease_cnt >= 0
                 if chunk.lease_cnt == 0:
@@ -133,7 +136,7 @@ class RetentionLeases:
         else:
             # Drop keys evicted since the last grant, which bounds a refreshed
             # lease by the cache size.
-            evicted = [key for key in lease.keys if self._policy.get(key) is None]
+            evicted = [key for key in lease.keys if key not in self._chunks]
             for key in evicted:
                 lease.keys.remove(key)
                 self._unlink(key, lease_id)
@@ -207,7 +210,7 @@ class RetentionLeases:
         resident = [
             (key, chunk)
             for key in keys
-            if (chunk := self._policy.get(key)) is not None and not chunk.invalidated
+            if (chunk := self._chunks.get(key)) is not None and not chunk.invalidated
         ]
         applied = 0
         for lease_id, ttl_s in retains.items():
@@ -224,19 +227,17 @@ class RetentionLeases:
         return outcomes
 
     def on_key_inserted(self, key: OffloadKey, chunk: ChunkStatus) -> None:
-        """Restore `lease_cnt` on a re-stored key of a live lease.
-
-        `chunk` is still write-pending and not yet in the policy; policies read
-        `chunk.retained` once it becomes evictable.
-        """
+        """Restore `lease_cnt` on a re-stored key of a live lease, after the
+        policy inserted its unit."""
         if (lease_ids := self._key_to_leases.get(key)) is not None:
             self._retained_resident.add(key)
             chunk.lease_cnt = len(lease_ids)
+            self._policy.on_retention_changed(key, True)
 
     def on_chunk_evicted(self, key: OffloadKey) -> None:
         """Drop a chunk that left the cache from the retained set.
 
-        The policy removes chunks without touching `lease_cnt`, and the lease
+        A chunk leaves the cache without touching `lease_cnt`, and the lease
         keeps the key until it is refreshed, so this is the only place that
         sees the resident retained set shrink.
         """

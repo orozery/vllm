@@ -331,7 +331,7 @@ class TestBackpressure:
 
         assert len(self.tier._held_jobs) == 2
         assert all(
-            self.primary._policy.get(key).ref_cnt == int(key in self.tier.blocks)  # type: ignore[union-attr]
+            self.primary._chunks.get(key).ref_cnt == int(key in self.tier.blocks)  # type: ignore[union-attr]
             for key in all_keys
         )
 
@@ -347,7 +347,7 @@ class TestBackpressure:
         self.tier.release_jobs()
         self._simulate_on_schedule_end()
         assert not self.manager._jobs
-        assert all(self.primary._policy.get(key).ref_cnt == 0 for key in all_keys)  # type: ignore[union-attr]
+        assert all(self.primary._chunks.get(key).ref_cnt == 0 for key in all_keys)  # type: ignore[union-attr]
 
     def test_ema_updates_on_store_completion(self, setup):
         bp = _ema_detector(self.tier)
@@ -654,7 +654,7 @@ class TestBackpressure:
         keys = to_keys(range(910, 913))
         self._store_blocks(keys)
         assert self.tier.num_store_submissions == _BP_FAILURE_THRESHOLD
-        statuses = [self.primary._policy.get(k) for k in keys]
+        statuses = [self.primary._chunks.get(k) for k in keys]
         assert all(s is not None and s.ref_cnt == 0 for s in statuses)
 
 

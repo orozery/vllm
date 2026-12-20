@@ -8,11 +8,7 @@ from dataclasses import dataclass, field
 from typing_extensions import override
 
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
-from vllm.v1.kv_offload.cpu.policies.base import (
-    CachePolicy,
-    ChunkStatus,
-    order_request_keys,
-)
+from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, order_request_keys
 from vllm.v1.kv_offload.cpu.policies.eviction_index import EvictionIndex
 
 
@@ -25,7 +21,7 @@ class _RunningT1Keys:
 
 
 class ARCCachePolicy(CachePolicy):
-    """ARC (Adaptive Replacement Cache) cache policy.
+    """ARC (Adaptive Replacement Cache) cache policy over single-chunk units.
 
     Data Structures:
         T1: Recent cache containing chunks accessed once.
@@ -65,13 +61,14 @@ class ARCCachePolicy(CachePolicy):
     def __init__(self, cache_capacity: int):
         super().__init__(cache_capacity)
         self.target_t1_size: float = 0.0
-        self.t1: OrderedDict[OffloadKey, ChunkStatus] = OrderedDict()
-        self.t2: OrderedDict[OffloadKey, ChunkStatus] = OrderedDict()
-        # key -> None (only care about presence)
+        # key -> None (only care about presence and order)
+        self.t1: OrderedDict[OffloadKey, None] = OrderedDict()
+        self.t2: OrderedDict[OffloadKey, None] = OrderedDict()
         self.b1: OrderedDict[OffloadKey, None] = OrderedDict()
         self.b2: OrderedDict[OffloadKey, None] = OrderedDict()
         self._ranks: dict[OffloadKey, int] = {}
         self._next_rank = 0
+        self._retained: set[OffloadKey] = set()
         # Record (in_t2, retained) so a promotion or lease change removes the old entry.
         self._evictable: dict[OffloadKey, tuple[bool, bool]] = {}
         self._indexes: tuple[
@@ -96,7 +93,7 @@ class ARCCachePolicy(CachePolicy):
         """Index an evictable key using its current partition and lease state."""
         self._unindex(key)
         in_t2 = key not in self.t1
-        retained = (self.t2 if in_t2 else self.t1)[key].retained
+        retained = key in self._retained
         self._evictable[key] = (in_t2, retained)
         self._indexes[in_t2][retained].add(key, self._ranks[key])
 
@@ -147,18 +144,13 @@ class ARCCachePolicy(CachePolicy):
             owners[req_context.req_id] = position
 
     @override
-    def get(self, key: OffloadKey) -> ChunkStatus | None:
-        return self.t1.get(key) or self.t2.get(key)
-
-    @override
-    def insert(
-        self, key: OffloadKey, chunk: ChunkStatus, req_context: ReqContext
-    ) -> None:
-        self.t1[key] = chunk
+    def insert(self, key: OffloadKey, num_chunks: int, req_context: ReqContext) -> None:
+        # T1/T2 and the ghost lists are sized in units, so a multi-chunk
+        # unit would skew the adaptation.
+        assert num_chunks == 1, "ARC keeps single-chunk units"
+        self.t1[key] = None
         self._next_rank += 1
         self._ranks[key] = self._next_rank
-        if chunk.ref_cnt == 0:
-            self._push_evictable(key)
         self.b1.pop(key, None)
         self.b2.pop(key, None)
         self._track_running(key, req_context)
@@ -180,7 +172,10 @@ class ARCCachePolicy(CachePolicy):
         self._release_running(key)
         self._unindex(key)
         self._ranks.pop(key, None)
-        if self.t1.pop(key, None) is None:
+        self._retained.discard(key)
+        if key in self.t1:
+            del self.t1[key]
+        else:
             self.t2.pop(key, None)
 
     def _adapt_to_ghost_hit(self, key: OffloadKey) -> bool:
@@ -234,8 +229,8 @@ class ARCCachePolicy(CachePolicy):
             # Ready chunks reused by this request count as one access.
             if key in reused_keys and key in self.t1:
                 self._release_running(key)
-                chunk = self.t1.pop(key)
-                self.t2[key] = chunk
+                del self.t1[key]
+                self.t2[key] = None
                 self._bump_rank(key, in_t2=True)
             elif key in reused_keys and key in self.t2:
                 self.t2.move_to_end(key)
@@ -249,6 +244,7 @@ class ARCCachePolicy(CachePolicy):
         self.b2.clear()
         self._ranks.clear()
         self._next_rank = 0
+        self._retained.clear()
         self._evictable.clear()
         for partition in self._indexes:
             for index in partition:
@@ -259,6 +255,12 @@ class ARCCachePolicy(CachePolicy):
 
     @override
     def on_retention_changed(self, key: OffloadKey, retained: bool) -> None:
+        if key not in self._ranks:
+            return
+        if retained:
+            self._retained.add(key)
+        else:
+            self._retained.discard(key)
         previous = self._evictable.get(key)
         if previous is None or previous[1] == retained:
             return
@@ -277,9 +279,7 @@ class ARCCachePolicy(CachePolicy):
         self._indexes[in_t2][retained].discard(key)
 
     @override
-    def evict(
-        self, n: int, protected: set[OffloadKey]
-    ) -> list[tuple[OffloadKey, ChunkStatus]] | None:
+    def evict(self, n: int, protected: set[OffloadKey]) -> list[OffloadKey] | None:
         if n <= 0:
             return []
         if n > len(self._evictable):
@@ -287,14 +287,12 @@ class ARCCachePolicy(CachePolicy):
 
         # Collect candidates atomically: simulate T1 size changes as we select,
         # but do not modify actual data structures until all n are found.
-        candidates: list[
-            tuple[OffloadKey, ChunkStatus, bool]
-        ] = []  # (key, chunk, from_t1)
+        candidates: list[tuple[OffloadKey, bool]] = []  # (key, from_t1)
         virtual_t1_size = len(self.t1)
         target_t1_size = int(self.target_t1_size)
         # Scan each list monotonically within an eviction class.
-        t1_iter = ((k, self.t1[k]) for _, k in self._indexes[False][False])
-        t2_iter = ((k, self.t2[k]) for _, k in self._indexes[True][False])
+        t1_iter = (k for _, k in self._indexes[False][False])
+        t2_iter = (k for _, k in self._indexes[True][False])
         selected: set[OffloadKey] = set()
         # Stack of (request state, stop_pos) being drained tail-first, active
         # state ids to guard against synthetic cross-request position cycles,
@@ -307,17 +305,11 @@ class ARCCachePolicy(CachePolicy):
         owner_iters: dict[tuple[int, int], Iterator[tuple[str, int]]] = {}
         owners_scanned: set[OffloadKey] = set()
 
-        def next_candidate(
-            entries: Iterator[tuple[OffloadKey, ChunkStatus]], retained: bool
-        ) -> tuple[OffloadKey, ChunkStatus] | None:
-            for key, chunk in entries:
-                if (
-                    chunk.ref_cnt == 0
-                    and key not in protected
-                    and key not in selected
-                    and chunk.retained == retained
-                ):
-                    return key, chunk
+        def next_candidate(keys: Iterator[OffloadKey]) -> OffloadKey | None:
+            # The iterated index holds only evictable keys of the scanned class.
+            for key in keys:
+                if key not in protected and key not in selected:
+                    return key
             return None
 
         def push_draining(state: _RunningT1Keys, stop_pos: int | None) -> bool:
@@ -333,7 +325,9 @@ class ARCCachePolicy(CachePolicy):
             active_states.add(state_id)
             return True
 
-        def take_tail(retained: bool) -> tuple[OffloadKey, ChunkStatus] | None:
+        def take_tail(retained: bool) -> OffloadKey | None:
+            # Running entries may be in use or of the other lease class.
+            location = (False, retained)
             while draining:
                 state, stop_pos = draining[-1]
                 state_id = id(state)
@@ -367,15 +361,10 @@ class ARCCachePolicy(CachePolicy):
                                 break
                             owner_iters.pop(entry_key, None)
                             owners_scanned.add(key)
-                    chunk = self.t1[key]
-                    if (
-                        chunk.ref_cnt == 0
-                        and key not in protected
-                        and chunk.retained == retained
-                    ):
+                    if self._evictable.get(key) == location and key not in protected:
                         cursors[state_id] = next_idx
                         selected.add(key)
-                        return key, chunk
+                        return key
                     idx = next_idx
                 if not pushed:
                     cursors[state_id] = idx
@@ -383,15 +372,15 @@ class ARCCachePolicy(CachePolicy):
                     active_states.remove(state_id)
             return None
 
-        def next_t1_candidate(retained: bool) -> tuple[OffloadKey, ChunkStatus] | None:
+        def next_t1_candidate(retained: bool) -> OffloadKey | None:
             if draining:
                 entry = take_tail(retained)
                 if entry is not None:
                     return entry
-            entry = next_candidate(t1_iter, retained)
+            entry = next_candidate(t1_iter)
             if entry is None:
                 return None
-            owners = self._running.get(entry[0])
+            owners = self._running.get(entry)
             if owners is None:
                 return entry
             first_state = self._running_by_request[next(iter(owners))]
@@ -407,8 +396,8 @@ class ARCCachePolicy(CachePolicy):
         for retained in (False, True):
             if retained:
                 # Revisit the retained chunks skipped on the first pass.
-                t1_iter = ((k, self.t1[k]) for _, k in self._indexes[False][True])
-                t2_iter = ((k, self.t2[k]) for _, k in self._indexes[True][True])
+                t1_iter = (k for _, k in self._indexes[False][True])
+                t2_iter = (k for _, k in self._indexes[True][True])
                 draining.clear()
                 active_states.clear()
                 cursors.clear()
@@ -421,7 +410,7 @@ class ARCCachePolicy(CachePolicy):
                 if from_t1:
                     entry = next_t1_candidate(retained)
                 if entry is None:
-                    entry = next_candidate(t2_iter, retained)
+                    entry = next_candidate(t2_iter)
                     from_t1 = False
                 if entry is None:
                     entry = next_t1_candidate(retained)
@@ -429,8 +418,7 @@ class ARCCachePolicy(CachePolicy):
                 if entry is None:
                     break
 
-                key, chunk = entry
-                candidates.append((key, chunk, from_t1))
+                candidates.append((entry, from_t1))
                 if from_t1:
                     virtual_t1_size -= 1
 
@@ -441,10 +429,11 @@ class ARCCachePolicy(CachePolicy):
             return None
 
         # Apply all evictions now that we know n candidates exist.
-        result: list[tuple[OffloadKey, ChunkStatus]] = []
-        for key, chunk, from_t1 in candidates:
+        result: list[OffloadKey] = []
+        for key, from_t1 in candidates:
             self._unindex(key)
             del self._ranks[key]
+            self._retained.discard(key)
             if from_t1:
                 self._release_running(key)
                 del self.t1[key]
@@ -452,7 +441,7 @@ class ARCCachePolicy(CachePolicy):
             else:
                 del self.t2[key]
                 self.b2[key] = None
-            result.append((key, chunk))
+            result.append(key)
 
         # Trim ghost lists to cache_capacity.
         for ghost in (self.b1, self.b2):

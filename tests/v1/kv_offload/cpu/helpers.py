@@ -10,7 +10,10 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheRef,
     CanonicalPageMapping,
     CopyRun,
+    OffloadKey,
+    ReqContext,
 )
+from vllm.v1.kv_offload.cpu.policies.base import CachePolicy
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 PAGE_SIZE = mmap.PAGESIZE
@@ -82,3 +85,20 @@ def _nhd_mapping() -> CanonicalPageMapping:
         CopyRun(512, 2304, 128, 4, 128, 512),
     )
     return CanonicalPageMapping(4096, 1024, runs, 1, 0, True)
+
+
+def insert_unit(
+    policy: CachePolicy,
+    key: OffloadKey,
+    req_context: ReqContext,
+    *,
+    ready: bool = True,
+    retained: bool = False,
+    num_chunks: int = 1,
+) -> None:
+    """Insert a unit and report its state the way the CPU manager does."""
+    policy.insert(key, num_chunks, req_context)
+    if retained:
+        policy.on_retention_changed(key, True)
+    if ready:
+        policy.mark_evictable(key)
