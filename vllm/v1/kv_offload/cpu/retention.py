@@ -3,7 +3,7 @@
 import heapq
 import time
 from collections import Counter
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -49,13 +49,18 @@ class RetentionLeases:
     """Applies `cpu.*` KV hints: retains and releases as best-effort leases,
     invalidates as keys the manager drops from the cache.
 
-    A lease raises `lease_cnt` on its resident chunks; the policy only learns
-    about 0<->1 transitions. Evicted keys stay in their lease until it is
-    refreshed, so a re-store while the lease is live is retained again.
+    A lease raises `lease_cnt` on its resident chunks; `on_retention_changed`
+    only learns about 0<->1 transitions. Evicted keys stay in their lease until
+    it is refreshed, so a re-store while the lease is live is retained again.
     """
 
-    def __init__(self, policy: CachePolicy) -> None:
+    def __init__(
+        self,
+        policy: CachePolicy,
+        on_retention_changed: Callable[[OffloadKey, bool], None],
+    ) -> None:
         self._policy = policy
+        self._on_retention_changed = on_retention_changed
         self._leases: dict[str, _Lease] = {}
         self._key_to_leases: dict[OffloadKey, set[str]] = {}
         # (expires_at, lease_id); entries older than the lease are skipped.
@@ -94,7 +99,7 @@ class RetentionLeases:
                 assert chunk.lease_cnt >= 0
                 if chunk.lease_cnt == 0:
                     self._retained_resident.discard(key)
-                    self._policy.on_retention_changed(key, False)
+                    self._on_retention_changed(key, False)
         return keys
 
     def _release(self, lease_id: str, message_id: str) -> set[OffloadKey]:
@@ -151,7 +156,7 @@ class RetentionLeases:
                 chunk.lease_cnt += 1
                 if chunk.lease_cnt == 1:
                     self._retained_resident.add(key)
-                    self._policy.on_retention_changed(key, True)
+                    self._on_retention_changed(key, True)
         return len(resident)
 
     def sweep_expired(self, now: float | None = None) -> None:
