@@ -97,6 +97,8 @@ class AsyncLookupManager(ABC):
         self._lookup_state: dict[OffloadKey, LookupState] = {}
         # req_id → keys looked up by that request (reverse index for cleanup).
         self._req_keys: dict[str, set[OffloadKey]] = {}
+        # Requests whose probe resolved since the last take_resolved_requests().
+        self._resolved_requests: set[str] = set()
         # Results from an older state must not be applied after cleanup removes
         # and recreates a key.
         self._next_generation = 0
@@ -225,6 +227,13 @@ class AsyncLookupManager(ABC):
                 )
                 state.result = result
                 state.phase = LookupPhase.RESOLVED
+                self._resolved_requests.update(state.request_ids)
+
+    def take_resolved_requests(self) -> set[str]:
+        """Return and clear the requests whose probe resolved since the last
+        call, so a tier can ask for their deferred lookups to be refreshed."""
+        resolved, self._resolved_requests = self._resolved_requests, set()
+        return resolved
 
     def mark_miss(self, keys: Collection[OffloadKey]) -> None:
         """Force the cached verdict for `keys` to False after a failed load, so

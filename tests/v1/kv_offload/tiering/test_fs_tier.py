@@ -1948,3 +1948,36 @@ class TestFSPromotion:
         # The claim still reflects the full originally-requested set
         assert set(job.keys) == set(all_keys)
         assert list(job.chunk_ids) == [0, 1, 2, 3]
+
+
+class _RecordingParent:
+    def __init__(self) -> None:
+        self.refreshed: list[str] = []
+
+    def refresh_request(self, req_id: str) -> None:
+        self.refreshed.append(req_id)
+
+
+def test_report_demand_refreshes_resolved_lookups(fs_tier):
+    """An asynchronous probe that resolves reports its request for refresh."""
+    tier, _ = fs_tier
+    ctx = ReqContext(req_id="req")
+    assert tier.lookup(key(7), ctx) is LookupResult.RETRY
+    tier.on_schedule_end(
+        ScheduleEndContext(new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=())
+    )
+
+    # The worker's result is waiting; the next lookup applies it.
+    deadline = time.monotonic() + 5
+    while tier._lookup_manager._pending_results.empty():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    assert tier.lookup(key(7), ctx) is LookupResult.MISS
+
+    parent = _RecordingParent()
+    tier.report_demand(parent)
+    assert parent.refreshed == ["req"]
+
+    # Each resolution is reported once.
+    tier.report_demand(parent)
+    assert parent.refreshed == ["req"]

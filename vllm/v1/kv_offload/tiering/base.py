@@ -495,10 +495,12 @@ class SecondaryTierManager(ABC):
         return
 
     def report_demand(self, parent: ParentManager) -> None:
-        """Report demand seen outside serve_external_requests() to the parent.
+        """Report observations made outside serve_external_requests().
 
         Called after get_finished_jobs() and before the primary pins of the
-        finished jobs are released, so a demanded chunk is still cached.
+        finished jobs are released, so a demanded chunk is still cached. A
+        tier also reports here that a deferred lookup of a request resolved,
+        with `parent.refresh_request()`.
         """
         return
 

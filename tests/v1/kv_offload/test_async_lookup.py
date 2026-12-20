@@ -617,3 +617,21 @@ class TestAsyncLookupManager:
         # Only the two flushed probes ran: the pending batch was dropped, the
         # in-flight result was ignored, and unknown_key was never probed.
         assert calls == 2
+
+
+def test_resolved_lookups_are_reported_once_for_refresh():
+    """A request whose probe resolves is reported once, so its deferred
+    lookup can be refreshed."""
+    mgr = InMemoryLookupManager(existing_keys={_key(0)})
+    try:
+        assert mgr.lookup(_key(0), _ctx()) is None
+        mgr.flush()
+        assert mgr._results_ready.wait(timeout=5)
+
+        # The next drain applies the result.
+        assert mgr.lookup(_key(0), _ctx()) is True
+
+        assert mgr.take_resolved_requests() == {"r1"}
+        assert mgr.take_resolved_requests() == set()
+    finally:
+        mgr.shutdown()

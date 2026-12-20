@@ -43,6 +43,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingEvent,
     OffloadingGaugeMetadata,
     OffloadingKVEventsConfig,
+    OffloadingParent,
     OffloadKey,
     OffloadPolicy,
     ReqContext,
@@ -119,6 +120,16 @@ class _RecordingPolicy(TransferAdmissionPolicy):
 
     def on_step(self, sample: StepSample) -> None:
         self.steps.append(sample)
+
+
+class _RecordingParent(OffloadingParent):
+    """Records the requests the manager asks it to refresh."""
+
+    def __init__(self) -> None:
+        self.refreshed: list[str] = []
+
+    def refresh_request(self, req_id: str) -> None:
+        self.refreshed.append(req_id)
 
 
 def _parent_ctx(view, lock=None):
@@ -841,6 +852,63 @@ class TestTieringOffloadingManager:
             secondary_tiers=[self.secondary_tier1],
             admission_policy=self.policy,
         )
+
+    @pytest.fixture
+    def windowed_parent_setup(self, manager_lock):
+        """A two-chunk promotion window and a parent that records refreshes."""
+        self.parent = _RecordingParent()
+        self.primary_tier = CPUPrimaryTierOffloadingManager(
+            num_chunks=5, mmap_region=_mock_mmap_region(5)
+        )
+        parent_ctx = _parent_ctx(self.primary_tier.get_kv_memoryview(), manager_lock)
+        self.secondary_tier1 = ExampleSecondaryTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=parent_ctx,
+            tier_type="example",
+        )
+        self.manager = TieringOffloadingManager(
+            lock=manager_lock,
+            primary_tier=self.primary_tier,
+            secondary_tiers=[self.secondary_tier1],
+            admission_policy=StaticAdmissionPolicy(
+                TierBackpressure(), promotion_window_bytes=2 * 16
+            ),
+            offloading_parent=self.parent,
+        )
+
+    def test_opening_the_promotion_window_refreshes_deferred_plans(
+        self, windowed_parent_setup
+    ):
+        ctx_a = ReqContext(req_id="a")
+        ctx_b = ReqContext(req_id="b")
+        keys_a, keys_b = to_keys([0, 1]), to_keys([2, 3])
+        for key in (*keys_a, *keys_b):
+            self.secondary_tier1.chunks[key] = True
+        self._start_request(ctx_a)
+        self._start_request(ctx_b)
+
+        self._promote_and_land(keys_a, ctx_a)
+        assert self.manager.commit_hits(keys_b, ctx_b) is not None
+        assert ctx_b.req_id in self.manager._deferred_promotion_reqs
+
+        # Consuming the window lets the deferred plan promote.
+        self.manager.prepare_load(keys_a, ctx_a)
+        self.manager.on_schedule_end(ScheduleEndContext((), (), ()))
+
+        assert ctx_b.req_id in self.parent.refreshed
+
+    def test_tier_reporting_a_resolved_lookup_requests_a_refresh(
+        self, manager_setup, monkeypatch
+    ):
+        def report_demand(parent):
+            parent.refresh_request("req")
+
+        monkeypatch.setattr(self.secondary_tier1, "report_demand", report_demand)
+        self.manager._processed_jobs_this_step = False
+
+        self.manager._maybe_process_finished_jobs()
+
+        assert "req" in self.manager._ready_lookups
 
     def test_manager_feeds_policy_measurements(self, recorded_setup):
         keys = to_keys([0, 1])

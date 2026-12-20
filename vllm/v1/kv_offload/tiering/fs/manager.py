@@ -39,6 +39,7 @@ from vllm.v1.kv_offload.tiering.base import (
     JobId,
     JobResult,
     ParentContext,
+    ParentManager,
     ScheduleEndContext,
     SecondaryTierManager,
     TransferJob,
@@ -386,6 +387,11 @@ class FileSystemTierManager(SecondaryTierManager):
     @override
     def on_schedule_end(self, context: ScheduleEndContext) -> None:
         self._lookup_manager.flush()
+
+    @override
+    def report_demand(self, parent: ParentManager) -> None:
+        for req_id in self._lookup_manager.take_resolved_requests():
+            parent.refresh_request(req_id)
 
     @override
     def shutdown(self) -> None:

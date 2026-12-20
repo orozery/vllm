@@ -27,6 +27,7 @@ from vllm.v1.kv_offload.tiering.base import (
     JobId,
     JobResult,
     ParentContext,
+    ParentManager,
     ScheduleEndContext,
     TransferJob,
 )
@@ -399,6 +400,12 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
     def on_schedule_end(self, context: ScheduleEndContext) -> None:
         if self.is_ready():
             self._lookup_manager.flush()
+
+    def report_demand(self, parent: ParentManager) -> None:
+        if not self.is_ready():
+            return
+        for req_id in self._lookup_manager.take_resolved_requests():
+            parent.refresh_request(req_id)
 
     def _poll_active_transfers(self) -> None:
         """Poll all in-flight transfers once; move newly-completed (success or

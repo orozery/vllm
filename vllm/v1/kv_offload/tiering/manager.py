@@ -500,6 +500,9 @@ class TieringOffloadingManager(OffloadingManager):
         # at the next safe point. Filled by ParentManager.refresh_request from
         # a tier, always under this manager's lock.
         self._ready_lookups: set[str] = set()
+        # Plans whose promotions the policy deferred, waiting for the window
+        # to open.
+        self._deferred_promotion_reqs: set[str] = set()
         # Requests already handed to the parent. A deferred parent may run
         # them after returning, so their promotions are flushed on later safe
         # points until the request finishes.
@@ -852,9 +855,10 @@ class TieringOffloadingManager(OffloadingManager):
             if state is not None
             else 0
         )
-        self._book.release(
-            req_id, TransferFlow.PROMOTE, (len(requested) - held) * chunk_bytes
-        )
+        released = (len(requested) - held) * chunk_bytes
+        self._book.release(req_id, TransferFlow.PROMOTE, released)
+        if released:
+            self._wake_deferred_promotions(exclude_req_id=req_id)
 
         if successful_keys:
             self.primary_tier.complete_write(
@@ -1182,13 +1186,18 @@ class TieringOffloadingManager(OffloadingManager):
                 by_tier.setdefault(tier_idx, []).append(key)
             admission = self._admit_promotions(state, by_tier)
             if isinstance(admission, Skip):
+                self._deferred_promotion_reqs.discard(req_id)
                 self._release_plan(req_id)
                 return None
             if isinstance(admission, Admit):
                 for tier_idx, key in to_promote:
                     self._queue_promotion(tier_idx, key, req_context)
-            # A Defer keeps the plan without queueing: the returned sources
-            # hold the keys pending, so the caller waits and commits again.
+                self._deferred_promotion_reqs.discard(req_id)
+            else:
+                # A Defer keeps the plan without queueing: the returned sources
+                # hold the keys pending, and the plan is refreshed when the
+                # window opens instead of waiting for the next commit.
+                self._deferred_promotion_reqs.add(req_id)
         for tier_idx, key in to_promote:
             state.plan_sources[key] = self.secondary_tiers[tier_idx].cache_hit_source
 
@@ -1237,6 +1246,7 @@ class TieringOffloadingManager(OffloadingManager):
 
     def _release_plan(self, req_id: str) -> None:
         """Drop a request's committed plan, releasing everything it took."""
+        self._deferred_promotion_reqs.discard(req_id)
         state = self._req_state.get(req_id)
         if state is not None:
             self._unpin(state, list(state.commit_pins))
@@ -1268,7 +1278,17 @@ class TieringOffloadingManager(OffloadingManager):
         )
         held = self._book.bytes_for(req_id, TransferFlow.PROMOTE)
         assert held >= queued + in_flight, "pending promotions exceed the reservation"
-        self._book.release(req_id, TransferFlow.PROMOTE, held - queued - in_flight)
+        released = held - queued - in_flight
+        self._book.release(req_id, TransferFlow.PROMOTE, released)
+        if released:
+            self._wake_deferred_promotions(exclude_req_id=req_id)
+
+    def _wake_deferred_promotions(self, exclude_req_id: str) -> None:
+        """Refresh plans the promotion window was holding back; the bytes they
+        waited for just left the window."""
+        waiting = self._deferred_promotion_reqs - {exclude_req_id}
+        if waiting:
+            self._ready_lookups.update(waiting)
 
     def _promotion_allocation(
         self,
@@ -2069,6 +2089,7 @@ class TieringOffloadingManager(OffloadingManager):
             tier.on_request_finished(state.req_context)
         self._metrics.on_request_finished(state.req_context)
         del self._req_state[req_id]
+        self._deferred_promotion_reqs.discard(req_id)
         self._promotion_failed_requests.discard(req_id)
         self._ready_lookups.discard(req_id)
         self._issued_lookups.discard(req_id)
@@ -2284,6 +2305,7 @@ class TieringOffloadingManager(OffloadingManager):
         self._book.clear()
         self._ready_lookups.clear()
         self._issued_lookups.clear()
+        self._deferred_promotion_reqs.clear()
         for state in self._req_state.values():
             state.plan_sources.clear()
             state.commit_pins.clear()
