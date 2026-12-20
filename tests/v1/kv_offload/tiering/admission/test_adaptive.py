@@ -10,6 +10,7 @@ from vllm.v1.kv_offload.tiering.admission.base import (
     Defer,
     FlowId,
     JobSample,
+    Skip,
     StepSample,
     TransferCandidate,
     TransferPart,
@@ -20,6 +21,54 @@ from vllm.v1.kv_offload.tiering.admission.factory import (
 from vllm.v1.kv_offload.tiering.reservation import ReservationBook, TransferFlow
 
 _WARMUP_SAMPLES = 3
+
+
+class _Detector:
+    def __init__(self, allow: bool) -> None:
+        self.allow = allow
+        self.stats: dict[str, float] = {}
+
+    def should_store(self, num_blocks: int) -> bool:
+        return self.allow
+
+    def is_under_pressure(self) -> bool:
+        return False
+
+    def update(self, elapsed_s: float, num_bytes: int) -> None:
+        pass
+
+    def on_store_failed(self) -> None:
+        pass
+
+    def reset(self) -> None:
+        pass
+
+
+def _tier_policy(allow: bool, cascade_share: float | None) -> AdaptivePacingPolicy:
+    backpressure = TierBackpressure({0: _Detector(allow)}, {0: 16}, {0: "tier"})
+    return AdaptivePacingPolicy(backpressure, cascade_share)
+
+
+def _cascade_candidate(num_bytes: int) -> TransferCandidate:
+    return TransferCandidate(
+        "r", (TransferPart(FlowId(TransferFlow.CASCADE, 0), num_bytes),)
+    )
+
+
+def _seed_tier_rates(
+    policy: AdaptivePacingPolicy,
+    read_bytes: int,
+    write_bytes: int,
+    step_s: float,
+) -> None:
+    """Give the tier an X_tier and last-step read and write rates."""
+    policy.on_job_finished(
+        JobSample(FlowId(TransferFlow.PROMOTE, 0), read_bytes, step_s / 2, True)
+    )
+    policy.on_job_finished(
+        JobSample(FlowId(TransferFlow.CASCADE, 0), write_bytes, step_s / 2, True)
+    )
+    policy.on_step(StepSample(demand_bytes=0, step_s=step_s))
 
 
 def _policy() -> AdaptivePacingPolicy:
@@ -176,8 +225,56 @@ def test_adaptive_is_selected_over_a_backpressure_config():
     assert isinstance(policy, AdaptivePacingPolicy)
 
 
-def test_policy_rejects_settings():
-    with pytest.raises(ValueError, match="takes no settings"):
+def test_policy_rejects_unknown_settings():
+    with pytest.raises(ValueError, match="does not support"):
         TransferAdmissionPolicyFactory.create_policy(
             {"adaptive_pacing": {"margin": 2.0}}
         )
+
+
+def test_cascade_share_must_be_a_fraction():
+    with pytest.raises(ValueError, match="between 0 and 1"):
+        TransferAdmissionPolicyFactory.create_policy(
+            {"adaptive_pacing": {"cascade_share": 1.5}}
+        )
+
+
+def test_cascade_share_is_read_from_the_config():
+    policy = TransferAdmissionPolicyFactory.create_policy(
+        {"adaptive_pacing": {"cascade_share": 0.25}}
+    )
+
+    assert isinstance(policy, AdaptivePacingPolicy)
+    assert policy._cascade_share == 0.25
+
+
+def test_the_floor_needs_a_measured_capacity():
+    policy = _tier_policy(allow=False, cascade_share=1.0)
+
+    # Without X_tier the detector decides, as before.
+    assert isinstance(policy.admit(_cascade_candidate(16), ReservationBook()), Skip)
+
+
+def test_share_floor_admits_a_cascade_the_detector_refuses():
+    policy = _tier_policy(allow=False, cascade_share=1.0)
+    _seed_tier_rates(policy, read_bytes=1000, write_bytes=3000, step_s=2.0)
+
+    # X_tier is 2000 B/s and the write rate 1500 B/s: the floor overrides
+    # backpressure.
+    assert isinstance(policy.admit(_cascade_candidate(16), ReservationBook()), Admit)
+
+
+def test_above_the_floor_the_detector_decides():
+    policy = _tier_policy(allow=False, cascade_share=0.1)
+    _seed_tier_rates(policy, read_bytes=1000, write_bytes=3000, step_s=2.0)
+
+    # The floor is max(200, 2000 - 500) = 1500 B/s and the write rate is 1500.
+    assert isinstance(policy.admit(_cascade_candidate(16), ReservationBook()), Skip)
+
+
+def test_cascades_use_bandwidth_the_promotions_leave_unused():
+    policy = _tier_policy(allow=False, cascade_share=0.1)
+    _seed_tier_rates(policy, read_bytes=1900, write_bytes=100, step_s=1.0)
+
+    # The floor is max(200, 2000 - 1900) = 200 B/s and the write rate is 100.
+    assert isinstance(policy.admit(_cascade_candidate(16), ReservationBook()), Admit)

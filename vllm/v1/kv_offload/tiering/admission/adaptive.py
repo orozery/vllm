@@ -48,6 +48,7 @@ from vllm.v1.kv_offload.tiering.admission.base import (
 from vllm.v1.kv_offload.tiering.reservation import ReservationBook, TransferFlow
 
 CONFIG_KEY = "adaptive_pacing"
+CASCADE_SHARE_KEY = "cascade_share"
 
 # Latencies, the step time and consumption use a high quantile, so one stall
 # cannot deflate them the way an average would.
@@ -133,8 +134,15 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
 
     config_keys = (CONFIG_KEY,)
 
-    def __init__(self, tier_backpressure: TierBackpressure) -> None:
+    def __init__(
+        self,
+        tier_backpressure: TierBackpressure,
+        cascade_share: float | None = None,
+    ) -> None:
         self._backpressure = tier_backpressure
+        # The guaranteed fraction of a tier's capacity for cascades; None
+        # leaves cascade admission to the detector alone.
+        self._cascade_share = cascade_share
         self._step_s = _SlidingQuantile()
         self._promotion_latency = _SlidingQuantile()
         self._load_latency = _SlidingQuantile()
@@ -171,9 +179,23 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         tiers: Sequence[TierPolicyConfig],
     ) -> AdaptivePacingPolicy:
         value = extra_config[CONFIG_KEY]
-        if not isinstance(value, Mapping) or value:
-            raise ValueError(f"{CONFIG_KEY} takes no settings; use an empty mapping")
-        return cls(TierBackpressure.from_tiers(extra_config, tiers))
+        if not isinstance(value, Mapping):
+            raise ValueError(f"{CONFIG_KEY} must be a mapping")
+        unsupported = set(value) - {CASCADE_SHARE_KEY}
+        if unsupported:
+            raise ValueError(
+                f"{CONFIG_KEY} does not support {sorted(unsupported)}; "
+                f"the supported setting is {CASCADE_SHARE_KEY!r}"
+            )
+        share = value.get(CASCADE_SHARE_KEY)
+        if share is not None and not 0.0 <= float(share) <= 1.0:
+            raise ValueError(
+                f"{CASCADE_SHARE_KEY} must be a fraction between 0 and 1, got {share}"
+            )
+        return cls(
+            TierBackpressure.from_tiers(extra_config, tiers),
+            None if share is None else float(share),
+        )
 
     def tier_capacity_bytes_per_s(self, tier: int) -> float | None:
         """X_tier: the tier's measured combined read and write capacity."""
@@ -312,6 +334,8 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         for part in candidate.parts:
             flow = part.flow_id.flow
             if flow is TransferFlow.CASCADE:
+                if self._cascade_below_share(part.flow_id.tier):
+                    continue
                 admission = self._backpressure.admit(part.flow_id, part.num_bytes)
                 if not isinstance(admission, Admit):
                     return admission
@@ -326,6 +350,21 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
                 continue
             return Defer()
         return Admit()
+
+    def _cascade_below_share(self, tier: int | None) -> bool:
+        """Whether the floor admits a cascade on `tier` without the detector.
+
+        The floor is the larger of the guaranteed share and the bandwidth the
+        promotions leave unused, and it overrides backpressure below it.
+        """
+        if self._cascade_share is None or tier is None:
+            return False
+        capacity = self.tier_capacity_bytes_per_s(tier)
+        if capacity is None:
+            return False
+        write_rate = self._tier_write_bytes_per_s.get(tier, 0.0)
+        read_rate = self._tier_read_bytes_per_s.get(tier, 0.0)
+        return write_rate < max(self._cascade_share * capacity, capacity - read_rate)
 
     @classmethod
     @override
