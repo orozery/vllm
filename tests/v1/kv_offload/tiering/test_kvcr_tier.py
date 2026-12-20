@@ -39,7 +39,11 @@ from vllm.v1.kv_offload.base import (
     ReqContext,
     make_offload_key,
 )
-from vllm.v1.kv_offload.tiering.backpressure import EMABackpressureDetector
+from vllm.v1.kv_offload.tiering.admission.base import TierPolicyConfig
+from vllm.v1.kv_offload.tiering.admission.factory import (
+    TransferAdmissionPolicyFactory,
+)
+from vllm.v1.kv_offload.tiering.admission.static import StaticAdmissionPolicy
 from vllm.v1.kv_offload.tiering.base import (
     ClaimResult,
     JobResult,
@@ -382,10 +386,17 @@ def test_kvcr_tier_adapts_request_and_load(monkeypatch, backpressure):
     """Factory-created tiers preserve configuration and complete hinted loads."""
     kvcr = RecordingKVCR()
     tier = _make_tier(monkeypatch, kvcr, backpressure=backpressure)
+    policy_config = {"type": "kvcr"}
+    if backpressure is not None:
+        policy_config["backpressure"] = backpressure
+    policy = TransferAdmissionPolicyFactory.create_policy(
+        {},
+        [TierPolicyConfig(policy_config, type(tier), tier.block_size_bytes, "kvcr")],
+    )
     if backpressure is None:
-        assert tier.bp_detector is None
+        assert policy is None
     else:
-        assert isinstance(tier.bp_detector, EMABackpressureDetector)
+        assert isinstance(policy, StaticAdmissionPolicy)
     kv_hint = KvHintsEnvelope(protocol_version="0.1", message_id="msg", actions=[])
     ctx = ReqContext(
         req_id="req",

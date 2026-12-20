@@ -30,7 +30,7 @@ from vllm.distributed.ec_transfer.ec_connector.tiering.layout import (
 from vllm.distributed.ec_transfer.ec_connector.tiering.lookup import ECFileLookup
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import ReqContext
-from vllm.v1.kv_offload.tiering.backpressure import (
+from vllm.v1.kv_offload.tiering.admission.backpressure import (
     BackpressureDetector,
     EMABackpressureDetector,
 )

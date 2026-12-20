@@ -13,14 +13,14 @@ from vllm.v1.kv_offload.tiering.admission.base import (
     TransferAdmissionPolicy,
     TransferCandidate,
 )
-from vllm.v1.kv_offload.tiering.admission.unbounded import UnboundedAdmissionPolicy
+from vllm.v1.kv_offload.tiering.admission.static import StaticAdmissionPolicy
 from vllm.v1.kv_offload.tiering.reservation import ReservationBook
 
 
 def test_factory_resolves_built_in_policy():
-    policy_cls = factory.TransferAdmissionPolicyFactory.get_policy_cls("unbounded")
+    policy_cls = factory.TransferAdmissionPolicyFactory.get_policy_cls("static")
 
-    assert policy_cls is UnboundedAdmissionPolicy
+    assert policy_cls is StaticAdmissionPolicy
 
 
 def test_factory_creates_no_policy_when_the_config_selects_none():

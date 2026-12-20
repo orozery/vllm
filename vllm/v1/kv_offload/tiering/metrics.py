@@ -14,7 +14,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
 from vllm.v1.kv_offload.base import LookupResult, OffloadKey, ReqContext
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
-    SecondaryTierManager,
     TieringOffloadingMetrics,
 )
 from vllm.v1.kv_offload.tiering.reservation import ReservationBook, TransferFlow
@@ -211,35 +210,13 @@ class TieringMetricsTracker:
         """Record primary chunks allocated for a promotion's deferred write."""
         self._tier_states[tier_idx].primary_write_chunk_count += chunk_count
 
-    def record_backpressure(
-        self,
-        tiers: list[SecondaryTierManager],
+    def set_gauge(self, name: str, value: float, labelvalues: tuple[str, ...]) -> None:
+        self._stats.set_gauge(name, value, labelvalues=labelvalues)
+
+    def increase_counter(
+        self, name: str, value: float, labelvalues: tuple[str, ...]
     ) -> None:
-        for i, tier in enumerate(tiers):
-            detector = tier.bp_detector
-            if detector is None:
-                continue
-            label = self.tier_label(i)
-            ema = detector.stats.get("store_latency_ema")
-            if ema is not None:
-                self._stats.set_gauge(
-                    TieringOffloadingMetrics.BACKPRESSURE_STORE_LATENCY_EMA,
-                    ema,
-                    labelvalues=label,
-                )
-            stores_dropped, blocks_dropped = detector.policy.pop_stores_dropped()
-            if stores_dropped > 0:
-                self._stats.increase_counter(
-                    TieringOffloadingMetrics.BACKPRESSURE_STORES_DROPPED,
-                    stores_dropped,
-                    labelvalues=label,
-                )
-            if blocks_dropped > 0:
-                self._stats.increase_counter(
-                    TieringOffloadingMetrics.BACKPRESSURE_BLOCKS_DROPPED,
-                    blocks_dropped,
-                    labelvalues=label,
-                )
+        self._stats.increase_counter(name, value, labelvalues)
 
     def record_reservations(self, book: ReservationBook) -> None:
         for flow in TransferFlow:

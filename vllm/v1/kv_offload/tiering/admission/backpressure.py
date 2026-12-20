@@ -1,9 +1,42 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Store-latency backpressure for cascades.
+
+One detector per secondary tier measures that tier's write latency and decides
+whether another store may start. Admission policies own one `TierBackpressure`
+and consult it before admitting a cascade.
+"""
+
 from __future__ import annotations
 
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
+
+from vllm.logger import init_logger
+from vllm.v1.kv_offload.base import (
+    OffloadingCounterMetadata,
+    OffloadingGaugeMetadata,
+    OffloadingMetricMetadata,
+)
+from vllm.v1.kv_offload.tiering.admission.base import (
+    Admission,
+    Admit,
+    FlowId,
+    JobSample,
+    MetricSink,
+    Skip,
+    TierPolicyConfig,
+)
+from vllm.v1.kv_offload.tiering.base import TIER_LABEL
+from vllm.v1.kv_offload.tiering.reservation import TransferFlow
+
+logger = init_logger(__name__)
+
+# The tier-config key that configures this policy. Public: users set it per
+# tier or at the top level of kv_connector_extra_config.
+POLICY_CONFIG_KEY = "backpressure"
 
 
 class BackpressurePolicy(ABC):
@@ -448,3 +481,199 @@ class EMABackpressureDetector(BackpressureDetector):
             "store_latency_ema": self._ema,
             "consecutive_store_failures": self._consecutive_failures,
         }
+
+
+class BackpressureMetrics:
+    """Metric names of the backpressure detectors."""
+
+    STORE_LATENCY_EMA = "vllm:kv_offload_tiering_backpressure_store_latency_ema"
+    STORES_DROPPED = "vllm:kv_offload_tiering_backpressure_stores_dropped"
+    BLOCKS_DROPPED = "vllm:kv_offload_tiering_backpressure_blocks_dropped"
+
+
+def metric_definitions() -> dict[str, OffloadingMetricMetadata]:
+    return {
+        BackpressureMetrics.STORE_LATENCY_EMA: OffloadingGaugeMetadata(
+            documentation=(
+                "Exponential moving average of store latency "
+                "for back-pressure detection, in s/MiB."
+            ),
+            labelnames=(TIER_LABEL,),
+        ),
+        BackpressureMetrics.STORES_DROPPED: OffloadingCounterMetadata(
+            documentation=(
+                "Number of store operations dropped due to "
+                "back-pressure on a secondary tier."
+            ),
+            labelnames=(TIER_LABEL,),
+        ),
+        BackpressureMetrics.BLOCKS_DROPPED: OffloadingCounterMetadata(
+            documentation=(
+                "Number of blocks dropped due to back-pressure on a secondary tier."
+            ),
+            labelnames=(TIER_LABEL,),
+        ),
+    }
+
+
+def resolve_tier_configs(
+    extra_config: Mapping[str, Any], tier_configs: list[dict[str, Any]]
+) -> None:
+    """Resolve each tier's config, in place, from the two config layers.
+
+    A tier's own dict wins over the top-level default, field by field, so a
+    partial override inherits the missing fields. A tier with neither stays
+    unconfigured. Detector defaults are filled in when a detector is built.
+    """
+    defaults = extra_config.get(POLICY_CONFIG_KEY)
+    for tier_config in tier_configs:
+        override = tier_config.get(POLICY_CONFIG_KEY)
+        merged: dict[str, Any] = {}
+        for source in (defaults, override):
+            if source:
+                merged.update(source)
+        if merged or POLICY_CONFIG_KEY in tier_config:
+            tier_config[POLICY_CONFIG_KEY] = merged
+
+
+class TierBackpressure:
+    """Every secondary tier's store-latency backpressure, keyed by tier index.
+
+    A tier without a `backpressure` config admits every cascade.
+    """
+
+    def __init__(
+        self,
+        detectors: Mapping[int, BackpressureDetector] | None = None,
+        block_size_bytes: Mapping[int, int] | None = None,
+        names: Mapping[int, str] | None = None,
+    ) -> None:
+        self._detectors = dict(detectors or {})
+        self._block_size_bytes = dict(block_size_bytes or {})
+        # Log name of each tier.
+        self._names = dict(names or {})
+
+    @classmethod
+    def from_tiers(
+        cls, extra_config: Mapping[str, Any], tiers: Sequence[TierPolicyConfig]
+    ) -> TierBackpressure:
+        """Build the detector of every tier whose config enables one."""
+        detectors: dict[int, BackpressureDetector] = {}
+        block_size_bytes: dict[int, int] = {}
+        names: dict[int, str] = {}
+        for tier_idx, tier in enumerate(tiers):
+            resolved = tier.tier_config.get(POLICY_CONFIG_KEY)
+            if resolved is None:
+                continue
+            tier_type = tier.tier_config.get("type")
+            if not tier.tier_cls.supports_store_policy:
+                raise ValueError(
+                    f"Store admission is not supported for the {tier_type!r} "
+                    "secondary tier: the generic store-latency policy cannot "
+                    "fail fast in PD mode, and rendezvous time makes store "
+                    "latency an unreliable signal. Remove the "
+                    f"{POLICY_CONFIG_KEY!r} config from that tier."
+                )
+            detectors[tier_idx] = _create_detector(resolved, tier.tier_config)
+            block_size_bytes[tier_idx] = tier.block_size_bytes
+            names[tier_idx] = tier.name
+        return cls(detectors, block_size_bytes, names)
+
+    def admit(self, flow_id: FlowId, num_bytes: int) -> Admission:
+        detector = self._detectors.get(flow_id.tier)
+        if detector is None:
+            return Admit()
+        num_blocks = num_bytes // self._block_size_bytes[flow_id.tier]
+        return Admit() if detector.should_store(num_blocks) else Skip()
+
+    def on_job_finished(self, sample: JobSample) -> None:
+        detector = self._detectors.get(sample.flow_id.tier)
+        if detector is None:
+            return
+        assert sample.flow_id.flow is TransferFlow.CASCADE
+        was_under_pressure = detector.is_under_pressure()
+        if sample.success:
+            detector.update(sample.elapsed_s, sample.num_bytes)
+        else:
+            detector.on_store_failed()
+        if detector.is_under_pressure() != was_under_pressure:
+            logger.info(
+                "Tier %s back-pressure %s (stats=%s)",
+                self._names.get(sample.flow_id.tier, sample.flow_id.tier),
+                "activated" if detector.is_under_pressure() else "cleared",
+                detector.stats,
+            )
+
+    def reset(self) -> None:
+        for detector in self._detectors.values():
+            detector.reset()
+
+    def record_metrics(
+        self, sink: MetricSink, tier_label: Callable[[int], tuple[str, ...]]
+    ) -> None:
+        for tier_idx, detector in sorted(self._detectors.items()):
+            label = tier_label(tier_idx)
+            ema = detector.stats.get("store_latency_ema")
+            if ema is not None:
+                sink.set_gauge(BackpressureMetrics.STORE_LATENCY_EMA, ema, label)
+            stores_dropped, blocks_dropped = detector.policy.pop_stores_dropped()
+            if stores_dropped > 0:
+                sink.increase_counter(
+                    BackpressureMetrics.STORES_DROPPED, stores_dropped, label
+                )
+            if blocks_dropped > 0:
+                sink.increase_counter(
+                    BackpressureMetrics.BLOCKS_DROPPED, blocks_dropped, label
+                )
+
+
+_SUPPORTED_DETECTORS: dict[str, type[BackpressureDetector]] = {
+    "EMABackpressureDetector": EMABackpressureDetector,
+}
+_SUPPORTED_DROP_POLICIES: dict[str, type[BackpressurePolicy]] = {
+    "DropStorePolicy": DropStorePolicy,
+    "ThrottledDropPolicy": ThrottledDropPolicy,
+}
+
+
+def _create_detector(
+    bp_config: dict[str, Any], tier_config: dict[str, Any]
+) -> BackpressureDetector:
+    """Build the configured detector.
+
+    `backpressure_cls` names a detector from `_SUPPORTED_DETECTORS` and is
+    required; `policy_cls` optionally names a drop policy from
+    `_SUPPORTED_DROP_POLICIES`. Remaining keys are passed to the detector
+    constructor, with tier-type-aware defaults filling any key the config
+    leaves unset.
+    """
+    bp_config = dict(bp_config)
+    bp_cls_name = bp_config.pop("backpressure_cls", None)
+    if bp_cls_name is None:
+        raise ValueError(
+            "backpressure config must include 'backpressure_cls' "
+            "(e.g. 'EMABackpressureDetector')"
+        )
+    detector_cls = _SUPPORTED_DETECTORS.get(bp_cls_name)
+    if detector_cls is None:
+        raise ValueError(
+            f"Unknown backpressure detector {bp_cls_name!r}. "
+            f"Supported: {list(_SUPPORTED_DETECTORS)}."
+        )
+    policy_cls_name = bp_config.pop("policy_cls", None)
+    policy = None
+    if policy_cls_name is not None:
+        policy_cls = _SUPPORTED_DROP_POLICIES.get(policy_cls_name)
+        if policy_cls is None:
+            raise ValueError(
+                f"Unknown drop policy {policy_cls_name!r}. "
+                f"Supported: {list(_SUPPORTED_DROP_POLICIES)}."
+            )
+        policy = policy_cls()
+    defaults = detector_cls.default_config(
+        tier_config.get("type"), locality=tier_config.get("locality")
+    )
+    if defaults:
+        for k, v in defaults.items():
+            bp_config.setdefault(k, v)
+    return detector_cls(policy=policy, **bp_config)

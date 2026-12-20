@@ -12,6 +12,10 @@ class TransferFlow(Enum):
     PROMOTE = "promote"
     # Primary tier into the GPU, consumed by compute.
     LOAD = "load"
+    # GPU into the primary tier, kept for a possible future hit.
+    STORE = "store"
+    # Primary tier into a secondary tier, staged for a future hit or a peer.
+    CASCADE = "cascade"
 
 
 class ReservationBook:

@@ -23,7 +23,6 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.file_mapper import FileMapper
-from vllm.v1.kv_offload.tiering.backpressure import BackpressureDetector
 from vllm.v1.kv_offload.tiering.base import (
     JobId,
     JobResult,
@@ -156,7 +155,6 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
         io_threads: int = 4,
         enable_kv_events: bool = False,
         locality: str | None = None,
-        backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
         client: str = "nixl-obj",
     ):
@@ -172,7 +170,6 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             cache events are enabled globally (kv_events_config).
         locality: Whether this tier's storage is LOCAL or REMOTE relative
             to the publishing vLLM instance.
-        backpressure_detector: Optional backpressure detector.
         access_mode: `read` serves loads but never writes blocks, `write`
             writes blocks but never serves loads, and `readwrite` (default)
             does both.
@@ -184,7 +181,6 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
             offloading_spec,
             parent_ctx,
             tier_type,
-            backpressure_detector,
             access_mode=access_mode,
         )
         self.locality = Locality(locality) if locality is not None else None

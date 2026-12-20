@@ -331,6 +331,8 @@ def test_tiering_metrics_tracker_reports_reserved_bytes_per_flow():
     book.reserve("r", TransferFlow.PROMOTE, 32)
     book.reserve("r", TransferFlow.LOAD, 16)
     book.reserve("s", TransferFlow.PROMOTE, 48)
+    book.reserve("s", TransferFlow.STORE, 24)
+    book.reserve("t", TransferFlow.CASCADE, 40)
     tracker.record_reservations(book)
 
     stats = tracker.take_stats()
@@ -339,6 +341,8 @@ def test_tiering_metrics_tracker_reports_reserved_bytes_per_flow():
     values = stats.data["data"]
     assert values[TieringOffloadingMetrics.RESERVED_BYTES][("promote",)] == 80
     assert values[TieringOffloadingMetrics.RESERVED_BYTES][("load",)] == 16
+    assert values[TieringOffloadingMetrics.RESERVED_BYTES][("store",)] == 24
+    assert values[TieringOffloadingMetrics.RESERVED_BYTES][("cascade",)] == 40
 
 
 def test_tiering_metrics_tracker_records_promotion_latency_histogram(monkeypatch):

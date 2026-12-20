@@ -86,6 +86,16 @@ class TierPolicyConfig:
     name: str
 
 
+@dataclass(frozen=True, slots=True)
+class JobSample:
+    """A transfer job that ended, as the policy observes it."""
+
+    flow_id: FlowId
+    num_bytes: int
+    elapsed_s: float
+    success: bool
+
+
 class TransferAdmissionPolicy(ABC):
     """Decides which transfers are admitted.
 
@@ -132,7 +142,15 @@ class TransferAdmissionPolicy(ABC):
         self, candidate: TransferCandidate, book: ReservationBook
     ) -> Admission: ...
 
-    def record_metrics(  # unref: ignore[unused-method]
+    def on_job_finished(self, sample: JobSample) -> None:
+        """Observe a transfer job that ended."""
+        return
+
+    def reset(self) -> None:
+        """Drop measurements, e.g. when the primary cache is reset."""
+        return
+
+    def record_metrics(
         self, sink: MetricSink, tier_label: Callable[[int], tuple[str, ...]]
     ) -> None:
         """Report this policy's observations through `sink`.

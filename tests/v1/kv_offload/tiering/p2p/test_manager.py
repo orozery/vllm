@@ -37,6 +37,10 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.cpu.common import CPUOffloadingMetrics
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+from vllm.v1.kv_offload.tiering.admission.base import TierPolicyConfig
+from vllm.v1.kv_offload.tiering.admission.factory import (
+    TransferAdmissionPolicyFactory,
+)
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentContext,
@@ -162,8 +166,8 @@ def _make_manager(lock: threading.Lock | None = None) -> P2PSecondaryTierManager
     """Create a manager with stubbed __init__."""
     mgr = P2PSecondaryTierManager.__new__(P2PSecondaryTierManager)
     mgr.tier_type = "p2p"
+    mgr._block_size_bytes = 16
     mgr.manager_lock = lock or threading.Lock()
-    mgr._bp_detector = None
     mgr._local_id = "127.0.0.1:7777"
     mgr._hash_seed = "0"
     mgr._finished_jobs = []
@@ -287,27 +291,41 @@ class TestBackpressureRejected:
         )
 
     def test_explicit_backpressure_detector_rejected(self, monkeypatch):
-        """An explicitly configured detector must fail fast for P2P.
+        """A configured detector must fail fast for P2P.
 
         The generic store-latency detector cannot fail fast in PD mode and
         rendezvous time makes store latency an unreliable pressure signal,
-        so P2P rejects it rather than degrading silently.
+        so the builder rejects one rather than degrading silently.
         """
         self._patch_transports(monkeypatch)
-        with pytest.raises(ValueError, match="not supported for the P2P"):
-            P2PSecondaryTierManager(
-                offloading_spec=_init_offloading_spec(),
-                parent_ctx=_parent_ctx(memoryview(bytearray(16))),
-                backpressure_detector=object(),
+        with pytest.raises(ValueError, match="not supported for the"):
+            TransferAdmissionPolicyFactory.create_policy(
+                {},
+                [
+                    TierPolicyConfig(
+                        {
+                            "type": "p2p",
+                            "backpressure": {
+                                "backpressure_cls": "EMABackpressureDetector"
+                            },
+                        },
+                        P2PSecondaryTierManager,
+                        16,
+                        "p2p",
+                    )
+                ],
             )
 
     def test_no_detector_constructs_normally(self, monkeypatch):
         self._patch_transports(monkeypatch)
-        mgr = P2PSecondaryTierManager(
+        P2PSecondaryTierManager(
             offloading_spec=_init_offloading_spec(),
             parent_ctx=_parent_ctx(memoryview(bytearray(16))),
         )
-        assert mgr.bp_detector is None
+        policy = TransferAdmissionPolicyFactory.create_policy(
+            {}, [TierPolicyConfig({"type": "p2p"}, P2PSecondaryTierManager, 16, "p2p")]
+        )
+        assert policy is None
 
 
 # ---------------------------------------------------------------------------

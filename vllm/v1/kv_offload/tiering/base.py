@@ -24,9 +24,6 @@ from vllm.v1.kv_offload.base import (
     ScheduleEndContext,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
-from vllm.v1.kv_offload.tiering.backpressure import (
-    BackpressureDetector,
-)
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 if TYPE_CHECKING:
@@ -73,11 +70,6 @@ class TieringOffloadingMetrics:
     )
     ACTIVE_PROMOTION_JOBS = "vllm:kv_offload_tiering_active_promotion_jobs"
     ACTIVE_CASCADE_JOBS = "vllm:kv_offload_tiering_active_cascade_jobs"
-    BACKPRESSURE_STORE_LATENCY_EMA = (
-        "vllm:kv_offload_tiering_backpressure_store_latency_ema"
-    )
-    BACKPRESSURE_STORES_DROPPED = "vllm:kv_offload_tiering_backpressure_stores_dropped"
-    BACKPRESSURE_BLOCKS_DROPPED = "vllm:kv_offload_tiering_backpressure_blocks_dropped"
     PROMOTION_LATENCY = "vllm:kv_offload_tiering_promotion_latency_seconds"
     RESERVED_BYTES = "vllm:kv_offload_tiering_reserved_bytes"
     DEFERRED_RELEASE_CHUNKS = "vllm:kv_offload_tiering_deferred_release_chunks"
@@ -329,12 +321,15 @@ class SecondaryTierManager(ABC):
     # readwrite instead of raising; __init__ overrides it from config.
     access_mode: OffloadAccessMode = OffloadAccessMode.READWRITE
 
+    # Whether a store admission policy may govern this tier's cascades. A
+    # tier that cannot fail fast turns its cascades down at admission.
+    supports_store_policy: ClassVar[bool] = True
+
     def __init__(
         self,
         offloading_spec: "OffloadingSpec",
         parent_ctx: "ParentContext",
         tier_type: str,
-        backpressure_detector: BackpressureDetector | None = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
     ) -> None:
         """Args:
@@ -342,7 +337,6 @@ class SecondaryTierManager(ABC):
         parent_ctx: Handles into the composing TieringOffloadingManager.
         tier_type: Tier type identifier, set by SecondaryTierFactory
             from the registered tier type.
-        backpressure_detector: Optional `BackpressureDetector`.
         access_mode: Direction(s) in which this tier may transfer data. The
             tiering manager skips stores to a tier whose access_mode cannot
             write, and lookups of a tier whose access_mode cannot read.
@@ -356,7 +350,6 @@ class SecondaryTierManager(ABC):
         self._block_size_bytes: int = self._primary_kv_view.strides[0]
         self.tier_type = tier_type
         self.locality: Locality | None = None
-        self._bp_detector = backpressure_detector
         self.access_mode: OffloadAccessMode = OffloadAccessMode.from_config(access_mode)
         # Held while calling back into the manager, e.g. when a tier worker
         # thread materializes a promotion's deferred CPU allocation.
@@ -365,10 +358,6 @@ class SecondaryTierManager(ABC):
     @property
     def block_size_bytes(self) -> int:
         return self._block_size_bytes
-
-    @property
-    def bp_detector(self) -> BackpressureDetector | None:
-        return self._bp_detector
 
     @abstractmethod
     def lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupResult:

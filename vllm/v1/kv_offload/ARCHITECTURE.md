@@ -44,7 +44,7 @@ Native offload core
 | `ReservationBook` | Bytes each request holds in each transfer flow. | Policy, request lifecycle, I/O. |
 | `TransferAdmissionPolicy` | Whether a transfer flow may start, from the candidate and the book. | Moving bytes, request lifecycle, tier internals. |
 | `RetentionLeases` | Per-request lease lifetime and expiry. | Bytes or I/O. |
-| `TieringOffloadingManager` | Composition: lookup cascade, promotion/cascade, transfer reservations and admission policy, backpressure, tier poll. | Copying bytes; concrete primary-tier internals. |
+| `TieringOffloadingManager` | Composition: lookup cascade, promotion/cascade, transfer reservations and admission policies, tier poll. | Copying bytes; concrete primary-tier internals. |
 | `ParentManager` / `SecondaryTierManager` | One tier's I/O and key translation; the only upward channel from a tier. | Direct GPU memory, holding a lock across a process boundary, heavy scheduler-thread work. |
 | `AsyncLookupManager` | Per-tier background existence probes. | Primary tier or scheduler state. |
 | Store triggers (`on_compute`, `on_handoff`, `on_preemption`) | When finished/prompt/preempted chunks become store jobs. | Other triggers, transfer backends. |

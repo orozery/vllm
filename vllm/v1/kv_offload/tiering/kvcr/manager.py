@@ -85,7 +85,6 @@ from vllm.v1.kv_offload.tiering.base import (
 
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.base import OffloadingSpec
-    from vllm.v1.kv_offload.tiering.backpressure import BackpressureDetector
 
 
 _REQUIRED_ROUTER_CAPABILITIES = ROUTER_HINT_CAPABILITIES
@@ -320,14 +319,12 @@ class KVCRSecondaryTierManager(SecondaryTierManager):
         g3: dict[str, Any] | None = None,
         local_dram_backend: str = "UCX",
         remote_fw_dram_backend: str = "UCX",
-        backpressure_detector: "BackpressureDetector | None" = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
     ) -> None:
         super().__init__(
             offloading_spec,
             parent_ctx,
             tier_type,
-            backpressure_detector,
             access_mode=access_mode,
         )
         primary_kv_view = parent_ctx.kv_view

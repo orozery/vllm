@@ -53,14 +53,16 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.tiering.admission.backpressure import TierBackpressure
 from vllm.v1.kv_offload.tiering.admission.base import (
     Admit,
     FlowId,
+    JobSample,
     TransferAdmissionPolicy,
     TransferCandidate,
     TransferPart,
 )
-from vllm.v1.kv_offload.tiering.admission.unbounded import UnboundedAdmissionPolicy
+from vllm.v1.kv_offload.tiering.admission.static import StaticAdmissionPolicy
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
     ClaimResult,
@@ -495,8 +497,8 @@ class TieringOffloadingManager(OffloadingManager):
                 state. The manager calls it at its poll safe points when a
                 tier signals, through its parent handle, that an async lookup
                 has resolved.
-            admission_policy: The promotion admission policy. Defaults to
-                admitting every promotion.
+            admission_policy: The transfer admission policy, shared by every
+                flow and tier. Defaults to admitting every transfer.
 
         """
         # Guards this manager and every tier it composes, the primary tier
@@ -542,7 +544,7 @@ class TieringOffloadingManager(OffloadingManager):
         # everything until a window is set.
         self._book = ReservationBook()
         self._admission_policy: TransferAdmissionPolicy = (
-            admission_policy or UnboundedAdmissionPolicy()
+            admission_policy or StaticAdmissionPolicy(TierBackpressure())
         )
 
         # Pending promotion requests accumulated during lookup() calls; flushed
@@ -764,6 +766,12 @@ class TieringOffloadingManager(OffloadingManager):
         if transfer_job.is_promotion:
             state = self._req_state[transfer_job.req_context.req_id]
             state.promotion_job_ids.add(transfer_job.job_id)
+        else:
+            self._book.reserve(
+                transfer_job.req_context.req_id,
+                TransferFlow.CASCADE,
+                len(transfer_job.requested_keys) * self._chunk_size_bytes,
+            )
         self._metrics.on_job_registered(job_metadata)
 
     def _pop_job(self, job_id: JobId) -> JobMetadata | None:
@@ -920,7 +928,26 @@ class TieringOffloadingManager(OffloadingManager):
                     self.primary_tier.complete_read(
                         transfer_job.keys, transfer_job.req_context
                     )
-                    self._update_backpressure(tier, job_metadata, completed_job)
+                    self._book.release(
+                        transfer_job.req_context.req_id,
+                        TransferFlow.CASCADE,
+                        len(transfer_job.requested_keys) * self._chunk_size_bytes,
+                    )
+                    finished_at = completed_job.finished_at
+                    if finished_at is None:
+                        finished_at = time.monotonic()
+                    self._admission_policy.on_job_finished(
+                        JobSample(
+                            flow_id=FlowId(TransferFlow.CASCADE, i),
+                            num_bytes=(
+                                completed_job.transfer_bytes
+                                if completed_job.transfer_bytes is not None
+                                else len(transfer_job.keys) * self._chunk_size_bytes
+                            ),
+                            elapsed_s=finished_at - transfer_job.submit_time,
+                            success=completed_job.success,
+                        )
+                    )
             if self._deferred_releases:
                 self._complete_deferred_releases(i)
 
@@ -939,50 +966,24 @@ class TieringOffloadingManager(OffloadingManager):
             )
 
     def _should_store_to_tier(
-        self, tier: SecondaryTierManager, num_blocks: int
+        self, req_context: ReqContext, tier_idx: int, num_blocks: int
     ) -> bool:
+        tier = self.secondary_tiers[tier_idx]
         # A read-only tier never accepts stores; skipping the job here (rather
         # than in the tier) avoids pinning primary chunks for a job that would
         # never complete.
         if not tier.access_mode.can_write:
             return False
-        detector = tier.bp_detector
-        if detector is None:
-            return True
-        return detector.should_store(num_blocks)
-
-    def _update_backpressure(
-        self,
-        tier: SecondaryTierManager,
-        job_metadata: JobMetadata,
-        completed_job: JobResult,
-    ) -> None:
-        detector = tier.bp_detector
-        if detector is None:
-            return
-        was_under_pressure = detector.is_under_pressure()
-        if completed_job.success:
-            tj = job_metadata.transfer_job
-            num_bytes = (
-                completed_job.transfer_bytes
-                if completed_job.transfer_bytes is not None
-                else len(tj.keys) * tier.block_size_bytes
-            )
-            finished_at = completed_job.finished_at
-            if finished_at is None:
-                finished_at = time.monotonic()
-            detector.update(finished_at - tj.submit_time, num_bytes)
-        else:
-            detector.on_store_failed()
-        if detector.is_under_pressure() != was_under_pressure:
-            tier_idx = self._tier_index[tier]
-            logger.info(
-                "Tier #%d (%s) back-pressure %s (stats=%s)",
-                tier_idx,
-                tier.tier_type,
-                "activated" if detector.is_under_pressure() else "cleared",
-                detector.stats,
-            )
+        candidate = TransferCandidate(
+            req_id=req_context.req_id,
+            parts=(
+                TransferPart(
+                    FlowId(TransferFlow.CASCADE, tier_idx),
+                    num_blocks * tier.block_size_bytes,
+                ),
+            ),
+        )
+        return isinstance(self._admission_policy.admit(candidate, self._book), Admit)
 
     @override
     def lookup(
@@ -1669,6 +1670,11 @@ class TieringOffloadingManager(OffloadingManager):
 
         if primary_result.keys_to_store:
             state.pending_primary_stores += 1
+            self._book.reserve(
+                req_context.req_id,
+                TransferFlow.STORE,
+                len(primary_result.keys_to_store) * self._chunk_size_bytes,
+            )
 
         # Step 3: For request-level tiers, cascade chunks already in primary
         request_level_tiers = state.request_level_tiers
@@ -1721,7 +1727,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         for tier_idx in request_level_tiers:
             tier = self.secondary_tiers[tier_idx]
-            if not self._should_store_to_tier(tier, len(ready_keys)):
+            if not self._should_store_to_tier(req_context, tier_idx, len(ready_keys)):
                 continue
             claim = self._claim(ready_keys, req_context, tier_idx, promote=False)
             assert not claim.pending_keys and not claim.missing_keys
@@ -1778,6 +1784,9 @@ class TieringOffloadingManager(OffloadingManager):
         dropped_keys = self.primary_tier.complete_store(
             keys, req_context, trigger=trigger, success=success
         )
+        self._book.release(
+            req_id, TransferFlow.STORE, len(keys) * self._chunk_size_bytes
+        )
         if success:
             self._pin_for_plans(keys)
 
@@ -1791,7 +1800,7 @@ class TieringOffloadingManager(OffloadingManager):
             for tier_idx, tier in enumerate(self.secondary_tiers):
                 if skip_tiers is not None and tier_idx in skip_tiers:
                     continue
-                if not self._should_store_to_tier(tier, len(keys)):
+                if not self._should_store_to_tier(req_context, tier_idx, len(keys)):
                     continue
                 claim = self._claim(keys, req_context, tier_idx, promote=False)
                 assert not claim.pending_keys and not claim.missing_keys
@@ -1810,6 +1819,9 @@ class TieringOffloadingManager(OffloadingManager):
         """Hold the primary chunks: a late write may still reach them."""
         self.primary_tier.quarantine_store(keys)
         req_id = req_context.req_id
+        self._book.release(
+            req_id, TransferFlow.STORE, len(keys) * self._chunk_size_bytes
+        )
         state = self._get_req_state(req_context)
         assert state.pending_primary_stores > 0
         state.pending_primary_stores -= 1
@@ -2162,9 +2174,10 @@ class TieringOffloadingManager(OffloadingManager):
         # reset below invalidates; their submit_load() has not yet been
         # called so no tier I/O is touching that memory.
         self._pending_load_submissions.clear()
-        assert self._book.total_bytes(TransferFlow.PROMOTE) == 0, (
-            "promotion reservations survived drain + pending-submission removal"
-        )
+        for flow in (TransferFlow.PROMOTE, TransferFlow.CASCADE):
+            assert self._book.total_bytes(flow) == 0, (
+                f"{flow.value} reservations survived drain"
+            )
         # A load in flight at the reset never reports completion, so the book
         # cannot pair its release.
         self._book.clear()
@@ -2194,9 +2207,7 @@ class TieringOffloadingManager(OffloadingManager):
             del self._req_state[req_id]
         self._processed_jobs_this_step = False
 
-        for tier in self.secondary_tiers:
-            if tier.bp_detector is not None:
-                tier.bp_detector.reset()
+        self._admission_policy.reset()
         self._promotions_held = bool(self.secondary_tiers)
 
     @override
@@ -2209,7 +2220,7 @@ class TieringOffloadingManager(OffloadingManager):
         if stats is not None and stats.is_empty():
             stats = None
 
-        self._metrics.record_backpressure(self.secondary_tiers)
+        self._admission_policy.record_metrics(self._metrics, self._metrics.tier_label)
         self._metrics.record_reservations(self._book)
         metrics_stats = self._metrics.take_stats()
         if metrics_stats is not None:

@@ -35,7 +35,6 @@ logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.base import OffloadingSpec
-    from vllm.v1.kv_offload.tiering.backpressure import BackpressureDetector
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +65,6 @@ class ExampleSecondaryTierManager(SecondaryTierManager):
         parent_ctx: "ParentContext",
         tier_type: str,
         custom_param: int = 0,
-        backpressure_detector: "BackpressureDetector | None" = None,
         access_mode: OffloadAccessMode | str = OffloadAccessMode.READWRITE,
     ):
         """Initialize the example secondary tier.
@@ -76,7 +74,6 @@ class ExampleSecondaryTierManager(SecondaryTierManager):
             parent_ctx: Handles into the composing tiering manager.
             tier_type: Name identifying this tier type.
             custom_param: Dummy parameter demonstrating custom args.
-            backpressure_detector: Optional backpressure detector.
             access_mode: Direction(s) in which this tier may transfer data;
                 the tiering manager skips lookups and stores it cannot serve.
 
@@ -85,7 +82,6 @@ class ExampleSecondaryTierManager(SecondaryTierManager):
             offloading_spec=offloading_spec,
             parent_ctx=parent_ctx,
             tier_type=tier_type,
-            backpressure_detector=backpressure_detector,
             access_mode=access_mode,
         )
 

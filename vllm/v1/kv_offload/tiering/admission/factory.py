@@ -103,7 +103,7 @@ class TransferAdmissionPolicyFactory:
         return None
 
     @classmethod
-    def resolve_tier_configs(  # unref: ignore[unused-method]
+    def resolve_tier_configs(
         cls, extra_config: Mapping[str, Any], tier_configs: list[dict[str, Any]]
     ) -> None:
         """Let each policy that a tier config selects resolve it in place."""
@@ -132,7 +132,7 @@ class TransferAdmissionPolicyFactory:
 
 
 TransferAdmissionPolicyFactory.register_policy(
-    "unbounded",
-    "vllm.v1.kv_offload.tiering.admission.unbounded",
-    "UnboundedAdmissionPolicy",
+    "static",
+    "vllm.v1.kv_offload.tiering.admission.static",
+    "StaticAdmissionPolicy",
 )

@@ -67,7 +67,12 @@ from vllm.v1.kv_offload.cpu.common import (
     CPUOffloadingMetrics,
 )
 from vllm.v1.kv_offload.tiering import spec as tiering_spec_module
-from vllm.v1.kv_offload.tiering.backpressure import EMABackpressureDetector
+from vllm.v1.kv_offload.tiering.admission.backpressure import (
+    BackpressureMetrics,
+    EMABackpressureDetector,
+    TierBackpressure,
+)
+from vllm.v1.kv_offload.tiering.admission.static import StaticAdmissionPolicy
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentContext,
@@ -516,6 +521,12 @@ def test_tiering_spec_collects_secondary_metric_definitions(monkeypatch):
     ):
         assert isinstance(metrics[metric_name], OffloadingGaugeMetadata)
         assert metrics[metric_name].labelnames == ("tier",)
+
+    # Policy metrics are registered by the policy that emits them.
+    assert metrics[BackpressureMetrics.STORE_LATENCY_EMA].labelnames == ("tier",)
+    assert isinstance(
+        metrics[BackpressureMetrics.STORES_DROPPED], OffloadingCounterMetadata
+    )
 
 
 def test_tiering_manager_aggregates_secondary_stats(manager_lock):
@@ -1031,6 +1042,58 @@ class TestTieringOffloadingManager:
 
         self.manager.reset_cache()
         assert self.manager._book.total_bytes(TransferFlow.LOAD) == 0
+
+    def test_store_reservation_spans_prepare_to_complete(self, manager_setup):
+        """The store flow holds the GPU→CPU bytes until the store completes."""
+        keys = to_keys([0, 1])
+        self._start_request()
+        result = self.manager.prepare_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        assert result is not None
+        chunk_size = self.manager._chunk_size_bytes
+        assert self.manager._book.total_bytes(TransferFlow.STORE) == 2 * chunk_size
+
+        self.manager.complete_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        assert self.manager._book.total_bytes(TransferFlow.STORE) == 0
+
+    def test_fatal_store_releases_its_reservation(self, manager_setup):
+        keys = to_keys([0])
+        self._start_request()
+        assert (
+            self.manager.prepare_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+            is not None
+        )
+
+        self.manager.on_step_end(
+            StepEndContext(
+                [
+                    CompletedTransfer(
+                        keys, _CTX, trigger=StoreTrigger.ON_COMPUTE, fatal=True
+                    )
+                ]
+            )
+        )
+        assert self.manager._book.total_bytes(TransferFlow.STORE) == 0
+
+    def test_cascade_reservation_spans_job_lifetime(self, manager_setup):
+        """Each cascade job holds its primary-read bytes until it completes."""
+        keys = to_keys([0, 1])
+        self._start_request()
+        assert (
+            self.manager.prepare_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+            is not None
+        )
+        self.manager.complete_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+
+        chunk_size = self.manager._chunk_size_bytes
+        # Both example tiers get one job of two chunks each.
+        assert self.manager._book.total_bytes(TransferFlow.CASCADE) == 4 * chunk_size
+
+        # complete_store already polled this step, so the first end-of-step
+        # does not reap the jobs it just submitted.
+        self._simulate_on_schedule_end()
+        assert self.manager._book.total_bytes(TransferFlow.CASCADE) == 4 * chunk_size
+        self._simulate_on_schedule_end()
+        assert self.manager._book.total_bytes(TransferFlow.CASCADE) == 0
 
     def test_take_events_aggregates_tier_owned_events(self, manager_setup, monkeypatch):
         primary_event = OffloadingEvent(to_keys([1]), Medium.CPU, removed=False)
@@ -3870,10 +3933,14 @@ def test_cascade_store_feeds_backpressure_only_written_bytes(
         parent_ctx=_parent_ctx(primary.get_kv_memoryview(), manager_lock),
         tier_type="fs",
         root_dir=str(tmp_path),
-        backpressure_detector=detector,
     )
     manager = TieringOffloadingManager(
-        lock=manager_lock, primary_tier=primary, secondary_tiers=[tier]
+        lock=manager_lock,
+        primary_tier=primary,
+        secondary_tiers=[tier],
+        admission_policy=StaticAdmissionPolicy(
+            TierBackpressure({0: detector}, {0: tier.block_size_bytes}, {0: "fs"})
+        ),
     )
     block_size = tier._block_size
 

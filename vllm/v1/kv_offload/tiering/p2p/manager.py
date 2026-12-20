@@ -247,6 +247,9 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
 
     cache_hit_source: ClassVar[CacheHitSource] = CacheHitSource.P2P
     tolerates_off_thread_polling: ClassVar[bool] = True
+    # A store-latency policy cannot fail fast in PD mode, and rendezvous time
+    # makes store latency an unreliable signal.
+    supports_store_policy: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -323,20 +326,6 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 number, or anything convertible to one.
 
         """
-        backpressure_detector = kwargs.pop("backpressure_detector", None)
-        if backpressure_detector is not None:
-            # The generic (store-latency) detector is unreliable for P2P: in
-            # PD mode dropping a store can leave the decoder waiting until the
-            # load timeout instead of failing fast, and rendezvous time makes
-            # store latency a poor pressure signal. Reject it until a
-            # P2P-specific fail-fast path exists.
-            raise ValueError(
-                "Backpressure is not supported for the P2P secondary tier. "
-                "The generic store-latency detector cannot fail fast in PD "
-                "mode and rendezvous time makes store latency an unreliable "
-                "pressure signal. Remove the 'backpressure' config from the "
-                "p2p tier."
-            )
         super().__init__(
             offloading_spec,
             parent_ctx,

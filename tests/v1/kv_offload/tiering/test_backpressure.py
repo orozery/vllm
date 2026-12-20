@@ -24,18 +24,20 @@ from vllm.v1.kv_offload.base import (
     StoreTrigger,
     make_offload_key,
 )
-from vllm.v1.kv_offload.tiering.backpressure import (
+from vllm.v1.kv_offload.tiering.admission.backpressure import (
+    BackpressureMetrics,
     DropAccountingPolicy,
     DropStorePolicy,
     EMABackpressureDetector,
     ThrottledDropPolicy,
+    TierBackpressure,
 )
+from vllm.v1.kv_offload.tiering.admission.static import StaticAdmissionPolicy
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentContext,
     SecondaryTierManager,
     SecondaryTierRequestContext,
-    TieringOffloadingMetrics,
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.manager import (
@@ -69,11 +71,10 @@ def to_keys(int_ids: Iterable[int]) -> list[OffloadKey]:
     return [make_offload_key(str(i).encode(), 0) for i in int_ids]
 
 
-def _ema_detector(tier: SecondaryTierManager) -> EMABackpressureDetector:
-    """Return the tier's detector, which TestBackpressure sets to an EMA one."""
-    bp = tier.bp_detector
-    assert isinstance(bp, EMABackpressureDetector)
-    return bp
+def _ema_detector(detector) -> EMABackpressureDetector:
+    """Return the test's detector, which TestBackpressure always makes an EMA."""
+    assert isinstance(detector, EMABackpressureDetector)
+    return detector
 
 
 class DelayedSecondaryTierManager(SecondaryTierManager):
@@ -85,15 +86,8 @@ class DelayedSecondaryTierManager(SecondaryTierManager):
     submit_time on the JobMetadata before triggering the completion poll.
     """
 
-    def __init__(
-        self, offloading_spec, parent_ctx, tier_type, backpressure_detector=None
-    ):
-        super().__init__(
-            offloading_spec,
-            parent_ctx,
-            tier_type,
-            backpressure_detector=backpressure_detector,
-        )
+    def __init__(self, offloading_spec, parent_ctx, tier_type):
+        super().__init__(offloading_spec, parent_ctx, tier_type)
         self.blocks: dict[OffloadKey, bool] = {}
         self._held_jobs: list[JobResult] = []
         self._released_jobs: list[JobResult] = []
@@ -268,20 +262,25 @@ class TestBackpressure:
             num_chunks=20, mmap_region=mock_region
         )
         mock_view = mock_region.create_kv_memoryview()
+        self.detector = EMABackpressureDetector(
+            high_water_s=_BP_HIGH_WATER_S,
+            low_water_s=_BP_LOW_WATER_S,
+            failure_threshold=_BP_FAILURE_THRESHOLD,
+        )
         self.tier = DelayedSecondaryTierManager(
             offloading_spec=_MOCK_OFFLOADING_SPEC,
             parent_ctx=_parent_ctx(mock_view, manager_lock),
             tier_type="delayed",
-            backpressure_detector=EMABackpressureDetector(
-                high_water_s=_BP_HIGH_WATER_S,
-                low_water_s=_BP_LOW_WATER_S,
-                failure_threshold=_BP_FAILURE_THRESHOLD,
-            ),
         )
         self.manager = TieringOffloadingManager(
             lock=manager_lock,
             primary_tier=self.primary,
             secondary_tiers=[self.tier],
+            admission_policy=StaticAdmissionPolicy(
+                TierBackpressure(
+                    {0: self.detector}, {0: self.tier.block_size_bytes}, {0: "test"}
+                )
+            ),
         )
 
     def _start_request(self, ctx=_CTX):
@@ -314,7 +313,7 @@ class TestBackpressure:
 
     def test_throttled_stores_update_metrics_and_release_pins(self, setup):
         """Eight stores at a 75% drop rate yield two submissions and six drops."""
-        bp = self.tier.bp_detector
+        bp = self.detector
         assert isinstance(bp, EMABackpressureDetector)
         bp._decay_half_life_s = 0.0
         bp._cooldown_s = 0.0
@@ -338,8 +337,8 @@ class TestBackpressure:
         stats = self.manager.get_stats()
         assert stats is not None
         reduced = stats.reduce()
-        stores_key = TieringOffloadingMetrics.BACKPRESSURE_STORES_DROPPED
-        blocks_key = TieringOffloadingMetrics.BACKPRESSURE_BLOCKS_DROPPED
+        stores_key = BackpressureMetrics.STORES_DROPPED
+        blocks_key = BackpressureMetrics.BLOCKS_DROPPED
         assert reduced[f"{stores_key}:('1:delayed',)"] == 6
         assert reduced[f"{blocks_key}:('1:delayed',)"] == 12
 
@@ -350,7 +349,7 @@ class TestBackpressure:
         assert all(self.primary._policy.get(key).ref_cnt == 0 for key in all_keys)  # type: ignore[union-attr]
 
     def test_ema_updates_on_store_completion(self, setup):
-        bp = _ema_detector(self.tier)
+        bp = _ema_detector(self.detector)
         fast_latency = 0.01
         # EMA is in s/MiB; with 16-byte blocks, scale = MiB / block_bytes.
         scale = EMABackpressureDetector._MIB / self.tier.block_size_bytes
@@ -385,7 +384,7 @@ class TestBackpressure:
         assert bp.store_latency_ema == pytest.approx(expected, rel=0.1)
 
     def test_pressure_activates_above_high_water(self, setup):
-        bp = _ema_detector(self.tier)
+        bp = _ema_detector(self.detector)
 
         # Warm up the detector with fast completions first.
         for i in range(_BP_WARMUP):
@@ -413,7 +412,7 @@ class TestBackpressure:
     ):
         """Latency is measured to when the tier finished the store, so a fast
         store collected late (e.g. one engine step later) is not pressure."""
-        bp = _ema_detector(self.tier)
+        bp = _ema_detector(self.detector)
         for i in range(_BP_WARMUP):
             self._store_blocks(to_keys([200 + i]))
             self._backdate_held_jobs(0.001)
@@ -432,7 +431,7 @@ class TestBackpressure:
         assert bp.is_under_pressure() is pressured
 
     def test_pressure_clears_below_low_water(self, setup):
-        bp = _ema_detector(self.tier)
+        bp = _ema_detector(self.detector)
         bp.store_latency_ema = _BP_HIGH_WATER_S * 2
         bp._under_pressure = True
         bp._completions = _BP_WARMUP
@@ -459,7 +458,7 @@ class TestBackpressure:
         assert bp.is_under_pressure() is False
 
     def test_hysteresis_prevents_oscillation(self, setup):
-        bp = _ema_detector(self.tier)
+        bp = _ema_detector(self.detector)
         bp._completions = _BP_WARMUP
         block_bytes = self.tier.block_size_bytes
 
@@ -498,7 +497,7 @@ class TestBackpressure:
         assert bp.is_under_pressure() is True
 
     def test_stores_skipped_under_pressure(self, setup):
-        bp = _ema_detector(self.tier)
+        bp = _ema_detector(self.detector)
         bp._under_pressure = True
         bp.store_latency_ema = _BP_HIGH_WATER_S * 4
         initial_blocks = self.tier.get_num_blocks()
@@ -512,7 +511,7 @@ class TestBackpressure:
         assert self.tier.get_num_blocks() == initial_blocks
 
     def test_stores_resume_after_pressure_clears(self, setup):
-        bp = _ema_detector(self.tier)
+        bp = _ema_detector(self.detector)
 
         # Start under pressure — stores skipped.
         bp._under_pressure = True
@@ -528,7 +527,7 @@ class TestBackpressure:
         assert all(k in self.tier.blocks for k in keys2)
 
     def test_dropped_store_count_tracked(self, setup):
-        bp = _ema_detector(self.tier)
+        bp = _ema_detector(self.detector)
         bp._under_pressure = True
         bp.store_latency_ema = _BP_HIGH_WATER_S * 4
         policy = bp.policy
@@ -545,7 +544,7 @@ class TestBackpressure:
         assert policy._blocks_dropped == 3
 
     def test_metrics_reported_via_get_stats(self, setup):
-        bp = _ema_detector(self.tier)
+        bp = _ema_detector(self.detector)
         bp._under_pressure = True
         bp.store_latency_ema = 2.5
         policy = bp.policy
@@ -557,9 +556,9 @@ class TestBackpressure:
         assert stats is not None
         reduced = stats.reduce()
 
-        ema_key = TieringOffloadingMetrics.BACKPRESSURE_STORE_LATENCY_EMA
-        stores_key = TieringOffloadingMetrics.BACKPRESSURE_STORES_DROPPED
-        blocks_key = TieringOffloadingMetrics.BACKPRESSURE_BLOCKS_DROPPED
+        ema_key = BackpressureMetrics.STORE_LATENCY_EMA
+        stores_key = BackpressureMetrics.STORES_DROPPED
+        blocks_key = BackpressureMetrics.BLOCKS_DROPPED
         assert reduced[f"{ema_key}:('1:delayed',)"] == pytest.approx(2.5)
         assert reduced[f"{stores_key}:('1:delayed',)"] == 5
         assert reduced[f"{blocks_key}:('1:delayed',)"] == 12
@@ -569,7 +568,7 @@ class TestBackpressure:
         assert policy._blocks_dropped == 0
 
     def test_reset_cache_clears_backpressure(self, setup):
-        bp = _ema_detector(self.tier)
+        bp = _ema_detector(self.detector)
         bp.store_latency_ema = 5.0
         bp._under_pressure = True
 
@@ -593,7 +592,7 @@ class TestBackpressure:
         self.manager.on_new_request(ctx)
 
         # Activate pressure.
-        bp = _ema_detector(self.tier)
+        bp = _ema_detector(self.detector)
         bp._under_pressure = True
         bp.store_latency_ema = _BP_HIGH_WATER_S * 4
         initial_blocks = self.tier.get_num_blocks()
@@ -616,7 +615,7 @@ class TestBackpressure:
         for b in blocks:
             self.tier.blocks[b] = True
 
-        bp = _ema_detector(self.tier)
+        bp = _ema_detector(self.detector)
         bp._under_pressure = True
         bp.store_latency_ema = _BP_HIGH_WATER_S * 4
 
@@ -637,7 +636,7 @@ class TestBackpressure:
     def test_failed_stores_activate_pressure(self, setup):
         """A tier whose stores fail fast is put under pressure, so later
         stores are dropped instead of being submitted to it."""
-        bp = self.tier.bp_detector
+        bp = self.detector
         assert isinstance(bp, EMABackpressureDetector)
         bp._decay_half_life_s = 0.0
         # A healthy tier that starts failing must not keep bypassing the policy.

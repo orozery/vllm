@@ -116,11 +116,11 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     # create_worker certifies every layer for canonical offload.
     supports_canonical_layout = True
     STORE_TRIGGERS_ALLOWED = (StoreTrigger.ON_COMPUTE,)
-    extra_config_keys = CPUOffloadingSpec.extra_config_keys | {
-        "backpressure",
-        "secondary_tiers",
-        "tier_poll_interval_s",
-    }
+    extra_config_keys = (
+        CPUOffloadingSpec.extra_config_keys
+        | TransferAdmissionPolicyFactory.extra_config_keys()
+        | {"secondary_tiers", "tier_poll_interval_s"}
+    )
 
     @classmethod
     @override
@@ -342,9 +342,8 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
 
         metrics[TieringOffloadingMetrics.RESERVED_BYTES] = OffloadingGaugeMetadata(
             documentation=(
-                "Current bytes reserved in the promote and load flows of the "
-                "offload pipeline, labeled by flow. Bytes in the store and "
-                "cascade flows are not included."
+                "Current bytes reserved in each transfer flow of the offload "
+                "pipeline, labeled by flow."
             ),
             labelnames=(FLOW_LABEL,),
         )
@@ -353,33 +352,6 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             metrics.update(tier_cls.build_metric_definitions(tier_config))
 
         metrics.update(TransferAdmissionPolicyFactory.metric_definitions())
-
-        metrics[TieringOffloadingMetrics.BACKPRESSURE_STORE_LATENCY_EMA] = (
-            OffloadingGaugeMetadata(
-                documentation=(
-                    "Exponential moving average of store latency "
-                    "for back-pressure detection, in s/MiB."
-                ),
-                labelnames=(TIER_LABEL,),
-            )
-        )
-        metrics[TieringOffloadingMetrics.BACKPRESSURE_STORES_DROPPED] = (
-            OffloadingCounterMetadata(
-                documentation=(
-                    "Number of store operations dropped due to "
-                    "back-pressure on a secondary tier."
-                ),
-                labelnames=(TIER_LABEL,),
-            )
-        )
-        metrics[TieringOffloadingMetrics.BACKPRESSURE_BLOCKS_DROPPED] = (
-            OffloadingCounterMetadata(
-                documentation=(
-                    "Number of blocks dropped due to back-pressure on a secondary tier."
-                ),
-                labelnames=(TIER_LABEL,),
-            )
-        )
 
         return metrics
 
@@ -411,31 +383,11 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             self.extra_config.get("tier_poll_interval_s", DEFAULT_TIER_POLL_INTERVAL_S)
         )
 
-        # Backpressure config is merged field-by-field in priority order
-        # (highest first):
-        #   1. Per-tier ``backpressure`` dict in the tier config
-        #   2. Top-level ``backpressure`` in kv_connector_extra_config
-        # Merging per field (rather than per whole dict) means a partial
-        # tier override still inherits missing fields from the top-level
-        # default, so the resolved dict reaching the factory is complete.
-        # Within each tier's resolved dict, tier-type-aware water marks
-        # are filled in last so a bare ``"backpressure": {}`` picks up
-        # sensible thresholds for the storage medium.
-        bp_defaults = self.extra_config.get("backpressure")
-
-        for tier_cfg in self.secondary_tier_configs:
-            tier_override = tier_cfg.get("backpressure")
-            # Overlay from lowest to highest precedence so higher-precedence
-            # fields win while lower-precedence ones fill in the gaps.
-            merged: dict[str, Any] = {}
-            for source in (bp_defaults, tier_override):
-                if source:
-                    merged.update(source)
-            # Only set a resolved dict when at least one source contributed
-            # (or an explicit ``backpressure`` key was present, e.g. ``{}``),
-            # so tiers without any backpressure config stay unconfigured.
-            if merged or "backpressure" in tier_cfg:
-                tier_cfg["backpressure"] = merged
+        # Let the policies resolve each tier's config from the top-level
+        # default and the tier's own dict before any tier is built.
+        TransferAdmissionPolicyFactory.resolve_tier_configs(
+            self.extra_config, self.secondary_tier_configs
+        )
 
         # Scheduler-side mmap (rank=None); kept for cleanup
         self._scheduler_mmap: SharedOffloadRegion | None = None

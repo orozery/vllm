@@ -10,7 +10,9 @@ from math import isfinite
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from vllm.v1.kv_offload.tiering.backpressure import EMABackpressureDetector
+from vllm.v1.kv_offload.tiering.admission.backpressure import (
+    EMABackpressureDetector,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
