@@ -70,6 +70,43 @@ class Skip:
 Admission = Admit | Defer | Skip
 
 
+@dataclass(frozen=True, slots=True)
+class JobSample:
+    """A transfer job that ended, as the policy observes it."""
+
+    flow_id: FlowId
+    num_bytes: int
+    elapsed_s: float
+    success: bool
+
+
+@dataclass(frozen=True, slots=True)
+class StepSample:
+    """One scheduler step, as the policy observes it."""
+
+    step_s: float
+    # Bytes consumed from transfers this step, plus bytes the demand left
+    # unmet; the policy treats their sum as the step's demand.
+    consumed_bytes: int
+    unmet_bytes: int = 0
+    # The lead time reported by the level above, if any.
+    lead_time_s: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class DemandSample:
+    """The demand one step put on the level above, sent to the manager.
+
+    The connector reports it in `ScheduleEndContext`. `unmet_bytes` counts
+    only the demand starved by the level below (data not on CPU yet), so the
+    manager can trim its own window from what it controls.
+    """
+
+    consumed_bytes: int
+    unmet_bytes: int
+    lead_time_s: float
+
+
 class ReservationView(Protocol):
     """A policy's read-only view of the bytes one side holds."""
 
@@ -91,3 +128,19 @@ class TransferAdmissionPolicy(ABC):
     def admit(
         self, candidate: TransferCandidate, book: ReservationView
     ) -> Admission: ...
+
+    def on_job_finished(self, sample: JobSample) -> None:
+        """Observe a transfer job that ended."""
+        return
+
+    def on_step(self, sample: StepSample) -> None:
+        """Observe one scheduler step of this level."""
+        return
+
+    def on_demand(self, sample: DemandSample) -> None:
+        """Observe the demand the level above reports, if it reports any."""
+        return
+
+    def lead_time_s(self) -> float:
+        """This level's lead time, for the level above to add to its own."""
+        return 0.0

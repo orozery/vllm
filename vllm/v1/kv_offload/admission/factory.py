@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Policy selection from the offload extra config."""
+
+from vllm.v1.kv_offload.admission.adaptive import AdaptivePacingPolicy
+from vllm.v1.kv_offload.admission.base import TransferAdmissionPolicy
+from vllm.v1.kv_offload.admission.static import StaticAdmissionPolicy
+
+STATIC = "static"
+ADAPTIVE = "adaptive"
+NAMES = (STATIC, ADAPTIVE)
+
+
+def create_policy(
+    name: str,
+    cap_bytes: int | None = None,
+    extra_step: bool = False,
+) -> TransferAdmissionPolicy:
+    """Build the policy `name`, with `cap_bytes` as its hard cap when set."""
+    if name == STATIC:
+        return StaticAdmissionPolicy(cap_bytes)
+    if name == ADAPTIVE:
+        return AdaptivePacingPolicy(cap_bytes, extra_step)
+    raise ValueError(f"Unknown admission policy: {name!r}. Supported: {list(NAMES)}.")

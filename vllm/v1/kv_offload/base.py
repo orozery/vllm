@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
         OffloadingConnectorStats,
     )
+    from vllm.v1.kv_offload.admission.base import DemandSample
 
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.config import OffloadAccessMode, OffloadingConfig
@@ -208,6 +209,8 @@ class ScheduleEndContext(NamedTuple):
     # and those whose async load was accepted but deferred. A plan whose
     # request is absent releases its commit pins.
     live_plan_req_ids: Collection[str]
+    # The demand this step put on the level below, if the connector paces.
+    demand: "DemandSample | None" = None
 
 
 class LoadStoreSpec:
@@ -865,6 +868,7 @@ class OffloadingSpec(ABC):
     extra_config_keys: ClassVar[frozenset[str]] = frozenset(
         {
             "access_mode",
+            "admission_policy",
             "load_window_bytes",
             "offload_prompt_only",
             "self_describing_kv_events",

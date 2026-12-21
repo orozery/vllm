@@ -122,6 +122,10 @@ class SchedulerOffloadConfig(NamedTuple):
     sync_load_budget_bytes: int = 0
     # Bytes the load flow may hold at once; None leaves loads unbounded.
     load_window_bytes: int | None = None
+    # The admission policy that decides transfers: "static" or "adaptive".
+    admission_policy: str = "static"
+    # Asynchronous scheduling plans one step ahead.
+    async_scheduling: bool = False
     # KV bytes per token on one worker, summed over the offloaded groups.
     kv_bytes_per_token: int = 0
 
@@ -289,6 +293,10 @@ class SchedulerOffloadConfig(NamedTuple):
             )
             sync_load_budget_bytes = 0
 
+        # Asynchronous scheduling plans one step ahead; a partial config
+        # without a scheduler section is synchronous.
+        scheduler_config = getattr(vllm_config, "scheduler_config", None)
+        async_scheduling = bool(getattr(scheduler_config, "async_scheduling", False))
         return cls(
             num_workers=vllm_config.parallel_config.world_size,
             kv_group_configs=kv_group_configs,
@@ -301,6 +309,8 @@ class SchedulerOffloadConfig(NamedTuple):
             dcp_world_size=dcp_world_size,
             sync_load_budget_bytes=sync_load_budget_bytes,
             load_window_bytes=load_window_bytes,
+            admission_policy=spec.extra_config.get("admission_policy", "static"),
+            async_scheduling=async_scheduling,
             # Sized for the pipeline stage with the most bytes per token.
             kv_bytes_per_token=max(
                 sum(

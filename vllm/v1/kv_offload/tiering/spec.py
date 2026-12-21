@@ -530,6 +530,9 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     tier_poll_interval_s=self.tier_poll_interval_s,
                     offloading_parent=offloading_parent,
                     promotion_window_bytes=self.promotion_window_bytes,
+                    admission_policy=self.extra_config.get(
+                        "admission_policy", "static"
+                    ),
                 )
                 self._manager = tiering_manager
             except Exception:

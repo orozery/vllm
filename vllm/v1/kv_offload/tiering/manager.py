@@ -38,6 +38,7 @@ from vllm.v1.kv_offload.admission.base import (
     Admit,
     Defer,
     FlowId,
+    JobSample,
     Skip,
     TransferAdmissionPolicy,
     TransferCandidate,
@@ -45,7 +46,7 @@ from vllm.v1.kv_offload.admission.base import (
     TransferPart,
 )
 from vllm.v1.kv_offload.admission.book import ReservationBook
-from vllm.v1.kv_offload.admission.static import StaticAdmissionPolicy
+from vllm.v1.kv_offload.admission.factory import create_policy
 from vllm.v1.kv_offload.base import (
     ConfigInfoMapping,
     LoadStoreSpec,
@@ -435,6 +436,7 @@ class TieringOffloadingManager(OffloadingManager):
         tier_poll_interval_s: float = DEFAULT_TIER_POLL_INTERVAL_S,
         offloading_parent: OffloadingParent | None = None,
         promotion_window_bytes: int | None = None,
+        admission_policy: str = "static",
     ):
         """Initialize the TieringOffloadingManager.
 
@@ -453,7 +455,10 @@ class TieringOffloadingManager(OffloadingManager):
                 tier signals, through its parent handle, that an async lookup
                 has resolved.
             promotion_window_bytes: Bytes the promotion flow may hold at once.
-                None leaves promotions unbounded.
+                None leaves promotions unbounded. A policy that measures its
+                own window treats it as the hard cap.
+            admission_policy: The policy that decides transfers: "static" or
+                "adaptive".
 
         """
         # Guards this manager and every tier it composes, the primary tier
@@ -547,8 +552,8 @@ class TieringOffloadingManager(OffloadingManager):
             assert primary_view.strides is not None
             self._chunk_size_bytes = primary_view.strides[0]
         self._book = ReservationBook()
-        self._admission_policy: TransferAdmissionPolicy = StaticAdmissionPolicy(
-            promotion_window_bytes
+        self._admission_policy: TransferAdmissionPolicy = create_policy(
+            admission_policy, promotion_window_bytes
         )
 
         # set of keys being promoted
@@ -765,6 +770,17 @@ class TieringOffloadingManager(OffloadingManager):
                 if state.plan_sources.get(key) == source:
                     del state.plan_sources[key]
 
+    def _service_time(
+        self, transfer_job: TieringTransferJob, completed_job: JobResult
+    ) -> float:
+        """The job's transfer time, excluding time spent queueing at the tier."""
+        if completed_job.transfer_time is not None:
+            return max(completed_job.transfer_time, 0.0)
+        finished_at = completed_job.finished_at
+        if finished_at is None:
+            finished_at = time.monotonic()
+        return max(finished_at - transfer_job.submit_time, 0.0)
+
     def _complete_promotion(
         self, job_metadata: JobMetadata, completed_job: JobResult
     ) -> None:
@@ -778,6 +794,19 @@ class TieringOffloadingManager(OffloadingManager):
             return
 
         self._drop_promotion_keys({tier_idx: requested})
+
+        self._admission_policy.on_job_finished(
+            JobSample(
+                flow_id=FlowId(TransferFlow.LOAD, tier_idx),
+                num_bytes=(
+                    completed_job.transfer_bytes
+                    if completed_job.transfer_bytes is not None
+                    else len(requested) * self._chunk_size_bytes
+                ),
+                elapsed_s=self._service_time(transfer_job, completed_job),
+                success=completed_job.success,
+            )
+        )
 
         if not transfer_job.is_materialized():
             ## Promotion failed. lets not doom the request into a retry loop.
@@ -900,6 +929,18 @@ class TieringOffloadingManager(OffloadingManager):
                         transfer_job.req_context.req_id,
                         FlowId(TransferFlow.STORE, i),
                         len(transfer_job.keys) * self._chunk_size_bytes,
+                    )
+                    self._admission_policy.on_job_finished(
+                        JobSample(
+                            flow_id=FlowId(TransferFlow.STORE, i),
+                            num_bytes=(
+                                completed_job.transfer_bytes
+                                if completed_job.transfer_bytes is not None
+                                else len(transfer_job.keys) * self._chunk_size_bytes
+                            ),
+                            elapsed_s=self._service_time(transfer_job, completed_job),
+                            success=completed_job.success,
+                        )
                     )
                     self.primary_tier.complete_read(
                         transfer_job.keys, transfer_job.req_context
@@ -2126,6 +2167,8 @@ class TieringOffloadingManager(OffloadingManager):
         # lookup()/prepare_store() were never called (e.g. no requests
         # scheduled but a tier still has_pending_work()).
         self._maybe_process_finished_jobs()
+        if context.demand is not None:
+            self._admission_policy.on_demand(context.demand)
 
         for tier in self.secondary_tiers:
             tier.serve_external_requests(self._tier_parents[tier])

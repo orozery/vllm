@@ -1,0 +1,82 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from vllm.v1.kv_offload.admission.adaptive import AdaptivePacingPolicy
+from vllm.v1.kv_offload.admission.base import (
+    Admit,
+    Defer,
+    FlowId,
+    JobSample,
+    StepSample,
+    TransferCandidate,
+    TransferFlow,
+    TransferPart,
+)
+from vllm.v1.kv_offload.admission.book import ReservationBook
+
+
+def _candidate(num_bytes: int) -> TransferCandidate:
+    return TransferCandidate("r", (TransferPart(FlowId(TransferFlow.LOAD), num_bytes),))
+
+
+def test_adaptive_window_uses_the_cap_before_any_measurement():
+    policy = AdaptivePacingPolicy(cap_bytes=64)
+
+    assert policy.window_bytes() == 64
+
+
+def test_adaptive_window_tracks_demand_inside_the_cap():
+    now = [0.0]
+    policy = AdaptivePacingPolicy(cap_bytes=10_000, clock=lambda: now[0])
+    for _ in range(20):
+        now[0] += 1.0
+        policy.on_step(StepSample(step_s=1.0, consumed_bytes=1000))
+
+    window = policy.window_bytes()
+    assert window is not None
+    assert 1000 <= window <= 10_000
+    # The lead time covers at least the measured step.
+    assert policy.lead_time_s() >= 1.0
+
+
+def test_adaptive_window_grows_when_demand_is_starved():
+    now = [0.0]
+    policy = AdaptivePacingPolicy(clock=lambda: now[0])
+    for _ in range(20):
+        now[0] += 1.0
+        policy.on_step(StepSample(step_s=1.0, consumed_bytes=1000))
+    quiet = policy.window_bytes()
+    for _ in range(20):
+        now[0] += 1.0
+        policy.on_step(StepSample(step_s=1.0, consumed_bytes=1000, unmet_bytes=500))
+    starved = policy.window_bytes()
+
+    assert quiet is not None and starved is not None
+    assert starved > quiet
+
+
+def test_adaptive_policy_defers_a_busy_flow_past_its_window():
+    policy = AdaptivePacingPolicy(cap_bytes=64)
+    book = ReservationBook()
+    book.reserve("held", FlowId(TransferFlow.LOAD), 64)
+
+    assert isinstance(policy.admit(_candidate(1), book), Defer)
+    # An idle flow admits whatever it is offered.
+    assert isinstance(policy.admit(_candidate(1 << 20), ReservationBook()), Admit)
+
+
+def test_adaptive_policy_measures_tier_capacity():
+    now = [0.0]
+    policy = AdaptivePacingPolicy(clock=lambda: now[0])
+    flow = FlowId(TransferFlow.STORE, 0)
+
+    now[0] = 1.0
+    policy.on_job_finished(
+        JobSample(flow, num_bytes=2_000, elapsed_s=1.0, success=True)
+    )
+    policy.on_job_finished(
+        JobSample(flow, num_bytes=1_000, elapsed_s=0.5, success=True)
+    )
+
+    assert policy.tier_capacity_bytes_s(0) == 2_000.0
+    assert policy.tier_capacity_bytes_s(1) is None

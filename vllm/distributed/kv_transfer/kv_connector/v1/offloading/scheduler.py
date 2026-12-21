@@ -34,6 +34,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     _ConnectorMetricName,
     _TransferMetricName,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.pacing import (
+    DemandTracker,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     GroupOffloadConfig,
     RequestGroupState,
@@ -61,6 +64,7 @@ from vllm.v1.kv_offload.admission.base import (
     Admit,
     Defer,
     FlowId,
+    JobSample,
     Skip,
     TransferAdmissionPolicy,
     TransferCandidate,
@@ -68,13 +72,13 @@ from vllm.v1.kv_offload.admission.base import (
     TransferPart,
 )
 from vllm.v1.kv_offload.admission.book import ReservationBook
+from vllm.v1.kv_offload.admission.factory import create_policy
 from vllm.v1.kv_offload.admission.metrics import (
     GPU_ENDPOINT,
     HELD_BYTES,
     PRIMARY_ENDPOINT,
     WINDOW_BYTES,
 )
-from vllm.v1.kv_offload.admission.static import StaticAdmissionPolicy
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     GPULoadStoreSpec,
@@ -310,9 +314,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # and the policy that decides admissions. The book is the mechanism;
         # the policy paces loads with the configured window.
         self._book = ReservationBook()
-        self._admission_policy: TransferAdmissionPolicy = StaticAdmissionPolicy(
-            self.config.load_window_bytes
+        self._admission_policy: TransferAdmissionPolicy = create_policy(
+            self.config.admission_policy,
+            self.config.load_window_bytes,
+            self.config.async_scheduling,
         )
+        self._demand = DemandTracker()
 
         # The static config facts ride on the first stats payload of this
         # process. A Prometheus child holds the values it received, so one
@@ -539,6 +546,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
     def _remove_request(self, req_id: ReqId) -> None:
         """Remove the state of a request, and tell each store handler."""
         del self._req_status[req_id]
+        if not self._req_status:
+            # The workload that just ended is the unit the demand report covers.
+            self._demand.report()
         self._events_tracker.on_request_removed(req_id)
         for handler in self._store_handlers.values():
             handler.on_request_removed(req_id)
@@ -1274,6 +1284,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 load_bytes,
                 req_status.req.request_id,
             )
+            self._demand.on_load_deferred(load_bytes)
             return None
 
         # Commit to the keys this load reads; None means they cannot all be served.
@@ -1315,6 +1326,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 req_status.req.request_id,
                 len(unreadable),
             )
+            self._demand.on_secondary_wait(self._keys_bytes(unreadable))
             return None
         return num_hit_tokens
 
@@ -1633,6 +1645,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             keys=load_keys,
             is_store=False,
             is_sync_load=sync_load,
+            created_at=time.monotonic(),
         )
 
         # A sync load completes before this step's forward pass.
@@ -1808,6 +1821,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             deferred_fence_block_ids=deferred_fence_block_ids,
             fenced_block_ids=fenced_block_ids,
             trigger=trigger,
+            created_at=time.monotonic(),
         )
         job_id = self._generate_job_id()
         req_status = self._req_status[req_id]
@@ -1887,10 +1901,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 _RESET_FENCE_WARN_S,
             )
         self._update_req_states(scheduler_output)
+        step, demand = self._demand.take(self._admission_policy.lead_time_s())
+        self._admission_policy.on_step(step)
         schedule_end_context = ScheduleEndContext(
             new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],
             preempted_req_ids=scheduler_output.preempted_req_ids or (),
             live_plan_req_ids=self._live_plan_req_ids(scheduler_output),
+            demand=demand,
         )
 
         # Flush jobs for preempted requests.
@@ -2105,9 +2122,23 @@ class OffloadingConnectorScheduler(OffloadingParent):
             assert job_status.pending_count == 0
 
             flow_id = _STORE_FLOW if job_status.is_store else _LOAD_FLOW
-            self._book.release(
-                job_status.req_id, flow_id, self._keys_bytes(job_status.keys)
+            job_bytes = self._keys_bytes(job_status.keys)
+            elapsed_s = (
+                time.monotonic() - job_status.created_at
+                if job_status.created_at
+                else 0.0
             )
+            self._admission_policy.on_job_finished(
+                JobSample(
+                    flow_id=flow_id,
+                    num_bytes=job_bytes,
+                    elapsed_s=elapsed_s,
+                    success=not job_status.failed,
+                )
+            )
+            if not job_status.is_store and not job_status.failed:
+                self._demand.on_load_completed(job_bytes)
+            self._book.release(job_status.req_id, flow_id, job_bytes)
             req_status = self._req_status[job_status.req_id]
             if job_status.is_store:
                 if job_status.failed:
@@ -2411,4 +2442,5 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._manager_results.add(self.manager.on_step_end(StepEndContext()))
 
     def shutdown(self) -> None:
+        self._demand.report()
         self.manager.shutdown()
