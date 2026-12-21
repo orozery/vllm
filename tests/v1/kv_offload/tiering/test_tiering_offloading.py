@@ -1065,6 +1065,30 @@ class TestTieringOffloadingManager:
         assert self.manager.commit_hits(keys, ctx) is not None
         assert set(self.manager._pending_load_submissions[0]) == {ctx.req_id}
 
+    def test_promotion_window_wakes_a_deferred_request(self, windowed_setup):
+        """Consuming the window asks the connector to refresh the requests
+        that were waiting on it."""
+        parent = MagicMock()
+        self.manager._offloading_parent = parent
+        ctx_a = ReqContext(req_id="a")
+        ctx_b = ReqContext(req_id="b")
+        keys_a, keys_b = to_keys([0, 1]), to_keys([2, 3])
+        for key in (*keys_a, *keys_b):
+            self.secondary_tier1.chunks[key] = True
+        self._start_request(ctx_a)
+        self._start_request(ctx_b)
+        self._promote_and_land(keys_a, ctx_a)
+        assert self.manager.commit_hits(keys_b, ctx_b) is not None
+        assert not self.manager._pending_load_submissions
+
+        # Earlier landings refreshed their own plans; only the wake under test
+        # interests us.
+        parent.reset_mock()
+        self.manager.prepare_load(keys_a, ctx_a)
+        self._simulate_on_schedule_end()
+
+        parent.refresh_request.assert_called_once_with(ctx_b.req_id)
+
     def test_reset_releases_a_queued_promotion_reservation(self, manager_setup):
         """A promotion the reset drops leaves the book with it."""
         key = to_keys([1])[0]

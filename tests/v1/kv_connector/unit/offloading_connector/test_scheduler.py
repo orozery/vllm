@@ -1512,7 +1512,8 @@ def test_load_window_defers_a_concurrent_load():
         BlockHash(f"b{i}".encode()) for i in range(len(second.block_hashes))
     ]
     scheduler.on_new_request(second)
-    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
+    lookup = _as_mock(scheduler.manager.lookup)
+    lookup.return_value = LookupResult.HIT
 
     assert scheduler.get_num_new_matched_tokens(first, 0) == (28, True)
     scheduler.update_state_after_alloc(
@@ -1533,6 +1534,15 @@ def test_load_window_defers_a_concurrent_load():
     # The first load fills the window, so the second one waits.
     assert scheduler.get_num_new_matched_tokens(second, 0) == (None, False)
     assert scheduler._req_status["b"].load_sources == {}
+
+    # A deferred request answers "not yet" without another lookup.
+    calls = lookup.call_count
+    assert scheduler.get_num_new_matched_tokens(second, 0) == (None, False)
+    assert lookup.call_count == calls
+
+    # A refresh lets it walk again.
+    scheduler.refresh_request("b")
+    assert lookup.call_count > calls
 
 
 def test_load_window_admits_a_load_on_an_idle_flow():
@@ -2486,6 +2496,7 @@ def test_committed_set_must_be_readable_before_the_hit_is_reported():
     _as_mock(manager.lookup).assert_not_called()
 
     readable = True
+    scheduler.refresh_request(request.request_id)
     assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 10
 
 
@@ -2521,6 +2532,7 @@ def test_pending_chunk_inside_the_hit_defers_until_stored():
     assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
 
     manager.complete_store(keys[-1:], producer, trigger=trigger)
+    scheduler.refresh_request(request.request_id)
     assert scheduler.get_num_new_matched_tokens(request, 0) == (48, True)
 
 
@@ -2579,6 +2591,7 @@ def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
 
         # Failing k0 turns the next lookup into a zero-hit while k2 stays pending.
         manager.complete_store(keys[:1], producer, trigger=trigger, success=False)
+        scheduler.refresh_request(request.request_id)
         assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
         assert req_status.load_sources == {}
         assert req_status.partial_tail_boundary is None
@@ -2618,6 +2631,7 @@ def test_skip_reading_after_deferred_commit_releases_commit():
     request.skip_reading_external_kv = True
     req_status.partial_tail_boundary = 10
     _as_mock(manager.commit_hits).reset_mock()
+    req_status.awaiting_refresh = False
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
     _as_mock(manager.commit_hits).assert_called_once_with(
         (), req_status.make_req_context()
@@ -2642,6 +2656,7 @@ def test_empty_commit_keys_after_deferred_commit_releases_commit():
 
     scheduler._keys_to_commit = lambda rs, num_cached: []  # type: ignore[method-assign]
     _as_mock(manager.commit_hits).reset_mock()
+    req_status.awaiting_refresh = False
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
     _as_mock(manager.commit_hits).assert_called_once_with(
         (), req_status.make_req_context()
@@ -7832,7 +7847,11 @@ def test_pending_transfer_defers_prefix_lookup():
     group_state = SimpleNamespace(block_ids=[1, 2, 3])
     req_status = cast(
         RequestOffloadState,
-        SimpleNamespace(group_states=[group_state], transfer_jobs={123}),
+        SimpleNamespace(
+            group_states=[group_state],
+            transfer_jobs={123},
+            awaiting_refresh=False,
+        ),
     )
     scheduler._req_status = {request.request_id: req_status}
     scheduler._store_handlers = {}

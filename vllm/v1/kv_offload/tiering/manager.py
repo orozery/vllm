@@ -555,6 +555,10 @@ class TieringOffloadingManager(OffloadingManager):
         self._admission_policy: TransferAdmissionPolicy = create_policy(
             admission_policy, promotion_window_bytes
         )
+        # Requests whose commit the window deferred, and whether this step
+        # freed room that is worth waking them for.
+        self._window_deferred: set[str] = set()
+        self._wake_deferred = False
 
         # set of keys being promoted
         self._inflight_promotion_keys: set[OffloadKey] = set()
@@ -794,6 +798,8 @@ class TieringOffloadingManager(OffloadingManager):
             return
 
         self._drop_promotion_keys({tier_idx: requested})
+        # Data may have landed for a plan waiting on it.
+        self._wake_deferred = True
 
         self._admission_policy.on_job_finished(
             JobSample(
@@ -1184,6 +1190,9 @@ class TieringOffloadingManager(OffloadingManager):
                     self._queue_promotion(tier_idx, key, req_context)
             # A Defer keeps the plan unqueued: the tier sources returned below
             # hold the keys pending, so the caller waits and commits again.
+            # Either way the caller has to re-commit once these land, so wake
+            # it when a promotion ends.
+            self._window_deferred.add(req_id)
         for tier_idx, key in to_promote:
             state.plan_sources[key] = self.secondary_tiers[tier_idx].cache_hit_source
 
@@ -1268,6 +1277,8 @@ class TieringOffloadingManager(OffloadingManager):
             ) * self._chunk_size_bytes
             assert held >= pending, "pending promotions exceed the reservation"
             self._book.release(req_id, flow_id, held - pending)
+            if held > pending:
+                self._wake_deferred = True
 
     def _promotion_allocation(
         self,
@@ -1482,6 +1493,7 @@ class TieringOffloadingManager(OffloadingManager):
                 FlowId(TransferFlow.LOAD, tier_idx),
                 len(keys) * self._chunk_size_bytes,
             )
+        self._wake_deferred = True
 
     def _plans_containing(
         self, keys: Collection[OffloadKey]
@@ -2221,7 +2233,24 @@ class TieringOffloadingManager(OffloadingManager):
                 continue
             self._metrics.on_request_allocated(state.req_context)
 
+        self._wake_window_deferred()
         return self.has_pending_work()
+
+    def _wake_window_deferred(self) -> None:
+        """Ask the connector to refresh requests the window deferred.
+
+        Runs once per step, and only after this level freed promotion bytes,
+        so lookup work follows admissions rather than queue depth.
+        """
+        if not (self._wake_deferred and self._window_deferred):
+            return
+        self._wake_deferred = False
+        deferred = list(self._window_deferred)
+        self._window_deferred.clear()
+        if self._offloading_parent is None:
+            return
+        for req_id in deferred:
+            self._offloading_parent.refresh_request(req_id)
 
     def has_pending_work(self) -> bool:
         """Report whether outstanding work needs an engine step to finish.

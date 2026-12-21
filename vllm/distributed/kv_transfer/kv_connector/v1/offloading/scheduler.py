@@ -320,6 +320,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             self.config.async_scheduling,
         )
         self._demand = DemandTracker()
+        # Requests answering "not yet" until a refresh makes a walk useful.
+        self._deferred_req_ids: set[ReqId] = set()
 
         # The static config facts ride on the first stats payload of this
         # process. A Prometheus child holds the values it received, so one
@@ -527,6 +529,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
             for key in keys
         )
 
+    def _mark_window_deferred(self, req_status: RequestOffloadState) -> None:
+        """A window deferral waits for a refresh, not for another poll."""
+        req_status.awaiting_refresh = True
+        self._deferred_req_ids.add(req_status.req.request_id)
+
     def _admit(self, req_id: ReqId, flow_id: FlowId, num_bytes: int) -> None:
         """Ask the policy to admit `num_bytes` of `req_id`'s transfer."""
         candidate = TransferCandidate(
@@ -546,6 +553,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
     def _remove_request(self, req_id: ReqId) -> None:
         """Remove the state of a request, and tell each store handler."""
         del self._req_status[req_id]
+        self._deferred_req_ids.discard(req_id)
         if not self._req_status:
             # The workload that just ended is the unit the demand report covers.
             self._demand.report()
@@ -1129,6 +1137,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return
         if req_status.transfer_jobs or req_status.load_failed:
             return
+        req_status.awaiting_refresh = False
+        self._deferred_req_ids.discard(req_id)
         num_hit_tokens = self._plan_load(
             req_status,
             req_status.last_max_num_new_tokens,
@@ -1174,6 +1184,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for handler in self._store_handlers.values():
             handler.on_request_restarted(request.request_id)
 
+        if req_status.awaiting_refresh:
+            # A deferred request answers "not yet" without a new lookup; a
+            # refresh clears the flag when the window or lookup changes.
+            return None, False
+
         if req_status.transfer_jobs:
             logger.debug(
                 "Delaying request %s since it still has in-flight transfers",
@@ -1195,6 +1210,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             # no external hits; nor does an engine still waiting for its workers
             # (async_init).
             num_hit_tokens = 0
+            req_status.awaiting_refresh = False
         else:
             lookup_start = time.monotonic()
             num_hit_tokens = self._plan_load(
@@ -1208,6 +1224,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 if req_status.deferred_lookup_start_time is None:
                     req_status.deferred_lookup_start_time = lookup_start
             else:
+                req_status.awaiting_refresh = False
+                self._deferred_req_ids.discard(request.request_id)
                 self._maybe_observe_lookup_async_delay(req_status)
         if num_hit_tokens == 0:
             self._release_plan(req_status)
@@ -1285,6 +1303,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 req_status.req.request_id,
             )
             self._demand.on_load_deferred(load_bytes)
+            self._mark_window_deferred(req_status)
             return None
 
         # Commit to the keys this load reads; None means they cannot all be served.
@@ -1327,6 +1346,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 len(unreadable),
             )
             self._demand.on_secondary_wait(self._keys_bytes(unreadable))
+            self._mark_window_deferred(req_status)
             return None
         return num_hit_tokens
 
@@ -2138,6 +2158,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
             )
             if not job_status.is_store and not job_status.failed:
                 self._demand.on_load_completed(job_bytes)
+                # The load released window room; let deferred requests walk
+                # again on their next poll.
+                for deferred_id in self._deferred_req_ids:
+                    deferred_status = self._req_status.get(deferred_id)
+                    if deferred_status is not None:
+                        deferred_status.awaiting_refresh = False
+                self._deferred_req_ids.clear()
             self._book.release(job_status.req_id, flow_id, job_bytes)
             req_status = self._req_status[job_status.req_id]
             if job_status.is_store:
