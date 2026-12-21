@@ -36,7 +36,11 @@ session are sequential, and TTFT is taken per turn. Driver options used here:
   `kv_offload/` and `kv_connector/v1/offloading/`. Each run also reports
   `lookup_sync_ms_per_lookup` from `vllm:kv_offload_lookup_sync_delay_seconds`.
 
-Every workload below sets `feed_output` and `profile_scheduler`.
+Every workload below sets `feed_output` and `profile_scheduler`. The stack
+arms run the same image with the stack's `vllm/**.py` overlaid from the local
+repository: `kvb_single.py --arm chunk|turn-local|turn-hints --local-rev <stack
+sha> --overlay-base <image commit> --local-repo <stack worktree>`. The
+`turn-hints` arm sets `segment_hints` on every workload.
 
 ## 3. Arms
 
