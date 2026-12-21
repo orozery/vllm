@@ -56,6 +56,37 @@ does not query any secondary tier.
 
 The unit of operation is a **chunk** — a fixed-size piece of KV data covering a group of tokens. By default, a chunk maps to a single accelerator block. A configurable `blocks_per_chunk` parameter allows larger chunks, yielding larger I/Os to the host and secondary tiers.
 
+## Cache Entries and Turn Segments
+
+With `segment_boundaries: turn`, the connector groups each request's chunks into
+**cache entries**, so a tier evicts, stores, and looks up a whole segment instead
+of one block at a time. An entry is one key mapped to an ordered list of chunks
+that tiled the request's segment; an inner chunk key is never stored in a tier. A
+tier holds a prefix of an entry, so a capacity-short store keeps the part it wrote
+and any request holding the source blocks can extend it.
+
+A boundary is a chunk-aligned token offset. Full-attention groups store the whole
+segment; sliding-window groups store the window ending at the segment's end
+(`[max(a, b-W), b)`), one entry per segment, so overlapping windows duplicate the
+chunks they share; recurrent (Mamba / linear-attention) groups store the state at
+the segment's end as a one-chunk entry. A stored windowed or state entry that is
+only partly readable counts as a miss, and lookup ends at the latest segment end
+every group can read.
+
+**Router hint contract.** A router that knows the turns of a conversation may set
+`kv_transfer_params["kv_segment_ends"]` on a request: a strictly increasing list
+of positive token offsets inside its prompt, each ending one segment. The
+connector floors each offset to a chunk boundary and merges offsets that collapse
+onto one boundary; the last segment runs to the request's last full chunk,
+output included. Hints are advisory and untrusted: a malformed list is ignored
+with a debug log, and correctness never depends on it because a hit is checked by
+hash. The worst case is a boundary at every chunk, which is the `chunk` setting.
+Without hints, the connector takes boundaries from the instance's own history:
+the prompt and request ends of earlier requests whose keys appear among this
+request's, and the ends of its GPU prefix-cache and offload hits. A request with
+no matching history is one segment. Local boundaries are per instance and lost on
+restart.
+
 ## Hybrid attention and recurrent models
 
 With prefix caching enabled, the CPU tier can
@@ -189,6 +220,7 @@ Use a separate `root_dir` for each weight version or give each version a distinc
 | `hipfile_max_io_threads` | no | `32` | direct storage | Thread pool size for the `hipfile` backend's hipFile calls. |
 | `block_size` | no | GPU block size | both | Offloaded block size in tokens; must be a multiple of the GPU block size. Mutually exclusive with `blocks_per_chunk`. |
 | `blocks_per_chunk` | no | `1` | both | Offloaded chunk size in GPU blocks; must be > 0. Alternative to `block_size` for models whose KV cache groups have different block sizes. |
+| `segment_boundaries` | no | `chunk` | both | Where the connector splits a request into cache entries: `chunk` puts a boundary after every chunk (one-chunk entries, today's per-block behavior); `turn` puts one after every segment, taken from `kv_segment_ends` hints or else the instance's own request history. See [Cache Entries and Turn Segments](#cache-entries-and-turn-segments). `turn` requires a manager that stores multi-chunk entries (the CPU tier with `eviction_policy="lru"`, or tiering when every secondary tier supports them, currently the filesystem tier), refuses `store_threshold` ≥ 2 and `prefix_cache_retention_interval`, and is refused until ON_OVERWRITE writes entry ranges. |
 | `eviction_policy` | no | `lru` | both | Primary tier policy: built-in `lru`/`arc`, or a custom `CachePolicy` name (see [Custom Eviction Policies](#custom-eviction-policies)). |
 | `cache_policy_module_path` | no | — | both | Python import path for a custom `CachePolicy` not in the built-in registry. Required only when `eviction_policy` is not built-in and wasn't pre-registered via `CachePolicyFactory` (advanced). |
 | `store_threshold` | no | `0` | single-tier | Min lookups before a block is offloaded. Values ≥ 2 are rejected by `TieringOffloadingSpec`. |
