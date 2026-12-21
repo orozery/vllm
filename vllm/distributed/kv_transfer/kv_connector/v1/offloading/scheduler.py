@@ -58,6 +58,16 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
+from vllm.v1.kv_offload.admission.base import (
+    Admit,
+    FlowId,
+    TransferAdmissionPolicy,
+    TransferCandidate,
+    TransferFlow,
+    TransferPart,
+)
+from vllm.v1.kv_offload.admission.book import ReservationBook
+from vllm.v1.kv_offload.admission.static import StaticAdmissionPolicy
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     GPULoadStoreSpec,
@@ -76,6 +86,7 @@ from vllm.v1.kv_offload.base import (
     StepResult,
     StoreTrigger,
     TierFilter,
+    get_offload_group_idx,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -88,6 +99,9 @@ logger = init_logger(__name__)
 _RESET_FENCE_WARN_S = 60
 # Admits no secondary tier, so a load reads only primary-tier chunks.
 _PRIMARY_ONLY = TierFilter(matchers=())
+# The connector owns no secondary tiers, so both of its flows have no tier.
+_LOAD_FLOW = FlowId(TransferFlow.LOAD)
+_STORE_FLOW = FlowId(TransferFlow.STORE)
 
 _STORE_HANDLER_CLASSES: dict[StoreTrigger, type[StoreTriggerHandler]] = {
     cls.trigger: cls for cls in (OnComputeStoreHandler, OnPreemptionStoreHandler)
@@ -285,6 +299,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._connector_stats = OffloadingConnectorStats()
         self._manager_results = _ManagerResults()
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
+        # Bytes each request holds in each of the connector's transfer flows,
+        # and the policy that decides admissions. The book is the mechanism;
+        # the policy admits everything until a window is set.
+        self._book = ReservationBook()
+        self._admission_policy: TransferAdmissionPolicy = StaticAdmissionPolicy()
 
         # The static config facts ride on the first stats payload of this
         # process. A Prometheus child holds the values it received, so one
@@ -484,6 +503,22 @@ class OffloadingConnectorScheduler(OffloadingParent):
         job_id = self._job_counter
         self._job_counter += 1
         return job_id
+
+    def _keys_bytes(self, keys: Collection[OffloadKey]) -> int:
+        """The bytes a transfer of `keys` moves, one chunk each."""
+        return sum(
+            self._group_configs_by_id[get_offload_group_idx(key)].chunk_size_bytes
+            for key in keys
+        )
+
+    def _admit(self, req_id: ReqId, flow_id: FlowId, num_bytes: int) -> None:
+        """Ask the policy to admit `num_bytes` of `req_id`'s transfer."""
+        candidate = TransferCandidate(
+            req_id=req_id, parts=(TransferPart(flow_id, num_bytes),)
+        )
+        admission = self._admission_policy.admit(candidate, self._book)
+        # No policy in tree holds a connector transfer back yet.
+        assert isinstance(admission, Admit)
 
     def _remove_pending_job(self, job_id: int, block_ids: list[int] | None) -> None:
         for bid in block_ids or ():
@@ -1630,6 +1665,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for handler in self._store_handlers.values():
             handler.on_load_scheduled(req_status, num_cached_tokens)
 
+        load_keys = tuple(dict.fromkeys(keys_to_load))
+        load_bytes = self._keys_bytes(load_keys)
+        self._admit(request.request_id, _LOAD_FLOW, load_bytes)
+        self._book.reserve(request.request_id, _LOAD_FLOW, load_bytes)
         src_spec = self.manager.prepare_load(
             keys_to_load, req_status.make_req_context()
         )
@@ -1655,14 +1694,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._job_statuses[load_job_id] = TransferJobStatus(
             req_id=request.request_id,
             pending_count=self.config.num_workers,
-            keys=tuple(dict.fromkeys(keys_to_load)),
+            keys=load_keys,
             is_store=False,
             is_sync_load=sync_load,
         )
 
         # A sync load completes before this step's forward pass.
         if self._chunks_being_loaded is not None and not sync_load:
-            self._chunks_being_loaded.update(keys_to_load)
+            self._chunks_being_loaded.update(load_keys)
         req_status.partial_tail_boundary = None
 
     def _first_live_block_idx(
@@ -1821,10 +1860,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
         deferred_fence_block_ids: list[int] | None,
     ) -> int:
         """Give a store job a job ID, track it, and return the ID."""
+        store_keys = tuple(dict.fromkeys(keys))
+        store_bytes = self._keys_bytes(store_keys)
+        self._admit(req_id, _STORE_FLOW, store_bytes)
+        self._book.reserve(req_id, _STORE_FLOW, store_bytes)
         job_status = TransferJobStatus(
             req_id=req_id,
             pending_count=self.config.num_workers,
-            keys=tuple(dict.fromkeys(keys)),
+            keys=store_keys,
             is_store=True,
             deferred_fence_block_ids=deferred_fence_block_ids,
             fenced_block_ids=fenced_block_ids,
@@ -2125,6 +2168,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 continue
             assert job_status.pending_count == 0
 
+            flow_id = _STORE_FLOW if job_status.is_store else _LOAD_FLOW
+            self._book.release(
+                job_status.req_id, flow_id, self._keys_bytes(job_status.keys)
+            )
             req_status = self._req_status[job_status.req_id]
             if job_status.is_store:
                 if job_status.failed:
@@ -2391,6 +2438,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         elif not self._reset_fence and not self._reset_store_fatal:
             self.manager.on_reset_flushed()
         self._job_statuses.clear()
+        # Jobs the reset flushes never report completion, so their
+        # reservations leave the book with them.
+        self._book.clear()
         self._block_id_to_pending_jobs.clear()
         self._retry_drains = False
         self._draining_req_ids.clear()

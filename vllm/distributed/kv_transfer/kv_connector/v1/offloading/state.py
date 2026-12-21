@@ -57,6 +57,8 @@ class GroupOffloadConfig(NamedTuple):
     sliding_window_size_in_chunks: int | None
     # The group's block size before DCP scaling.
     block_size: int
+    # Bytes one offloaded chunk of the group occupies on one worker.
+    chunk_size_bytes: int
     manager_config: ManagerConfig
     # Partial-tail data for this group comes from the scheduler's CoW hand-off
     # rather than the request block table.
@@ -194,6 +196,9 @@ class SchedulerOffloadConfig(NamedTuple):
                     ),
                     sliding_window_size_in_chunks=group.sliding_window_size_in_chunks,
                     block_size=kv_cache_group.block_size,
+                    chunk_size_bytes=(
+                        kv_cache_group.page_size_bytes * spec.blocks_per_chunk
+                    ),
                     manager_config=kv_cache_group.manager_config,
                     kv_event_group_spec=get_offloading_event_group_spec(kv_cache_group),
                     requires_cow_source=is_mamba_prefix_caching_group(kv_cache_group),

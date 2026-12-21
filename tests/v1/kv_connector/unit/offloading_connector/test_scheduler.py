@@ -123,6 +123,7 @@ from vllm.v1.kv_cache_interface import (
     MambaAttentionBackendEnum,
 )
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
+from vllm.v1.kv_offload.admission.base import FlowId, TransferFlow
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     LookupResult,
@@ -1421,6 +1422,79 @@ def test_partial_tail_hit_still_stores_the_containing_chunk():
     assert scheduler._job_statuses[store_job_id].keys == (make_offload_key(b"h7", 0),)
     assert isinstance(store_job.src_spec, GPULoadStoreSpec)
     assert store_job.src_spec.block_ids.tolist() == [32]
+
+
+def test_transfer_reservations_span_job_lifecycle():
+    """A load and a store hold their bytes in the connector's book from job
+    creation until the job completes."""
+    scheduler = _make_partial_tail_scheduler()
+    request = _make_partial_tail_request(scheduler, num_tokens=32)
+    req_status = scheduler._req_status["req"]
+    req_status.num_locally_computed_tokens = 0
+    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
+    _as_mock(scheduler.manager.prepare_store).side_effect = (
+        lambda keys, req_context, trigger, **_: generate_store_output(keys)
+    )
+    chunk_bytes = {
+        group.group_idx: group.chunk_size_bytes
+        for group in scheduler.config.kv_group_configs
+    }
+
+    def held(flow: TransferFlow) -> int:
+        return scheduler._book.total_bytes(FlowId(flow))
+
+    def keys_bytes(keys) -> int:
+        return sum(chunk_bytes[get_offload_group_idx(key)] for key in keys)
+
+    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
+    scheduler.update_state_after_alloc(
+        request,
+        KVCacheBlocks(
+            (
+                [KVCacheBlock(31), KVCacheBlock(32)],
+                [KVCacheBlock(0, is_null=True), KVCacheBlock(41)],
+            )
+        ),
+        num_external_tokens=28,
+    )
+    meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    [load_job_id] = meta.load_jobs
+    load_bytes = keys_bytes(scheduler._job_statuses[load_job_id].keys)
+    assert load_bytes > 0
+    assert held(TransferFlow.LOAD) == load_bytes
+    assert held(TransferFlow.STORE) == 0
+
+    scheduler.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs={load_job_id: 1}
+            )
+        )
+    )
+    assert held(TransferFlow.LOAD) == 0
+
+    # Compute the rest of the hit chunk (tokens 28-31), which the handler
+    # stores.
+    request.num_computed_tokens = 28
+    output = SchedulerOutput.make_empty()
+    _schedule_new_request(output, request, ([31, 32], [0, 41]), 4)
+    meta = scheduler.build_connector_meta(output)
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    [(store_job_id, _)] = meta.store_jobs.items()
+    store_bytes = keys_bytes(scheduler._job_statuses[store_job_id].keys)
+    assert store_bytes > 0
+    assert held(TransferFlow.STORE) == store_bytes
+    assert held(TransferFlow.LOAD) == 0
+
+    scheduler.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs={store_job_id: 1}
+            )
+        )
+    )
+    assert held(TransferFlow.STORE) == 0
 
 
 def test_partial_tail_lookup_delays_duplicate_inflight_load():
