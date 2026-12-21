@@ -16,7 +16,7 @@ File naming:  <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin
 
 import json
 import os
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar
@@ -25,6 +25,9 @@ from typing_extensions import override
 
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
+    CacheEntry,
+    ChunkRange,
+    EntryLookup,
     Locality,
     LookupResult,
     Medium,
@@ -47,7 +50,9 @@ from vllm.v1.kv_offload.tiering.base import (
 from vllm.v1.kv_offload.tiering.fs.io import (
     batch_load_block,
     batch_store_block,
+    load_entry_range,
     probe_o_direct,
+    store_entry_range,
 )
 from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
 
@@ -92,6 +97,7 @@ class FileSystemTierManager(SecondaryTierManager):
 
     allows_deferred_primary: ClassVar[bool] = True
     medium: ClassVar[Medium] = Medium.STORAGE
+    supports_multi_chunk: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -213,23 +219,140 @@ class FileSystemTierManager(SecondaryTierManager):
                 results.append(LookupResult.MISS)
         return results
 
-    @override
-    def submit_store(self, job_metadata: TransferJob) -> None:
-        job_id = job_metadata.job_id
-        record = self._job_records[job_id] = _JobRecord(job_metadata)
+    def lookup_entries(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+    ) -> Sequence[EntryLookup]:
+        """One stat per entry: its file's length is its readable prefix."""
+        results: list[EntryLookup] = []
+        for key in keys:
+            try:
+                size = os.stat(self.file_mapper.get_file_name(key)).st_size
+            except FileNotFoundError:
+                results.append(EntryLookup(LookupResult.MISS))
+            else:
+                results.append(EntryLookup(LookupResult.HIT, size // self._block_size))
+        return results
 
+    @override
+    def prepare_store(
+        self,
+        entries: Sequence[CacheEntry],
+        req_context: ReqContext,
+    ) -> Mapping[OffloadKey, ChunkRange]:
+        """Extend each file from its stored prefix to the entry's end."""
+        ranges: dict[OffloadKey, ChunkRange] = {}
+        for entry in entries:
+            try:
+                size = os.stat(self.file_mapper.get_file_name(entry.key)).st_size
+            except FileNotFoundError:
+                size = 0
+            stored = min(size // self._block_size, entry.num_chunks)
+            if stored < entry.num_chunks:
+                ranges[entry.key] = ChunkRange(entry.key, stored, entry.num_chunks)
+        return ranges
+
+    @staticmethod
+    def _is_one_chunk_job(job_metadata: TransferJob) -> bool:
+        """Whether every transferred range is a key's whole single chunk, so
+        the block path can address the file at offset zero."""
+        return all(
+            chunk_range.start == 0 and chunk_range.stop == 1
+            for chunk_range in job_metadata.key_ranges.values()
+        )
+
+    def _chunks_by_key(
+        self, job_metadata: TransferJob
+    ) -> list[tuple[OffloadKey, ChunkRange, list[int]]]:
+        """Split a job's flat chunk ids into per-key ranges, in order."""
+        chunk_ids = [int(chunk_id) for chunk_id in job_metadata.chunk_ids]
+        out: list[tuple[OffloadKey, ChunkRange, list[int]]] = []
+        position = 0
+        for key in dict.fromkeys(job_metadata.keys):
+            chunk_range = job_metadata.key_ranges[key]
+            count = chunk_range.stop - chunk_range.start
+            out.append((key, chunk_range, chunk_ids[position : position + count]))
+            position += count
+        return out
+
+    def _load_entries(self, job_metadata: TransferJob, record: _JobRecord) -> None:
+        loaded = 0
+        for key, chunk_range, chunk_ids in self._chunks_by_key(job_metadata):
+            try:
+                load_entry_range(
+                    self.file_mapper.get_file_name(key),
+                    self._primary_kv_view,
+                    chunk_range.start,
+                    chunk_ids,
+                    self._block_size,
+                )
+            except OSError as exc:
+                exc.num_succeeded = loaded + getattr(exc, "num_succeeded", 0)
+                record.transferred_blocks = loaded
+                raise
+            loaded += len(chunk_ids)
+        record.transferred_blocks = loaded
+
+    def _store_entries(self, job_metadata: TransferJob, record: _JobRecord) -> None:
+        written = 0
+        for key, chunk_range, chunk_ids in self._chunks_by_key(job_metadata):
+            written += store_entry_range(
+                self.file_mapper.get_file_name(key),
+                self._primary_kv_view,
+                chunk_range.start,
+                chunk_ids,
+                self._block_size,
+            )
+        record.transferred_blocks = written
+
+    def _store_blocks(self, job_metadata: TransferJob, record: _JobRecord) -> None:
         keys = list(job_metadata.keys)
         paths = [self.file_mapper.get_file_name(key) for key in keys]
         offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
+        record.transferred_blocks = batch_store_block(
+            paths,
+            self._primary_kv_view,
+            offsets,
+            self._block_size,
+            self._use_o_direct,
+        )
 
-        def store_task() -> None:
-            record.transferred_blocks = batch_store_block(
+    def _load_blocks(self, job_metadata: TransferJob, record: _JobRecord) -> None:
+        keys = list(job_metadata.keys)
+        paths = [self.file_mapper.get_file_name(k) for k in keys]
+        offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
+        assert len(paths) == len(offsets)
+        try:
+            batch_load_block(
                 paths,
                 self._primary_kv_view,
                 offsets,
                 self._block_size,
                 self._use_o_direct,
             )
+            record.transferred_blocks = len(paths)
+        except OSError as exc:
+            record.transferred_blocks = getattr(exc, "num_succeeded", 0)
+            logger.debug(
+                "Load of %d blocks for job %s failed at block %d: %s",
+                len(paths),
+                job_metadata.job_id,
+                record.transferred_blocks,
+                exc,
+            )
+            raise
+
+    @override
+    def submit_store(self, job_metadata: TransferJob) -> None:
+        job_id = job_metadata.job_id
+        record = self._job_records[job_id] = _JobRecord(job_metadata)
+
+        def store_task() -> None:
+            if not self._is_one_chunk_job(job_metadata):
+                self._store_entries(job_metadata, record)
+            else:
+                self._store_blocks(job_metadata, record)
 
         self._pool.enqueue_store(job_id, 1, [store_task])
 
@@ -250,38 +373,10 @@ class FileSystemTierManager(SecondaryTierManager):
                 return
 
             record.transferred_blocks = 0
-            keys = list(job_metadata.keys)
-            # TODO (varun): Path generation is expensive. Consider doing in
-            # Scheduler thread.
-            paths = [self.file_mapper.get_file_name(k) for k in keys]
-            offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
-            assert len(paths) == len(offsets)
-
-            try:
-                batch_load_block(
-                    paths,
-                    self._primary_kv_view,
-                    offsets,
-                    self._block_size,
-                    self._use_o_direct,
-                )
-                record.transferred_blocks = len(paths)
-            except OSError as exc:
-                # Runs on the pool worker thread. Record how many blocks loaded
-                # before the failure so get_finished_jobs can keep them; this
-                # write precedes task_done, so the scheduler reads it safely
-                # under the GIL once the finished queue hands back this job.
-                record.transferred_blocks = getattr(exc, "num_succeeded", 0)
-                # Surfaces errno (e.g. EMFILE "Too many open files") for both
-                # the C and Python load paths.
-                logger.debug(
-                    "Load of %d blocks for job %s failed at block %d: %s",
-                    len(paths),
-                    job_id,
-                    record.transferred_blocks,
-                    exc,
-                )
-                raise
+            if self._is_one_chunk_job(job_metadata):
+                self._load_blocks(job_metadata, record)
+            else:
+                self._load_entries(job_metadata, record)
 
         self._pool.enqueue_load(job_id, 1, [load_task])
 
@@ -306,17 +401,18 @@ class FileSystemTierManager(SecondaryTierManager):
                 # Successful store makes previously absent keys known-present.
                 store_keys = record.job.keys
                 self._lookup_manager.mark_present(store_keys)
-                if self.events is not None and store_keys:
+                event_keys = record.job.event_keys or store_keys
+                if self.events is not None and event_keys:
                     req_ctx = record.job.req_context
                     self.events.append(
                         OffloadingEvent(
-                            keys=list(store_keys),
+                            keys=list(event_keys),
                             medium=self.medium,
                             removed=False,
                             locality=self.locality,
                             req_id=req_ctx.req_id,
                             positions=[
-                                req_ctx.get_offload_key_position(k) for k in store_keys
+                                req_ctx.get_offload_key_position(k) for k in event_keys
                             ],
                         )
                     )
@@ -328,9 +424,15 @@ class FileSystemTierManager(SecondaryTierManager):
                 # primary tier (reported via successful_keys); only this block
                 # and the ones after it are marked a miss and recomputed.
                 load_keys = list(record.job.keys)
-                assert block_count <= len(load_keys)
-                successful = load_keys[:block_count]
-                failed = load_keys[block_count:]
+                if self._is_one_chunk_job(record.job):
+                    assert block_count <= len(load_keys)
+                    successful = load_keys[:block_count]
+                    failed = load_keys[block_count:]
+                else:
+                    # A partial entry is not a readable prefix of it, so the
+                    # whole job is recomputed from its failed keys.
+                    successful = []
+                    failed = load_keys
 
                 self._lookup_manager.mark_miss(failed)
                 results.append(

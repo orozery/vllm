@@ -242,3 +242,70 @@ def batch_load_block(
                 # The C path sets the same attribute via PyObject_SetAttrString.
                 exc.num_succeeded = i  # type: ignore[attr-defined]
                 raise
+
+
+def store_entry_range(
+    path: str,
+    view: memoryview,
+    start: int,
+    chunk_ids: list[int],
+    block_size: int,
+) -> int:
+    """Append chunks of a primary entry to its file, one chunk at a time.
+
+    `start` is the entry offset of the first chunk. A file another writer
+    extended meanwhile is honored: chunks it already holds are skipped. A
+    failure truncates the file back to its last complete chunk, so the file
+    always holds a prefix of the entry. Returns the number of chunks written.
+    """
+    view_B = view.cast("B")
+    try:
+        start_size = os.stat(path).st_size
+    except FileNotFoundError:
+        start_size = 0
+    held = start_size // block_size
+    if held > start:
+        chunk_ids = chunk_ids[min(held - start, len(chunk_ids)) :]
+    if not chunk_ids:
+        return 0
+    written = 0
+    try:
+        with open(path, "ab", buffering=0) as file:
+            for chunk_id in chunk_ids:
+                offset = int(chunk_id) * block_size
+                file.write(view_B[offset : offset + block_size])
+                written += 1
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.truncate(path, start_size + written * block_size)
+        raise
+    return written
+
+
+def load_entry_range(
+    path: str,
+    view: memoryview,
+    start: int,
+    chunk_ids: list[int],
+    block_size: int,
+) -> None:
+    """Read an entry's chunks from its file into primary slots.
+
+    Raises an OSError carrying `num_succeeded` for the chunks read before the
+    failure, which the tier keeps in the primary tier.
+    """
+    view_B = view.cast("B")
+    with open(path, "rb", buffering=0) as file:
+        file.seek(start * block_size)
+        for index, chunk_id in enumerate(chunk_ids):
+            try:
+                data = file.read(block_size)
+            except OSError as exc:
+                exc.num_succeeded = index  # type: ignore[attr-defined]
+                raise
+            if len(data) < block_size:
+                exc = OSError(f"short read from {path}")
+                exc.num_succeeded = index  # type: ignore[attr-defined]
+                raise exc
+            offset = int(chunk_id) * block_size
+            view_B[offset : offset + block_size] = data

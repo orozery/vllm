@@ -132,6 +132,11 @@ class TransferJob(ABC):
         """The chunk range of each transferred key, from its stored prefix."""
         return {key: ChunkRange(key, 0, 1) for key in self.keys}
 
+    @property
+    def event_keys(self) -> Sequence[OffloadKey] | None:
+        """The chunk keys of the transferred range, when KV events are on."""
+        return None
+
 
 class ClaimResult(NamedTuple):
     """Outcome of `ParentManager.claim_hits()` over a set of keys.

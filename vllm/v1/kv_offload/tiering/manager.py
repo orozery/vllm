@@ -152,9 +152,11 @@ class TieringTransferJob(TransferJob):
         alloc_fn: PrimaryAllocFn | None = None,
         chunk_ids: np.ndarray | None = None,
         key_ranges: Mapping[OffloadKey, ChunkRange] | None = None,
+        event_keys: Sequence[OffloadKey] | None = None,
     ):
         super().__init__(job_id, req_context, is_promotion=is_promotion)
         self.requested_keys = keys
+        self._event_keys = event_keys
         self._alloc_fn = alloc_fn
         self._is_alloc_failed = False
         self._is_cancelled = False
@@ -236,6 +238,10 @@ class TieringTransferJob(TransferJob):
         if self._keys_chunks is None:
             raise ValueError("TransferJob not materialized; call materialize() first")
         return self._keys_chunks[2]
+
+    @property
+    def event_keys(self) -> Sequence[OffloadKey] | None:
+        return self._event_keys
 
 
 class JobMetadata(NamedTuple):
@@ -1902,13 +1908,19 @@ class TieringOffloadingManager(OffloadingManager):
         whole, writing only the range both sides can hold."""
         ranges = tier.prepare_store(entries, req_context)
         to_write = []
+        event_keys: list[OffloadKey] = []
         for entry in entries:
             chunk_range = ranges.get(entry.key)
             if chunk_range is None:
                 continue
             stop = min(chunk_range.stop, primary_stored.get(entry.key, 0))
-            if stop > chunk_range.start:
-                to_write.append(ChunkRange(entry.key, chunk_range.start, stop))
+            if stop <= chunk_range.start:
+                continue
+            to_write.append(ChunkRange(entry.key, chunk_range.start, stop))
+            if entry.event_keys is None:
+                event_keys.extend([entry.key] * (stop - chunk_range.start))
+            else:
+                event_keys.extend(entry.event_keys[chunk_range.start : stop])
         if not to_write:
             return
         spec = self.primary_tier.prepare_read(to_write, req_context)
@@ -1920,6 +1932,7 @@ class TieringOffloadingManager(OffloadingManager):
             keys=[chunk_range.key for chunk_range in to_write],
             chunk_ids=spec.chunk_ids,
             key_ranges={chunk_range.key: chunk_range for chunk_range in to_write},
+            event_keys=event_keys,
         )
         self._register_job(job, tier_idx)
         tier.submit_store(job)
