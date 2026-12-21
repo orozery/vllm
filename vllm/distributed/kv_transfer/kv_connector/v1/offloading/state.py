@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import hashlib
+from bisect import insort
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, overload
@@ -22,12 +24,15 @@ from vllm.v1.core.single_type_kv_cache_manager import (
 )
 from vllm.v1.kv_cache_interface import KVCacheConfig, ManagerConfig
 from vllm.v1.kv_offload.base import (
+    CacheEntry,
+    EntryHit,
     Locality,
     Medium,
     OffloadingSpec,
     OffloadKey,
     ReqContext,
     RequestOffloadingContext,
+    SegmentBoundaries,
     StoreTrigger,
     TierFilter,
     TierMatcher,
@@ -41,8 +46,33 @@ from vllm.v1.request import Request
 logger = init_logger(__name__)
 
 KV_LOAD_TIERS_KEY = "kv_load_tiers"
+KV_SEGMENT_ENDS_KEY = "kv_segment_ends"
 MATCHER_MEDIUM_KEY = "medium"
 MATCHER_LOCALITY_KEY = "locality"
+
+
+def parse_segment_ends(params: dict[str, Any] | None) -> tuple[int, ...]:
+    """Parse the router's segment ends, in prompt tokens.
+
+    Hints are advisory and untrusted: a malformed list is ignored, and
+    correctness never depends on it, since a hit is checked by hash.
+    """
+    raw = params.get(KV_SEGMENT_ENDS_KEY) if params else None
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)):
+        logger.debug("Ignoring kv_segment_ends: expected a list, got %r", raw)
+        return ()
+    ends: list[int] = []
+    for end in raw:
+        if type(end) is not int or end <= 0:
+            logger.debug("Ignoring kv_segment_ends: bad offset %r", end)
+            return ()
+        if ends and end <= ends[-1]:
+            logger.debug("Ignoring kv_segment_ends: not increasing at %r", end)
+            return ()
+        ends.append(end)
+    return tuple(ends)
 
 
 class GroupOffloadConfig(NamedTuple):
@@ -125,6 +155,14 @@ class SchedulerOffloadConfig(NamedTuple):
     num_hash_lookahead_tokens: int = 0
     cache_hit_alignment_tokens: int | None = None
     store_triggers: tuple[StoreTrigger, ...] = (StoreTrigger.ON_COMPUTE,)
+    segment_boundaries: SegmentBoundaries = SegmentBoundaries.CHUNK
+    # Whether KV events are published, so entries carry their chunk keys.
+    enable_kv_events: bool = False
+
+    @property
+    def supports_entries(self) -> bool:
+        """Whether the connector stores multi-chunk entries."""
+        return self.segment_boundaries is SegmentBoundaries.TURN
 
     @property
     def supports_handoff(self) -> bool:
@@ -268,9 +306,33 @@ class SchedulerOffloadConfig(NamedTuple):
             )
             sync_load_budget_bytes = 0
 
+        segment_boundaries = SegmentBoundaries.from_config(
+            spec.extra_config.get("segment_boundaries")
+        )
+        if segment_boundaries is SegmentBoundaries.TURN:
+            unsupported_groups = [
+                config.group_idx
+                for config in kv_group_configs
+                if config.sliding_window_size_in_chunks is not None
+                or config.requires_cow_source
+            ]
+            if unsupported_groups:
+                raise ValueError(
+                    "segment_boundaries='turn' supports full-attention groups "
+                    f"only; group(s) {unsupported_groups} are windowed or "
+                    "recurrent"
+                )
+            if retention_interval not in (None, 0):
+                raise ValueError(
+                    "segment_boundaries='turn' does not support "
+                    "prefix_cache_retention_interval"
+                )
+
         return cls(
             num_workers=vllm_config.parallel_config.world_size,
             kv_group_configs=kv_group_configs,
+            segment_boundaries=segment_boundaries,
+            enable_kv_events=spec.kv_events_config.enable_kv_cache_events,
             blocks_per_chunk=spec.blocks_per_chunk,
             tokens_per_hash=spec.tokens_per_hash,
             offload_prompt_only=spec.offload_prompt_only,
@@ -538,9 +600,15 @@ class RequestOffloadState:
     # Sources returned by the commit, kept for
     # get_external_cache_hit_sources().
     load_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
+    # Committed readable chunk counts, by entry key, for loading entry ranges.
+    load_entry_hits: dict[OffloadKey, EntryHit] = field(default_factory=dict)
     # Context captured at request_finished() and reused by post-finish calls.
     finished_context: ReqContext | None = None
     key_index: _RequestKeyIndex = field(init=False)
+    # Segment starts in chunks per config group, ascending with a leading 0.
+    _boundary_chunks: dict[int, list[int]] = field(init=False, repr=False)
+    # Derived entry keys, by (config group, start chunk, stop chunk).
+    _entry_keys: dict[tuple[int, int, int], OffloadKey] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         hashes = self.req.block_hashes
@@ -563,6 +631,21 @@ class RequestOffloadState:
         )
         params = self.req.kv_transfer_params
         self.load_tier_filter = parse_load_tier_filter(params)
+        self._entry_keys = {}
+        self._boundary_chunks = {}
+        if self.config.supports_entries:
+            # Hints are floored to each group's chunk boundary; offsets that
+            # collapse onto one boundary merge.
+            ends = parse_segment_ends(params)
+            for config_group_idx, group in enumerate(self.config.kv_group_configs):
+                chunk_ends = {
+                    end // group.tokens_per_chunk
+                    for end in ends
+                    if end < self.req.num_prompt_tokens
+                }
+                self._boundary_chunks[config_group_idx] = [0] + sorted(
+                    chunk for chunk in chunk_ends if chunk > 0
+                )
 
         # NOTE: This field is experimental and subject to change in the future.
         raw = params.get("max_load_tokens") if params else None
@@ -665,6 +748,93 @@ class RequestOffloadState:
         key = self.boundary_key(group_idx, boundary_tokens)
         self.key_index.positions[key] = boundary_tokens
         return key
+
+    # --- segments and entries ---
+
+    def boundary_chunks(self, config_group_idx: int) -> list[int]:
+        """The request's segment starts, in chunks of the config group."""
+        return self._boundary_chunks.get(config_group_idx, [0])
+
+    def add_boundary_tokens(self, tokens: int) -> None:
+        """End the open segment at `tokens`, for example at a preemption."""
+        if not self.config.supports_entries:
+            return
+        for config_group_idx, group in enumerate(self.config.kv_group_configs):
+            chunk = tokens // group.tokens_per_chunk
+            if chunk <= 0:
+                continue
+            chunks = self._boundary_chunks.setdefault(config_group_idx, [0])
+            if chunk not in chunks:
+                insort(chunks, chunk)
+
+    def entry_key(
+        self,
+        config_group_idx: int,
+        start: int,
+        stop: int,
+        group_state: RequestGroupState,
+    ) -> OffloadKey:
+        """The key of the entry covering chunks [start, stop), and its
+        position at the entry's end for eviction order."""
+        cached = self._entry_keys.get((config_group_idx, start, stop))
+        if cached is not None:
+            return cached
+        first = group_state.offload_keys[start]
+        if stop - start == 1:
+            key = first
+        else:
+            # The first key fixes where the entry starts; the last fixes every
+            # token before its end, so both together fix the entry's content.
+            last = group_state.offload_keys[stop - 1]
+            digest = hashlib.sha256(first + last).digest()
+            key = make_offload_key(digest, get_offload_group_idx(first))
+        self._entry_keys[(config_group_idx, start, stop)] = key
+        group = self.config.kv_group_configs[config_group_idx]
+        # Entries refresh prefix-first, so suffixes (larger positions) age out
+        # first.
+        self.key_index.positions[key] = stop * group.tokens_per_chunk
+        return key
+
+    def open_end_chunk(self, config_group_idx: int) -> int:
+        """The last chunk of the request's last full segment, if it stays open."""
+        group = self.config.kv_group_configs[config_group_idx]
+        group_state = self.group_states[config_group_idx]
+        return min(
+            len(group_state.offload_keys),
+            self.num_offloadable_tokens(self.req.num_tokens) // group.tokens_per_chunk,
+        )
+
+    def entry_spans(
+        self, config_group_idx: int, num_chunks: int
+    ) -> Iterator[tuple[int, int]]:
+        """The spans of the request's segments, up to `num_chunks` chunks.
+
+        The last span runs to `num_chunks`: its end is not fixed until the
+        request finishes, or a preemption adds a boundary.
+        """
+        starts = self.boundary_chunks(config_group_idx)
+        for idx, start in enumerate(starts):
+            if start >= num_chunks:
+                break
+            stop = starts[idx + 1] if idx + 1 < len(starts) else num_chunks
+            stop = min(stop, num_chunks)
+            if stop > start:
+                yield start, stop
+
+    def make_entry(
+        self,
+        config_group_idx: int,
+        start: int,
+        stop: int,
+        *,
+        with_event_keys: bool,
+    ) -> CacheEntry:
+        group_state = self.group_states[config_group_idx]
+        key = self.entry_key(config_group_idx, start, stop, group_state)
+        event_keys = (
+            list(group_state.offload_keys[start:stop]) if with_event_keys else None
+        )
+        return CacheEntry(key, num_chunks=stop - start, event_keys=event_keys)
 
     def update_num_hit_chunks(self, num_cached_tokens: int) -> None:
         for group_config, group_state in zip(

@@ -171,6 +171,27 @@ class OffloadingParent(ABC):
         """
 
 
+class SegmentBoundaries(Enum):
+    """Where the connector splits a request into cache entries."""
+
+    # One entry per chunk: today's per-block behavior.
+    CHUNK = "chunk"
+    # One entry per segment: router hints, else local history.
+    TURN = "turn"
+
+    @classmethod
+    def from_config(cls, raw: Any) -> "SegmentBoundaries":
+        if raw is None:
+            return cls.CHUNK
+        try:
+            return cls(raw)
+        except ValueError:
+            valid = ", ".join(boundary.value for boundary in cls)
+            raise ValueError(
+                f"Invalid segment_boundaries {raw!r}; expected one of {valid}"
+            ) from None
+
+
 class StoreTrigger(Enum):
     """Why the connector asks the manager to store the keys."""
 
@@ -920,6 +941,7 @@ class OffloadingSpec(ABC):
         {
             "access_mode",
             "offload_prompt_only",
+            "segment_boundaries",
             "self_describing_kv_events",
             "store_trigger",
         }

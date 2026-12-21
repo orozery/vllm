@@ -20,6 +20,7 @@ from vllm.v1.core.kv_cache_coordinator import replay_boundaries
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_offload.base import (
+    CacheEntry,
     GPULoadStoreSpec,
     OffloadKey,
     PrepareStoreOutput,
@@ -177,8 +178,6 @@ def add_store_job(
     sink: StoreJobSink,
 ) -> None:
     """Build the GPU spec and fencing lists for accepted keys and add the job."""
-    req = req_status.req
-    blocks_per_chunk = config.blocks_per_chunk
     ordered_keys = tuple(dict.fromkeys(stored_keys(store_output)))
     keys_to_store = set(ordered_keys)
 
@@ -188,6 +187,71 @@ def add_store_job(
     for key, (group_idx, chunk_idx) in zip(offered_keys, offered_chunks, strict=True):
         if key in keys_to_store:
             store_chunks[group_idx].append((chunk_idx, key))
+
+    _add_job_from_chunks(
+        config,
+        events_tracker,
+        req_status,
+        store_chunks,
+        ordered_keys,
+        store_output,
+        sink,
+    )
+
+
+def add_entry_store_job(
+    config: SchedulerOffloadConfig,
+    events_tracker: OffloadingEventsTracker,
+    req_status: RequestOffloadState,
+    offered: Sequence[CacheEntry],
+    spans: Sequence[tuple[int, int, int]],
+    store_output: PrepareStoreOutput,
+    sink: StoreJobSink,
+) -> None:
+    """Build the GPU spec for the written entry ranges and add the job."""
+    accepted = {chunk_range.key: chunk_range for chunk_range in store_output.ranges}
+    ordered_keys = tuple(
+        dict.fromkeys(chunk_range.key for chunk_range in store_output.ranges)
+    )
+    store_chunks: list[list[tuple[int, OffloadKey]]] = [
+        [] for _ in config.kv_group_configs
+    ]
+    for entry, (config_group_idx, entry_start, _) in zip(offered, spans, strict=True):
+        chunk_range = accepted.get(entry.key)
+        if chunk_range is None:
+            continue
+        for offset in range(chunk_range.start, chunk_range.stop):
+            chunk_idx = entry_start + offset
+            store_chunks[config_group_idx].append(
+                (
+                    chunk_idx,
+                    req_status.group_states[config_group_idx].offload_keys[chunk_idx],
+                )
+            )
+
+    _add_job_from_chunks(
+        config,
+        events_tracker,
+        req_status,
+        store_chunks,
+        ordered_keys,
+        store_output,
+        sink,
+    )
+
+
+def _add_job_from_chunks(
+    config: SchedulerOffloadConfig,
+    events_tracker: OffloadingEventsTracker,
+    req_status: RequestOffloadState,
+    store_chunks: Sequence[Sequence[tuple[int, OffloadKey]]],
+    ordered_keys: Sequence[OffloadKey],
+    store_output: PrepareStoreOutput,
+    sink: StoreJobSink,
+) -> None:
+    """Build the GPU spec and fencing lists for the chunks to write."""
+    req = req_status.req
+    blocks_per_chunk = config.blocks_per_chunk
 
     group_sizes: list[int] = []
     block_indices: list[int] = []
@@ -238,6 +302,96 @@ def add_store_job(
         fenced_block_ids=fenced_block_ids or None,
         deferred_fence_block_ids=deferred_fence_block_ids or None,
     )
+
+
+class StoreEntryCandidates(NamedTuple):
+    """The completed segments of a request that a trigger can store."""
+
+    num_offloadable_tokens: int
+    entries: list[CacheEntry]
+    # (config_group_idx, start_chunk_idx, stop_chunk_idx) of each entry
+    spans: list[tuple[int, int, int]]
+
+
+def select_store_entries(
+    config: SchedulerOffloadConfig,
+    scheduler_output: SchedulerOutput | None,
+    req_status: RequestOffloadState,
+    start_chunk_idxs: Sequence[int],
+    *,
+    num_offloadable_tokens: int | None = None,
+) -> StoreEntryCandidates:
+    """Select the completed segments of a request, from the given chunk of
+    each group.
+
+    The open segment is offered only once the request finishes, or once a
+    boundary (a preemption point) closes it.
+    """
+    req = req_status.req
+    if num_offloadable_tokens is None:
+        if req.status is RequestStatus.FINISHED_ABORTED:
+            num_tokens_after_batch = req.num_computed_tokens
+        elif req.is_finished():
+            num_tokens_after_batch = _committed_num_tokens(req)
+        else:
+            assert scheduler_output is not None
+            num_scheduled_tokens = scheduler_output.num_scheduled_tokens[req.request_id]
+            num_tokens_after_batch = req.num_computed_tokens + num_scheduled_tokens
+        num_offloadable_tokens = req_status.num_offloadable_tokens(
+            num_tokens_after_batch
+        )
+    finished = req.is_finished()
+    reachable_boundaries = store_boundaries(config, req)
+
+    entries: list[CacheEntry] = []
+    spans: list[tuple[int, int, int]] = []
+    for config_group_idx, (group_config, group_state, stored_chunk_idx) in enumerate(
+        zip(config.kv_group_configs, req_status.group_states, start_chunk_idxs)
+    ):
+        num_chunks = req_status.storable_chunks(
+            group_config, group_state, num_offloadable_tokens
+        )
+        boundary_starts = req_status.boundary_chunks(config_group_idx)
+        for idx, entry_start in enumerate(boundary_starts):
+            if idx + 1 < len(boundary_starts):
+                entry_stop = boundary_starts[idx + 1]
+                if entry_stop > num_chunks:
+                    # The segment is not complete yet.
+                    break
+            elif finished:
+                entry_stop = num_chunks
+            else:
+                # The open segment's end is not fixed yet.
+                break
+            if entry_stop <= stored_chunk_idx:
+                continue
+            from_chunk = max(entry_start, stored_chunk_idx)
+            chunks = list(
+                iter_store_chunks(
+                    config,
+                    group_config,
+                    group_state,
+                    from_chunk,
+                    entry_stop,
+                    final_segment_end_chunk_idx=(
+                        num_chunks if config.retention_interval is None else None
+                    ),
+                    reachable_boundaries=reachable_boundaries,
+                )
+            )
+            if chunks != list(range(from_chunk, entry_stop)):
+                # A hole (a reused source block) ends the entry.
+                break
+            entries.append(
+                req_status.make_entry(
+                    config_group_idx,
+                    entry_start,
+                    entry_stop,
+                    with_event_keys=config.enable_kv_events,
+                )
+            )
+            spans.append((config_group_idx, entry_start, entry_stop))
+    return StoreEntryCandidates(num_offloadable_tokens, entries, spans)
 
 
 def store_boundaries(

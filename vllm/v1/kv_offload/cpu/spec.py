@@ -18,6 +18,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingParent,
     OffloadingSpec,
     OffloadingWorker,
+    SegmentBoundaries,
     StoreTrigger,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
@@ -295,13 +296,22 @@ class CPUOffloadingSpec(OffloadingSpec):
 
     def _cpu_manager_kwargs(self) -> dict[str, Any]:
         """CPUOffloadingManager arguments derived from extra_config."""
+        store_threshold = int(self.extra_config.get("store_threshold", 0))
+        boundaries = SegmentBoundaries.from_config(
+            self.extra_config.get("segment_boundaries")
+        )
+        if store_threshold >= 2 and boundaries is SegmentBoundaries.TURN:
+            raise ValueError(
+                "segment_boundaries='turn' does not support store_threshold: "
+                "per-key admission would leave gaps"
+            )
         return {
             "cache_policy": self.eviction_policy,
             "cache_policy_module_path": self.cache_policy_module_path,
             "enable_events": self.kv_events_config.enable_kv_cache_events,
             # How many times a chunk must be offered before it is eligible
             # for offloading. Values < 2 disable filtering (0 is the default).
-            "store_threshold": int(self.extra_config.get("store_threshold", 0)),
+            "store_threshold": store_threshold,
             # Maximum entries in the internal tracker's LRU table.
             "max_tracker_size": int(self.extra_config.get("max_tracker_size", 64_000)),
             "info": self.cpu_info,

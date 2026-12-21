@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from typing import ClassVar, Protocol
 
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
@@ -17,6 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 )
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_offload.base import (
+    CacheEntry,
     GPULoadStoreSpec,
     LoadStoreSpec,
     OffloadKey,
@@ -46,10 +47,28 @@ class StoreJobSink(Protocol):
         *,
         drain: bool = False,
     ) -> PrepareStoreOutput | None:
-        """Offer keys to the manager, with the trigger of this handler.
+        """Offer one-chunk entries to the manager, with the trigger of this
+        handler.
 
         Args:
             keys: the chunks to store.
+            req_context: per-request context.
+            drain: whether this offer continues a finished request's tail.
+
+        """
+        ...
+
+    def prepare_store_entries(
+        self,
+        entries: Sequence[CacheEntry],
+        req_context: ReqContext,
+        *,
+        drain: bool = False,
+    ) -> PrepareStoreOutput | None:
+        """Offer entries to the manager, with the trigger of this handler.
+
+        Args:
+            entries: the entries to store, prefixes first.
             req_context: per-request context.
             drain: whether this offer continues a finished request's tail.
 

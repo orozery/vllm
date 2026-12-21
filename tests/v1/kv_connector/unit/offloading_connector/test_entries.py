@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Segment boundaries and cache entries built by the connector."""
+
+import pytest
+import torch
+
+from tests.v1.kv_connector.unit.offloading_connector.test_config import (
+    _make_kv_cache_config,
+    _make_vllm_config,
+)
+from tests.v1.kv_connector.unit.offloading_connector.utils import (
+    MockOffloadingSpec,
+    make_kv_cache_group,
+    sliding_window_layer,
+)
+from tests.v1.kv_connector.unit.utils import create_request
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+    build_offloading_config,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
+    RequestOffloadState,
+    SchedulerOffloadConfig,
+    SegmentBoundaries,
+    parse_segment_ends,
+)
+from vllm.v1.core.kv_cache_utils import BlockHash
+from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_offload.base import RequestOffloadingContext
+
+
+def _make_config(
+    kv_cache_config: KVCacheConfig | None = None,
+    **extra_config: object,
+) -> SchedulerOffloadConfig:
+    if kv_cache_config is None:
+        kv_cache_config = _make_kv_cache_config()
+    config = _make_vllm_config(extra_config=dict(extra_config))
+    offloading_config = build_offloading_config(config, kv_cache_config)
+    return SchedulerOffloadConfig.from_spec(
+        MockOffloadingSpec(offloading_config), config, kv_cache_config
+    )
+
+
+def _make_turn_status(
+    hints: list[int] | None,
+    *,
+    num_tokens: int = 128,
+    block_size: int = 16,
+) -> RequestOffloadState:
+    request = create_request(num_tokens=num_tokens, block_size=block_size)
+    request.kv_transfer_params = None if hints is None else {"kv_segment_ends": hints}
+    request.block_hashes = [
+        BlockHash(f"h{idx}".encode()) for idx in range(num_tokens // block_size)
+    ]
+    return RequestOffloadState(
+        config=_make_config(segment_boundaries="turn"),
+        req=request,
+        offloading_context=RequestOffloadingContext(),
+    )
+
+
+def test_segment_ends_parse_rejects_malformed_hints():
+    assert parse_segment_ends({"kv_segment_ends": [32, 64]}) == (32, 64)
+    assert parse_segment_ends(None) == ()
+    assert parse_segment_ends({}) == ()
+    # Not a list.
+    assert parse_segment_ends({"kv_segment_ends": 32}) == ()
+    # Not increasing (equal and decreasing), or not a positive int.
+    assert parse_segment_ends({"kv_segment_ends": [32, 32]}) == ()
+    assert parse_segment_ends({"kv_segment_ends": [64, 32]}) == ()
+    assert parse_segment_ends({"kv_segment_ends": [32, True]}) == ()
+    assert parse_segment_ends({"kv_segment_ends": [0, 32]}) == ()
+
+
+def test_segment_boundaries_default_is_chunk():
+    assert SegmentBoundaries.from_config(None) is SegmentBoundaries.CHUNK
+    assert SegmentBoundaries.from_config("turn") is SegmentBoundaries.TURN
+    with pytest.raises(ValueError, match="segment_boundaries"):
+        SegmentBoundaries.from_config("block")
+
+
+def test_turn_refuses_windowed_groups():
+    spec_kwargs = dict(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            make_kv_cache_group(
+                ["layer"], sliding_window_layer(**spec_kwargs, sliding_window=32)
+            )
+        ],
+    )
+    with pytest.raises(ValueError, match="full-attention"):
+        _make_config(kv_cache_config, segment_boundaries="turn")
+
+
+def test_turn_entries_follow_hint_boundaries():
+    req_status = _make_turn_status([48, 96])
+    group_state = req_status.group_states[0]
+
+    # Hints floor to the group's chunk boundary; 48 and 96 are 3 and 6 chunks.
+    assert req_status.boundary_chunks(0) == [0, 3, 6]
+    assert req_status.open_end_chunk(0) == 8
+    assert list(req_status.entry_spans(0, req_status.open_end_chunk(0))) == [
+        (0, 3),
+        (3, 6),
+        (6, 8),
+    ]
+
+    first = req_status.make_entry(0, 0, 3, with_event_keys=True)
+    assert first.num_chunks == 3
+    assert first.event_keys == list(group_state.offload_keys[0:3])
+    # The entry's first and last keys fix its content.
+    assert first.key != group_state.offload_keys[0]
+    assert req_status.key_index.positions[first.key] == 3 * 16
+
+    # A one-chunk entry's key is its chunk's key.
+    single = req_status.make_entry(0, 6, 7, with_event_keys=False)
+    assert single.key == group_state.offload_keys[6]
+    assert single.event_keys is None
+
+
+def test_turn_without_hints_is_one_open_entry():
+    req_status = _make_turn_status(None)
+    assert req_status.boundary_chunks(0) == [0]
+    assert list(req_status.entry_spans(0, 4)) == [(0, 4)]
+
+
+def test_preemption_point_becomes_a_boundary():
+    req_status = _make_turn_status([96])
+    req_status.add_boundary_tokens(48)
+    assert req_status.boundary_chunks(0) == [0, 3, 6]
+    assert list(req_status.entry_spans(0, 8)) == [(0, 3), (3, 6), (6, 8)]

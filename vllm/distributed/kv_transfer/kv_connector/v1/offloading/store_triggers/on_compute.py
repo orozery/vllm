@@ -26,9 +26,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boun
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
     StoreCandidates,
+    add_entry_store_job,
     add_store_job,
     final_swa_tail_start_chunk,
     select_store_candidates,
+    select_store_entries,
 )
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -90,6 +92,27 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         # checkpointed up to the hit, so it must still be offered.
         if req_status.offloading_context.policy != OffloadPolicy.CHUNK_LEVEL:
             return
+        if self._config.supports_entries:
+            # The entry holding the hit boundary still has newly computed
+            # chunks, so store it whole.
+            starts: list[int] = []
+            for config_group_idx, group_config in enumerate(
+                self._config.kv_group_configs
+            ):
+                hit_chunk = num_cached_tokens // group_config.tokens_per_chunk
+                start = hit_chunk
+                for entry_start, entry_stop in req_status.entry_spans(
+                    config_group_idx,
+                    req_status.open_end_chunk(config_group_idx),
+                ):
+                    if entry_start < hit_chunk < entry_stop:
+                        start = entry_start
+                        break
+                    if entry_start >= hit_chunk:
+                        break
+                starts.append(start)
+            self._next_stored_chunk_idxs[req_status.req.request_id] = starts
+            return
         self._next_stored_chunk_idxs[req_status.req.request_id] = [
             num_cached_tokens // group_config.tokens_per_chunk
             for group_config in self._config.kv_group_configs
@@ -126,6 +149,18 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         next_idxs = self._next_stored_chunk_idxs.get(req_status.req.request_id)
         if next_idxs is None:
             return 0
+        if self._config.supports_entries:
+            # The entry a resumed store extends starts below the stored
+            # progress, and the store reads its blocks from there.
+            next_idx = next_idxs[config_group_idx]
+            for entry_start, entry_stop in req_status.entry_spans(
+                config_group_idx, req_status.open_end_chunk(config_group_idx)
+            ):
+                if entry_start <= next_idx < entry_stop:
+                    return entry_start
+                if entry_start > next_idx:
+                    break
+            return next_idx
         # The final SWA tail at finish can start below the stored progress.
         tail_start = final_swa_tail_start_chunk(
             self._config, req_status, config_group_idx
@@ -255,6 +290,10 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         """
         req_id = req_status.req.request_id
         next_idxs = self._next_idxs(req_status)
+        if self._config.supports_entries:
+            return self._offer_entries(
+                req_status, scheduler_output, sink, next_idxs, drain=drain
+            )
         candidates = select_store_candidates(
             self._config,
             scheduler_output,
@@ -328,6 +367,79 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             sink,
         )
         return _OfferResult(not store_output.keys_to_retry, dropped, True)
+
+    def _offer_entries(
+        self,
+        req_status: RequestOffloadState,
+        scheduler_output: SchedulerOutput,
+        sink: StoreJobSink,
+        next_idxs: list[int],
+        *,
+        drain: bool,
+    ) -> _OfferResult:
+        """Offer the request's completed segments and make their store job."""
+        req_id = req_status.req.request_id
+        candidates = select_store_entries(
+            self._config, scheduler_output, req_status, next_idxs
+        )
+        dropped: frozenset[tuple[int, int]] = frozenset()
+        if not candidates.entries:
+            return _OfferResult(True, dropped)
+
+        store_output = sink.prepare_store_entries(
+            candidates.entries, req_status.make_req_context(), drain=drain
+        )
+        if store_output is None:
+            if not drain:
+                logger.warning("Request %s: cannot store entries", req_id)
+                sink.record_allocation_failure()
+            return _OfferResult(False, dropped)
+
+        retried = set(store_output.keys_to_retry)
+        accepted = {chunk_range.key: chunk_range for chunk_range in store_output.ranges}
+        short = False
+        stopped_groups: set[int] = set()
+        per_group_next: dict[int, int] = {}
+        for entry, (config_group_idx, entry_start, entry_stop) in zip(
+            candidates.entries, candidates.spans, strict=True
+        ):
+            if config_group_idx in stopped_groups:
+                continue
+            if entry.key in retried:
+                stopped_groups.add(config_group_idx)
+                per_group_next.setdefault(config_group_idx, entry_start)
+                continue
+            chunk_range = accepted.get(entry.key)
+            # An entry whose write is already in flight counts as stored for
+            # this request: the earlier job completes it.
+            written_stop = (
+                entry_stop if chunk_range is None else entry_start + chunk_range.stop
+            )
+            per_group_next[config_group_idx] = max(
+                per_group_next.get(config_group_idx, next_idxs[config_group_idx]),
+                written_stop,
+            )
+            if (
+                chunk_range is not None
+                and chunk_range.stop - chunk_range.start < entry.num_chunks
+            ):
+                short = True
+        for config_group_idx, progress in per_group_next.items():
+            next_idxs[config_group_idx] = max(next_idxs[config_group_idx], progress)
+
+        if store_output.ranges:
+            add_entry_store_job(
+                self._config,
+                self._events_tracker,
+                req_status,
+                candidates.entries,
+                candidates.spans,
+                store_output,
+                sink,
+            )
+        return _OfferResult(
+            not retried and not short, dropped, bool(store_output.ranges)
+        )
 
     def _dropped_pending_chunks(
         self,

@@ -26,8 +26,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boun
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.candidates import (  # noqa: E501
     KeyChunk,
+    add_entry_store_job,
     add_store_job,
     iter_store_chunks,
+    select_store_entries,
     store_boundaries,
 )
 from vllm.logger import init_logger
@@ -167,6 +169,10 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
                 sink,
             )
 
+        if self._config.supports_entries:
+            self._offer_preempted_entries(req_status, num_offloadable, sink)
+            return
+
         boundaries = store_boundaries(
             self._config, req_status.req, resume_tokens=num_offloadable
         )
@@ -218,6 +224,47 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
             req_status,
             candidate_keys,
             key_chunks,
+            store_output,
+            sink,
+        )
+
+    def _offer_preempted_entries(
+        self,
+        req_status: RequestOffloadState,
+        num_offloadable: int,
+        sink: StoreJobSink,
+    ) -> None:
+        """Spill the segments completed at the preemption point, which becomes
+        a boundary of the request."""
+        req_id = req_status.req.request_id
+        req_status.add_boundary_tokens(num_offloadable)
+        candidates = select_store_entries(
+            self._config,
+            None,
+            req_status,
+            [0] * len(self._config.kv_group_configs),
+            num_offloadable_tokens=num_offloadable,
+        )
+        if not candidates.entries:
+            return
+        store_output = sink.prepare_store_entries(
+            candidates.entries, req_status.make_req_context()
+        )
+        if store_output is None:
+            logger.debug("Request %s: preemption entry store declined", req_id)
+            sink.record_allocation_failure()
+            return
+        if store_output.keys_to_retry:
+            # A preemption spill is not offered again.
+            sink.record_allocation_failure()
+        if not stored_keys(store_output):
+            return
+        add_entry_store_job(
+            self._config,
+            self._events_tracker,
+            req_status,
+            candidates.entries,
+            candidates.spans,
             store_output,
             sink,
         )

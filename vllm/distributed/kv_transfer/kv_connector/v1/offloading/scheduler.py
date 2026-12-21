@@ -62,6 +62,7 @@ from vllm.v1.kv_offload.base import (
     CacheEntry,
     ChunkRange,
     CompletedTransfer,
+    EntryLookup,
     GPULoadStoreSpec,
     LoadStoreSpec,
     LookupResult,
@@ -139,6 +140,26 @@ def _ensure_results(
     results.update(zip(missing, (entry_result.result for entry_result in fetched)))
 
 
+def _ensure_entry_results(
+    manager: OffloadingManager,
+    results: dict[OffloadKey, EntryLookup],
+    keys: Iterable[OffloadKey],
+    req_context: ReqContext,
+    *,
+    record_sync: bool = True,
+) -> None:
+    """Fetch entry lookups the walk has not learned yet, keeping their counts."""
+    missing = [key for key in keys if key not in results]
+    if not missing:
+        return
+    if record_sync:
+        fetched = manager.lookup(missing, req_context)
+    else:
+        fetched = manager.lookup(missing, req_context, record_sync=False)
+    assert len(fetched) == len(missing), "lookup must answer every key"
+    results.update(zip(missing, fetched))
+
+
 def _probe_samples(num_keys: int) -> list[int]:
     """Slice positions the one-call miss test checks: the first key, powers of
     two, and the last. A prefix-shaped hit then costs at most twice its length
@@ -161,6 +182,15 @@ class _GroupScan(NamedTuple):
     end_chunk_idx: int
     # The walk's max hit size after this group's chunk and load caps.
     max_hit_size_tokens: int
+
+
+class _EntryLoadRange(NamedTuple):
+    """One entry's chunk range in a load, and where it sits in the entry."""
+
+    range: ChunkRange
+    config_group_idx: int
+    entry_start: int
+    entry_stop: int
 
 
 def _create_req_context(req: Request) -> ReqContext:
@@ -232,7 +262,17 @@ class _StoreJobSink:
         *,
         drain: bool = False,
     ) -> PrepareStoreOutput | None:
-        entries = [CacheEntry(key) for key in keys]
+        return self.prepare_store_entries(
+            [CacheEntry(key) for key in keys], req_context, drain=drain
+        )
+
+    def prepare_store_entries(
+        self,
+        entries: Sequence[CacheEntry],
+        req_context: ReqContext,
+        *,
+        drain: bool = False,
+    ) -> PrepareStoreOutput | None:
         return self._scheduler.manager.prepare_store(
             entries, req_context, trigger=self._trigger, drain=drain
         )
@@ -306,6 +346,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
             if group.host_resident in offload_pool_kinds
         )
         self.manager: OffloadingManager = spec.get_manager(self)
+        if self.config.supports_entries and not self.manager.supports_multi_chunk:
+            raise ValueError(
+                "segment_boundaries='turn' needs a manager that stores "
+                f"multi-chunk entries; {type(self.manager).__name__} does not"
+            )
         # Under async_init the engine serves without offloading until every
         # worker has reported ready.
         self._offloading_enabled = not spec.async_init
@@ -1111,6 +1156,190 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         return num_hit_tokens, full_attention_hit_boundary
 
+    def _entry_alignment(self) -> int:
+        """The token grid every group's chunk boundary falls on."""
+        return math.lcm(
+            *(group.tokens_per_chunk for group in self.config.kv_group_configs)
+        )
+
+    def _entry_load_ranges(
+        self,
+        req_status: RequestOffloadState,
+        config_group_idx: int,
+        start_chunk_idx: int,
+        end_chunk_idx: int,
+    ) -> list[_EntryLoadRange]:
+        """The entry chunk ranges a load of chunks [start, end) reads."""
+        group_state = req_status.group_states[config_group_idx]
+        assert end_chunk_idx <= req_status.open_end_chunk(config_group_idx), (
+            f"request {req_status.req.request_id} loads chunks past its keyed tokens"
+        )
+        ranges: list[_EntryLoadRange] = []
+        for entry_start, entry_stop in req_status.entry_spans(
+            config_group_idx, req_status.open_end_chunk(config_group_idx)
+        ):
+            if entry_start >= end_chunk_idx:
+                break
+            lo = max(entry_start, start_chunk_idx)
+            hi = min(entry_stop, end_chunk_idx)
+            if hi <= lo:
+                continue
+            key = req_status.entry_key(
+                config_group_idx, entry_start, entry_stop, group_state
+            )
+            ranges.append(
+                _EntryLoadRange(
+                    ChunkRange(key, lo - entry_start, hi - entry_start),
+                    config_group_idx,
+                    entry_start,
+                    entry_stop,
+                )
+            )
+        return ranges
+
+    def _entry_load_ranges_for_tokens(
+        self, req_status: RequestOffloadState, num_cached_tokens: int
+    ) -> list[_EntryLoadRange]:
+        """Every group's entry ranges for a load from the computed tokens."""
+        local_tokens = req_status.num_locally_computed_tokens
+        ranges: list[_EntryLoadRange] = []
+        for config_group_idx, group_config in enumerate(self.config.kv_group_configs):
+            tokens_per_chunk = group_config.tokens_per_chunk
+            ranges.extend(
+                self._entry_load_ranges(
+                    req_status,
+                    config_group_idx,
+                    local_tokens // tokens_per_chunk,
+                    cdiv(num_cached_tokens, tokens_per_chunk),
+                )
+            )
+        return ranges
+
+    def _lookup_entries(
+        self,
+        req_status: RequestOffloadState,
+        max_num_new_tokens: int | None,
+        *,
+        probe: _LookupProbe,
+    ) -> int | None:
+        """Full-attention entry lookup: one key per boundary and group."""
+        local_tokens = req_status.num_locally_computed_tokens
+        max_hit_size_tokens = self._initial_max_hit_size_tokens(
+            req_status, max_num_new_tokens
+        )
+        req_context = req_status.make_req_context(probe.load_tier_filter)
+        probes: dict[OffloadKey, EntryLookup] = {}
+        probed: list[tuple[int, OffloadKey]] = []
+        for config_group_idx in self._lookup_groups:
+            group_config = self.config.kv_group_configs[config_group_idx]
+            group_state = req_status.group_states[config_group_idx]
+            tokens_per_chunk = group_config.tokens_per_chunk
+            end_chunk_idx = min(
+                cdiv(max_hit_size_tokens, tokens_per_chunk),
+                req_status.open_end_chunk(config_group_idx),
+            )
+            for entry_start, entry_stop in req_status.entry_spans(
+                config_group_idx, req_status.open_end_chunk(config_group_idx)
+            ):
+                if entry_stop <= local_tokens // tokens_per_chunk:
+                    continue
+                if entry_start >= end_chunk_idx:
+                    break
+                key = req_status.entry_key(
+                    config_group_idx, entry_start, entry_stop, group_state
+                )
+                probed.append((config_group_idx, key))
+        if not probed:
+            return 0
+        _ensure_entry_results(
+            self.manager,
+            probes,
+            [key for _, key in probed],
+            req_context,
+            record_sync=probe.scheduling,
+        )
+
+        deferred = False
+        hit_end = max_hit_size_tokens
+        for config_group_idx in self._lookup_groups:
+            group_config = self.config.kv_group_configs[config_group_idx]
+            group_state = req_status.group_states[config_group_idx]
+            tokens_per_chunk = group_config.tokens_per_chunk
+            start_chunk_idx = local_tokens // tokens_per_chunk
+            end_chunk_idx = min(
+                cdiv(max_hit_size_tokens, tokens_per_chunk),
+                req_status.open_end_chunk(config_group_idx),
+            )
+            group_end = local_tokens
+            for entry_start, entry_stop in req_status.entry_spans(
+                config_group_idx, req_status.open_end_chunk(config_group_idx)
+            ):
+                if entry_start >= end_chunk_idx:
+                    break
+                hi = min(entry_stop, end_chunk_idx)
+                if hi <= start_chunk_idx:
+                    continue
+                key = req_status.entry_key(
+                    config_group_idx, entry_start, entry_stop, group_state
+                )
+                result = probes[key]
+                if result.result is LookupResult.RETRY:
+                    deferred = True
+                    break
+                if result.result is LookupResult.MISS:
+                    break
+                if result.readable_chunks < hi - entry_start:
+                    group_end = (
+                        entry_start + result.readable_chunks
+                    ) * tokens_per_chunk
+                    break
+                group_end = min(hi * tokens_per_chunk, max_hit_size_tokens)
+                if hi < entry_stop:
+                    break
+            hit_end = min(hit_end, group_end)
+
+        if deferred:
+            logger.debug(
+                "Offloading manager delayed request %s as backend requested",
+                req_status.req.request_id,
+            )
+            return None
+        alignment = self._entry_alignment()
+        hit_end -= hit_end % alignment
+        num_hit_tokens = hit_end - local_tokens
+        if num_hit_tokens <= 0:
+            return 0
+
+        probe.readable_full_attention_boundary = hit_end
+        load_ranges = self._entry_load_ranges_for_tokens(req_status, hit_end)
+        for load_range in load_ranges:
+            chunk_range = load_range.range
+            result = probes.get(chunk_range.key)
+            if (
+                result is not None
+                and result.result is LookupResult.HIT
+                and result.readable_chunks >= chunk_range.stop
+            ):
+                probe.readable_keys.add(chunk_range.key)
+            if (
+                self._chunks_being_loaded is not None
+                and chunk_range.key in self._chunks_being_loaded
+            ):
+                logger.debug(
+                    "Delaying request %s since an entry of its hit is"
+                    " already being loaded",
+                    req_status.req.request_id,
+                )
+                return None
+
+        logger.debug(
+            "Request %s hit %s offloaded tokens after %s GPU hit tokens",
+            req_status.req.request_id,
+            num_hit_tokens,
+            local_tokens,
+        )
+        return num_hit_tokens
+
     def _lookup(
         self,
         req_status: RequestOffloadState,
@@ -1118,6 +1347,20 @@ class OffloadingConnectorScheduler(OffloadingParent):
         *,
         probe: _LookupProbe,
     ) -> int | None:
+        if self.config.supports_entries:
+            num_hit_tokens = self._lookup_entries(
+                req_status, max_num_new_tokens, probe=probe
+            )
+            if probe.scheduling:
+                req_status.junction_boundary = probe.readable_full_attention_boundary
+                if (
+                    num_hit_tokens is not None
+                    and req_status.junction_boundary is not None
+                ):
+                    self._maybe_register_shared_prefix_junction(
+                        req_status, req_status.junction_boundary, num_hit_tokens
+                    )
+            return num_hit_tokens
         req_context = req_status.make_req_context(probe.load_tier_filter)
         results: dict[OffloadKey, LookupResult] = {}
         self._prefetch_lookup(
@@ -1499,6 +1742,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if req_status.load_sources:
             self.manager.commit_hits((), req_status.make_req_context())
             req_status.load_sources = {}
+            req_status.load_entry_hits = {}
         req_status.partial_tail_boundary = None
 
     def _plan_load(
@@ -1558,11 +1802,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
             )
             req_status.partial_tail_boundary = None
             req_status.load_sources = {}
+            req_status.load_entry_hits = {}
             if probe.scheduling:
                 self._pin_junction_for_recompute(req_status)
             return 0
 
         req_status.load_sources = {key: hit.source for key, hit in sources.items()}
+        req_status.load_entry_hits = dict(sources)
         # The walk just looked up every committed key; one it saw pending is
         # still pending, so wait and walk again next step.
         unreadable = [key for key in keys if key not in probe.readable_keys]
@@ -1635,10 +1881,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
             if sources is None:
                 req_status.partial_tail_boundary = None
                 req_status.load_sources = {}
+                req_status.load_entry_hits = {}
                 return 0
         req_status.load_sources = {
             key: hit.source for key, hit in (sources or {}).items()
         }
+        req_status.load_entry_hits = dict(sources or {})
         if lo == floor_idx:
             return floor
         if not self._confirm_readable(req_status, num_cached_tokens, probe):
@@ -1655,6 +1903,38 @@ class OffloadingConnectorScheduler(OffloadingParent):
         `num_cached_tokens` reads is readable, looking up the keys the walks
         have not seen readable."""
         req_context = req_status.make_req_context(probe.load_tier_filter)
+        if self.config.supports_entries:
+            missing_ranges = [
+                load_range
+                for load_range in self._entry_load_ranges_for_tokens(
+                    req_status, num_cached_tokens
+                )
+                if load_range.range.key not in probe.readable_keys
+            ]
+            entry_results: dict[OffloadKey, EntryLookup] = {}
+            _ensure_entry_results(
+                self.manager,
+                entry_results,
+                [load_range.range.key for load_range in missing_ranges],
+                req_context,
+                record_sync=probe.scheduling,
+            )
+            readable = True
+            for load_range in missing_ranges:
+                result = entry_results[load_range.range.key]
+                if probe.scheduling and result.result in (
+                    LookupResult.HIT,
+                    LookupResult.HIT_PENDING,
+                ):
+                    self._record_entry_lookup(req_status, load_range)
+                if (
+                    result.result is LookupResult.HIT
+                    and result.readable_chunks >= load_range.range.stop
+                ):
+                    probe.readable_keys.add(load_range.range.key)
+                else:
+                    readable = False
+            return readable
         missing: list[tuple[GroupOffloadConfig, int, OffloadKey]] = []
         for group_config, group_state, start_chunk_idx in self._load_ranges(
             req_status, num_cached_tokens
@@ -1706,10 +1986,33 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 start_chunk_idx = max(start_chunk_idx, num_chunks - window)
             yield group_config, group_state, start_chunk_idx
 
+    def _record_entry_lookup(
+        self, req_status: RequestOffloadState, load_range: _EntryLoadRange
+    ) -> None:
+        """Record a lookup event for every chunk of a probed entry range."""
+        group_config = self.config.kv_group_configs[load_range.config_group_idx]
+        group_state = req_status.group_states[load_range.config_group_idx]
+        chunk_range = load_range.range
+        for offset in range(chunk_range.start, chunk_range.stop):
+            chunk_idx = load_range.entry_start + offset
+            self._events_tracker.record_lookup(
+                req_status.req,
+                group_config,
+                chunk_idx,
+                group_state.offload_keys[chunk_idx],
+            )
+
     def _keys_to_commit(
         self, req_status: RequestOffloadState, num_cached_tokens: int
     ) -> list[OffloadKey]:
         """Return the offload keys a load to `num_cached_tokens` reads."""
+        if self.config.supports_entries:
+            return [
+                load_range.range.key
+                for load_range in self._entry_load_ranges_for_tokens(
+                    req_status, num_cached_tokens
+                )
+            ]
         return [
             key
             for group_config, group_state, start_chunk_idx in self._load_ranges(
@@ -1891,13 +2194,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
             assert partial_tail_boundary == num_cached_tokens
 
         keys_to_load: list[OffloadKey] = []
+        load_ranges: list[ChunkRange] = []
         req_status.load_key_ranges.clear()
         dst_block_ids: list[int] = []
         # per group
         group_sizes: list[int] = []
         block_indices: list[int] = []
-        for group_config, group_state in zip(
-            self.config.kv_group_configs, req_status.group_states
+        for config_group_idx, (group_config, group_state) in enumerate(
+            zip(self.config.kv_group_configs, req_status.group_states)
         ):
             group_blocks = blocks.blocks[group_config.group_idx]
             tokens_per_block = group_config.tokens_per_block
@@ -1936,31 +2240,72 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 start_chunk_idx = (
                     load_start_gpu_block_idx // self.config.blocks_per_chunk
                 )
-                group_keys_to_load = self._group_load_keys(
-                    req_status,
-                    group_config,
-                    group_state,
-                    num_cached_tokens,
-                    start_chunk_idx,
-                )
-                keys_to_load.extend(group_keys_to_load)
-                if issubclass(group_config.manager_cls, MambaManager):
-                    req_status.load_key_ranges.extend(
-                        (num_locally_computed_tokens, num_cached_tokens, key)
-                        for key in group_keys_to_load
-                    )
-                else:
-                    for chunk_idx, key in enumerate(
-                        group_keys_to_load, start_chunk_idx
+                if self.config.supports_entries:
+                    end_chunk_idx = cdiv(num_cached_tokens, tokens_per_chunk)
+                    for load_range in self._entry_load_ranges(
+                        req_status,
+                        config_group_idx,
+                        start_chunk_idx,
+                        end_chunk_idx,
                     ):
+                        hit = req_status.load_entry_hits.get(load_range.range.key)
+                        assert hit is not None, (
+                            f"request {request.request_id} loads uncommitted "
+                            f"entry {load_range.range.key!r}"
+                        )
+                        assert load_range.range.stop <= hit.readable_chunks, (
+                            f"entry {load_range.range.key!r} committed "
+                            f"{hit.readable_chunks} readable chunks, load needs "
+                            f"{load_range.range.stop}"
+                        )
+                        chunk_range = load_range.range
+                        load_ranges.append(chunk_range)
+                        keys_to_load.append(chunk_range.key)
                         range_start = max(
                             load_start_gpu_block_idx * tokens_per_block,
-                            chunk_idx * tokens_per_chunk,
+                            (load_range.entry_start + chunk_range.start)
+                            * tokens_per_chunk,
                         )
                         range_end = min(
-                            num_cached_tokens, (chunk_idx + 1) * tokens_per_chunk
+                            num_cached_tokens,
+                            (load_range.entry_start + chunk_range.stop)
+                            * tokens_per_chunk,
                         )
-                        req_status.load_key_ranges.append((range_start, range_end, key))
+                        req_status.load_key_ranges.append(
+                            (range_start, range_end, chunk_range.key)
+                        )
+                else:
+                    group_keys_to_load = self._group_load_keys(
+                        req_status,
+                        group_config,
+                        group_state,
+                        num_cached_tokens,
+                        start_chunk_idx,
+                    )
+                    keys_to_load.extend(group_keys_to_load)
+                    load_ranges.extend(
+                        ChunkRange(key, 0, 1) for key in group_keys_to_load
+                    )
+                    if issubclass(group_config.manager_cls, MambaManager):
+                        req_status.load_key_ranges.extend(
+                            (num_locally_computed_tokens, num_cached_tokens, key)
+                            for key in group_keys_to_load
+                        )
+                    else:
+                        for chunk_idx, key in enumerate(
+                            group_keys_to_load, start_chunk_idx
+                        ):
+                            range_start = max(
+                                load_start_gpu_block_idx * tokens_per_block,
+                                chunk_idx * tokens_per_chunk,
+                            )
+                            range_end = min(
+                                num_cached_tokens,
+                                (chunk_idx + 1) * tokens_per_chunk,
+                            )
+                            req_status.load_key_ranges.append(
+                                (range_start, range_end, key)
+                            )
 
             dst_block_ids.extend(
                 block.block_id
@@ -1972,10 +2317,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for handler in self._store_handlers.values():
             handler.on_load_scheduled(req_status, num_cached_tokens)
 
-        src_spec = self.manager.prepare_load(
-            [ChunkRange(key, 0, 1) for key in keys_to_load],
-            req_status.make_req_context(),
-        )
+        src_spec = self.manager.prepare_load(load_ranges, req_status.make_req_context())
         dst_spec = GPULoadStoreSpec(
             dst_block_ids, group_sizes=group_sizes, block_indices=block_indices
         )
