@@ -365,3 +365,34 @@ def test_pin_mmap_region_when_host_register_unsupported_stays_pageable(
         pin_mmap_region(region)
         assert not region.is_pinned
         assert region.pinned_addresses == []
+
+
+def test_local_endpoint_whole_region_pins_every_slot(iid, monkeypatch):
+    calls: list[bool] = []
+    monkeypatch.setattr(endpoint_module, "PIN_MEMORY", True)
+    monkeypatch.setattr(
+        endpoint_module,
+        "pin_mmap_region",
+        lambda _region, worker_slot_only=False, **_kwargs: calls.append(
+            worker_slot_only
+        ),
+    )
+    with _region(iid, num_chunks=4) as region:
+        endpoint = LocalCPUEndpoint(
+            kv_caches=CanonicalKVCaches(
+                tensors=[
+                    CanonicalKVCacheTensor(
+                        tensor=torch.zeros(PAGE_SIZE, dtype=torch.int8),
+                        page_size_bytes=PAGE_SIZE,
+                    )
+                ],
+                group_data_refs=[],
+            ),
+            blocks_per_chunk=1,
+            num_cpu_chunks=4,
+            mmap_region=region,
+            whole_region=True,
+            runtime=MagicMock(spec=DeviceRuntime),
+        )
+        assert calls == [False]
+        endpoint.cleanup()

@@ -20,6 +20,8 @@ Native offload core
   config, factory, async lookup
         ├─ cpu/ primary tier
         │     spec / manager / policy / transfer worker / shared region
+        │     endpoints/ own rows, or remote rows in the head's region
+        │     remote/ transport: export the head region, import it elsewhere
         │        │  ParentManager / SecondaryTierManager
         │        └─ tiering/ secondary tiers (fs, obj, p2p, kvcr, example)
         │              all via the CPU primary
@@ -46,6 +48,8 @@ Native offload core
 | `ParentManager` / `SecondaryTierManager` | One tier's I/O and key translation; the only upward channel from a tier. | Direct GPU memory, holding a lock across a process boundary, heavy scheduler-thread work. |
 | `AsyncLookupManager` | Per-tier background existence probes. | Primary tier or scheduler state. |
 | Store triggers (`on_compute`, `on_handoff`, `on_preemption`) | When finished/prompt/preempted chunks become store jobs. | Other triggers, transfer backends. |
+| `RemoteBackend` (cpu/remote) | One transport for CPU rows on another node: export the head's region, import it, register device memory, build engines. May use the NIXL binding (`vllm.distributed.nixl_utils`) - the transport is the only layer that speaks it. | Policy, scheduling, how the spec sizes the geometry. |
+| `RemoteCPUEndpoint` | This worker's rows inside the head's region. | Transport mechanics; its backend owns those. |
 | FS thread pool | Generic priority executor for disk I/O. | Domain types such as `JobId`. |
 | `canonical_mapping` | Derives canonical byte mappings from vLLM KV layout. Lives in the adapter. | Policy. `kv_offload` imports it today; add no new imports. |
 

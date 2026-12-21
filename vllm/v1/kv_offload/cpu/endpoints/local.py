@@ -150,6 +150,8 @@ class LocalCPUEndpoint(CPUEndpoint):
         num_cpu_chunks: int,
         mmap_region: SharedOffloadRegion | None = None,
         canonical_layout: bool = False,
+        whole_region: bool = False,
+        on_cleanup: Callable[[], None] | None = None,
         defer_host_setup: bool = False,
         prefault_shard: tuple[int, int] | None = None,
         pin_pace: float = 2.0,
@@ -157,13 +159,16 @@ class LocalCPUEndpoint(CPUEndpoint):
     ):
         """defer_host_setup leaves pre-faulting and pinning mmap_region to
         start(); prefault_shard is then the share this worker pre-faults first,
-        and pin_pace paces its pinning (see pin_mmap_region)."""
+        and pin_pace paces its pinning (see pin_mmap_region). whole_region pins
+        every rank's slot, not just this worker's. on_cleanup runs once before
+        the region is released."""
         self._mmap_region = mmap_region
         self._blocks_per_chunk = blocks_per_chunk
         self._layer_refs = kv_caches.group_data_refs
         self._pin_memory = PIN_MEMORY
         self._canonical_layout = canonical_layout
-        self._worker_slot_only = not canonical_layout
+        self._worker_slot_only = not (canonical_layout or whole_region)
+        self._on_cleanup = on_cleanup
         self._defer_host_setup = defer_host_setup and mmap_region is not None
         self._prefault_shard = prefault_shard
         self._pin_pace = pin_pace
@@ -184,7 +189,7 @@ class LocalCPUEndpoint(CPUEndpoint):
                 and self._pin_memory
                 and not self._defer_host_setup
             ):
-                pin_mmap_region(mmap_region, worker_slot_only=not canonical_layout)
+                pin_mmap_region(mmap_region, worker_slot_only=self._worker_slot_only)
             # A deferred region is pinned before is_ready(), or never used.
             self._host_memory_is_pinned = self._pin_memory and (
                 mmap_region is None or mmap_region.is_pinned or self._defer_host_setup
@@ -282,16 +287,29 @@ class LocalCPUEndpoint(CPUEndpoint):
 
     def cleanup(self) -> None:
         self._release_rows()
-        if self._mmap_region is not None:
-            self._mmap_region.cleanup()
-            self._mmap_region = None
+        # The callback may still hold registrations over the region; release it
+        # while the mapping is live, and the region even if it raises.
+        try:
+            self._run_on_cleanup()
+        finally:
+            if self._mmap_region is not None:
+                self._mmap_region.cleanup()
+                self._mmap_region = None
 
     def abort_startup_cleanup(self) -> None:
         """Drop the rows and remove a region from failed startup."""
         self._release_rows()
-        if self._mmap_region is not None:
-            self._mmap_region.abort_startup_cleanup()
-            self._mmap_region = None
+        try:
+            self._run_on_cleanup()
+        finally:
+            if self._mmap_region is not None:
+                self._mmap_region.abort_startup_cleanup()
+                self._mmap_region = None
+
+    def _run_on_cleanup(self) -> None:
+        on_cleanup, self._on_cleanup = self._on_cleanup, None
+        if on_cleanup is not None:
+            on_cleanup()
 
     def _host_setup(self) -> None:
         region = self._mmap_region
