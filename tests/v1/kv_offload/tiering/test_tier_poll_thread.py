@@ -18,7 +18,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import vllm.v1.kv_offload.tiering.manager as tiering_manager
-from tests.v1.kv_offload.conftest import entry_hits, stored_keys
+from tests.v1.kv_offload.conftest import chunk_entries, entry_hits, stored_keys
 from vllm.v1.kv_offload.base import (
     LookupResult,
     Medium,
@@ -864,7 +864,7 @@ def test_commit_hits_pins_readable_keys():
         ctx = ReqContext(req_id="req-1")
         manager.on_new_request(ctx)
         key = OffloadKey(b"k")
-        write = manager.primary_tier.prepare_write([key], ctx)
+        write = manager.primary_tier.prepare_write(chunk_entries([key]), ctx)
         assert write is not None
         manager.primary_tier.complete_write(stored_keys(write), ctx, True)
         assert manager.primary_tier.lookup([key], ctx)[0].result is LookupResult.HIT

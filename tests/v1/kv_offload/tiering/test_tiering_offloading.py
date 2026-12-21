@@ -1720,7 +1720,7 @@ class TestTieringOffloadingManager:
         events = self._promote_with_deferred_release(monkeypatch, chunk)
         ((held,),) = (d.chunk_ids for d in self.manager._deferred_releases.values())
 
-        output = self.primary_tier.prepare_write(chunk, _CTX)
+        output = self.primary_tier.prepare_write(chunk_entries(chunk), _CTX)
         assert output is not None
         assert isinstance(output.store_spec, CPULoadStoreSpec)
         assert list(output.store_spec.chunk_ids) != [held]
@@ -1794,7 +1794,7 @@ class TestTieringOffloadingManager:
         means a chunk the tier may still write to would go unheld."""
         self._start_request()
         chunk = to_keys([5])
-        assert self.primary_tier.prepare_write(chunk, _CTX) is not None
+        assert self.primary_tier.prepare_write(chunk_entries(chunk), _CTX) is not None
         self.primary_tier.complete_write(chunk, _CTX, True)
         with pytest.raises(AssertionError, match="is not a pending write"):
             self.primary_tier.defer_write_release(chunk)
@@ -2232,7 +2232,9 @@ class TestTieringOffloadingManager:
     def test_commit_accepts_residents_while_promotions_held(self, manager_setup):
         resident, secondary = to_keys([45, 46])
         self._start_request()
-        assert self.primary_tier.prepare_write([resident], _CTX) is not None
+        assert (
+            self.primary_tier.prepare_write(chunk_entries([resident]), _CTX) is not None
+        )
         self.primary_tier.complete_write([resident], _CTX, success=True)
         self.secondary_tier1.chunks[secondary] = True
         self.manager._promotions_held = True
@@ -2470,7 +2472,9 @@ class TestTieringOffloadingManager:
         are not evicted and re-promoted every step."""
         resident, secondary = to_keys([42, 43])
         self._start_request()
-        assert self.primary_tier.prepare_write([resident], _CTX) is not None
+        assert (
+            self.primary_tier.prepare_write(chunk_entries([resident]), _CTX) is not None
+        )
         self.primary_tier.complete_write([resident], _CTX, success=True)
         self.secondary_tier1.chunks[secondary] = True
         # The walk finds the secondary copy; the commit promotes it and
@@ -2506,7 +2510,9 @@ class TestTieringOffloadingManager:
         its other pins, and gives them back once nothing it needs is pending."""
         resident, in_flight = to_keys([44, 45])
         self._start_request()
-        assert self.primary_tier.prepare_write([resident], _CTX) is not None
+        assert (
+            self.primary_tier.prepare_write(chunk_entries([resident]), _CTX) is not None
+        )
         self.primary_tier.complete_write([resident], _CTX, success=True)
         writer = ReqContext(req_id="writer")
         self._start_request(writer)
@@ -2729,7 +2735,9 @@ class TestTieringOffloadingManager:
     def test_claim_serves_residents_while_promotions_held(self, manager_setup):
         resident, secondary = to_keys([40, 41])
         self._start_request()
-        assert self.primary_tier.prepare_write([resident], _CTX) is not None
+        assert (
+            self.primary_tier.prepare_write(chunk_entries([resident]), _CTX) is not None
+        )
         self.primary_tier.complete_write([resident], _CTX, success=True)
         self.secondary_tier1.chunks[secondary] = True
         self.manager._promotions_held = True
@@ -2773,7 +2781,9 @@ class TestTieringOffloadingManager:
         self.secondary_tier2.chunks[second] = True
         # Leave one free primary chunk; in-flight writes cannot be evicted.
         for key in to_keys(range(70, 74)):
-            assert self.primary_tier.prepare_write([key], _CTX) is not None
+            assert (
+                self.primary_tier.prepare_write(chunk_entries([key]), _CTX) is not None
+            )
 
         claim = self.manager._claim([first, second], _CTX, 0)
 
@@ -3672,7 +3682,10 @@ class TestTieringOffloadingManager:
             self.manager.complete_store([chunk], _CTX, trigger=trigger, success=True)
             self._simulate_on_schedule_end()
         else:
-            assert self.primary_tier.prepare_write([chunk], _CTX) is not None
+            assert (
+                self.primary_tier.prepare_write(chunk_entries([chunk]), _CTX)
+                is not None
+            )
             self.primary_tier.complete_write([chunk], _CTX, success=True)
         assert self.manager.commit_hits([chunk], _CTX) is not None
         self.manager.on_schedule_end(
@@ -3682,7 +3695,9 @@ class TestTieringOffloadingManager:
         )
         # Evict the key by filling the primary tier.
         for key in to_keys(range(60, 65)):
-            assert self.primary_tier.prepare_write([key], _CTX) is not None
+            assert (
+                self.primary_tier.prepare_write(chunk_entries([key]), _CTX) is not None
+            )
             self.primary_tier.complete_write([key], _CTX, success=True)
         assert self.primary_tier.lookup([chunk], _CTX)[0].result is LookupResult.MISS
 

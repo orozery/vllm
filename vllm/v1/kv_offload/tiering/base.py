@@ -5,14 +5,17 @@
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import numpy as np
 
 from vllm.v1.kv_offload.base import (
+    CacheEntry,
+    ChunkRange,
     ConfigInfoMapping,
+    EntryLookup,
     Locality,
     LookupResult,
     Medium,
@@ -123,6 +126,11 @@ class TransferJob(ABC):
     def chunk_ids(self) -> np.ndarray:
         """Transfer chunk_ids. Raise ValueError if not materialized."""
         pass
+
+    @property
+    def key_ranges(self) -> Mapping[OffloadKey, ChunkRange]:
+        """The chunk range of each transferred key, from its stored prefix."""
+        return {key: ChunkRange(key, 0, 1) for key in self.keys}
 
 
 class ClaimResult(NamedTuple):
@@ -342,6 +350,35 @@ class SecondaryTierManager(ABC):
     # instance built without __init__ (a stub, a test double) readable as
     # readwrite instead of raising; __init__ overrides it from config.
     access_mode: OffloadAccessMode = OffloadAccessMode.READWRITE
+
+    # Whether the tier stores entries of more than one chunk. A tier that does
+    # not sees one-chunk entries only.
+    supports_multi_chunk: ClassVar[bool] = False
+
+    def lookup_entries(
+        self,
+        keys: Sequence[OffloadKey],
+        req_context: ReqContext,
+    ) -> Sequence[EntryLookup]:
+        """Report each entry's readable chunk count. A single-chunk tier
+        answers 0 or 1."""
+        return [
+            EntryLookup(result, 1 if result is LookupResult.HIT else 0)
+            for result in self.lookup(keys, req_context)
+        ]
+
+    def prepare_store(
+        self,
+        entries: Sequence[CacheEntry],
+        req_context: ReqContext,
+    ) -> Mapping[OffloadKey, ChunkRange]:
+        """The chunk range of each entry this tier writes now, from its own
+        stored prefix. A single-chunk tier writes one chunk per absent entry."""
+        ranges: dict[OffloadKey, ChunkRange] = {}
+        for entry in entries:
+            if self.lookup([entry.key], req_context)[0] is LookupResult.MISS:
+                ranges[entry.key] = ChunkRange(entry.key, 0, 1)
+        return ranges
 
     def __init__(
         self,

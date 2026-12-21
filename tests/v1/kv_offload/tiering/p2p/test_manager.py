@@ -835,7 +835,7 @@ def test_pd_partial_promotion_does_not_refetch_tail(manager_lock):
     # An in-flight write leaves only two chunks available for the PD prompt.
     other = ReqContext(req_id="other", kv_transfer_params=None)
     filler = OffloadKey(b"filler")
-    assert primary.prepare_write([filler], other) is not None
+    assert primary.prepare_write(chunk_entries([filler]), other) is not None
     ctx = ReqContext(req_id="pd", kv_transfer_params=_remote_prefiller_kv_params())
     tiering.on_new_request(ctx)
     prompt = [OffloadKey(f"prompt-{i}".encode()) for i in range(3)]
@@ -920,7 +920,7 @@ def test_timed_out_load_holds_chunks_until_abort_ack(monkeypatch, manager_lock):
     key = OffloadKey(b"remote-block")
     ctx = _req_context(_remote_prefiller_kv_params())
     tiering.on_new_request(ctx)
-    prepared = primary.prepare_write([key], ctx)
+    prepared = primary.prepare_write(chunk_entries([key]), ctx)
     assert prepared is not None
     assert isinstance(prepared.store_spec, CPULoadStoreSpec)
 
@@ -3454,7 +3454,7 @@ def test_reset_cache_aborts_load_from_silent_peer(monkeypatch, manager_lock):
 
     key = OffloadKey(b"remote-block")
     ctx = _req_context(_remote_prefiller_kv_params())
-    prepared = primary.prepare_write([key], ctx)
+    prepared = primary.prepare_write(chunk_entries([key]), ctx)
     assert prepared is not None
     assert isinstance(prepared.store_spec, CPULoadStoreSpec)
 
@@ -3770,7 +3770,8 @@ def test_peer_hit_can_be_evicted_before_fetch(manager_lock):
     try:
         ctx = _peer_hit(consumer, tiering, key, step_producer=True)
         replacement = tiering.primary_tier.prepare_write(
-            [OffloadKey(bytes([i])) for i in range(4)], ReqContext(req_id="new")
+            chunk_entries([OffloadKey(bytes([i])) for i in range(4)]),
+            ReqContext(req_id="new"),
         )
         assert replacement is not None and replacement.evicted_keys == [key]
         consumer.submit_load(_job_metadata(7, [key], [0], ctx.kv_transfer_params))
@@ -3808,7 +3809,8 @@ def test_peer_lookup_counts_as_demand_only_after_fetch(fetch, manager_lock):
 
         primary = tiering.primary_tier
         replacement = primary.prepare_write(
-            [OffloadKey(bytes([i])) for i in range(4)], ReqContext(req_id="new")
+            chunk_entries([OffloadKey(bytes([i])) for i in range(4)]),
+            ReqContext(req_id="new"),
         )
         assert replacement is not None and replacement.evicted_keys == [key]
         stats = primary.get_stats()
@@ -3859,7 +3861,8 @@ def test_pd_store_counts_only_fetched_keys_as_demand(manager_lock):
         assert not tiering._jobs
 
         replacement = primary.prepare_write(
-            [OffloadKey(bytes([i])) for i in range(4)], ReqContext(req_id="new")
+            chunk_entries([OffloadKey(bytes([i])) for i in range(4)]),
+            ReqContext(req_id="new"),
         )
         assert replacement is not None
         assert set(replacement.evicted_keys) == {fetched, unfetched}

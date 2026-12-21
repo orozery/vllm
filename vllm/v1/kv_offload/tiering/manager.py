@@ -122,15 +122,20 @@ class RequestState:
 
     # Promotion jobs submitted on account of this request.
     promotion_job_ids: set[JobId] = field(default_factory=set)
+    # Entries this request offered to store, by key, for the cascade.
+    store_entries: dict[OffloadKey, CacheEntry] = field(default_factory=dict)
+    # Readable chunk count of a secondary copy, by key, for its promotion.
+    promotion_readable: dict[OffloadKey, int] = field(default_factory=dict)
 
 
 PrimaryAllocFn = Callable[
-    [Collection[OffloadKey], ReqContext], tuple[list[OffloadKey], np.ndarray] | None
+    [Collection[OffloadKey], ReqContext],
+    tuple[list[OffloadKey], np.ndarray, Mapping[OffloadKey, ChunkRange]] | None,
 ]
 
 
 class TieringTransferJob(TransferJob):
-    """TransferJob whose keys/chunk_ids are memoized in `_keys_chunks`.
+    """TransferJob whose keys, chunk ids and ranges are memoized.
 
     A promotion job passes `alloc_fn` and materializes lazily, on the
     tier's first access, by claiming primary slots through it. A cascade
@@ -146,13 +151,21 @@ class TieringTransferJob(TransferJob):
         is_promotion: bool,
         alloc_fn: PrimaryAllocFn | None = None,
         chunk_ids: np.ndarray | None = None,
+        key_ranges: Mapping[OffloadKey, ChunkRange] | None = None,
     ):
         super().__init__(job_id, req_context, is_promotion=is_promotion)
         self.requested_keys = keys
         self._alloc_fn = alloc_fn
         self._is_alloc_failed = False
         self._is_cancelled = False
-        self._keys_chunks: tuple[Collection[OffloadKey], np.ndarray] | None = None
+        self._keys_chunks: (
+            tuple[
+                Collection[OffloadKey],
+                np.ndarray,
+                Mapping[OffloadKey, ChunkRange],
+            ]
+            | None
+        ) = None
 
         if is_promotion:
             assert alloc_fn is not None and chunk_ids is None, (
@@ -163,8 +176,13 @@ class TieringTransferJob(TransferJob):
             assert chunk_ids is not None and alloc_fn is None, (
                 "Cascade jobs must materialize at construction"
             )
-            assert len(chunk_ids) == len(keys), "Mismatch between chunk IDs and keys"
-            self._keys_chunks = (keys, chunk_ids)
+            if key_ranges is None:
+                key_ranges = {key: ChunkRange(key, 0, 1) for key in dict.fromkeys(keys)}
+            assert len(chunk_ids) == sum(
+                chunk_range.stop - chunk_range.start
+                for chunk_range in key_ranges.values()
+            ), "Mismatch between chunk IDs and entry ranges"
+            self._keys_chunks = (keys, chunk_ids, key_ranges)
 
     def is_materialized(self) -> bool:
         return self._keys_chunks is not None
@@ -212,6 +230,12 @@ class TieringTransferJob(TransferJob):
         if self._keys_chunks is None:
             raise ValueError("TransferJob not materialized; call materialize() first")
         return self._keys_chunks[1]
+
+    @property
+    def key_ranges(self) -> Mapping[OffloadKey, ChunkRange]:
+        if self._keys_chunks is None:
+            raise ValueError("TransferJob not materialized; call materialize() first")
+        return self._keys_chunks[2]
 
 
 class JobMetadata(NamedTuple):
@@ -266,10 +290,10 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         )
 
     def prepare_write(
-        self, keys: Collection[OffloadKey], req_context: ReqContext
+        self, entries: Sequence[CacheEntry], req_context: ReqContext
     ) -> PrepareStoreOutput | None:
         """Prepare a secondary-to-primary write. It has no store trigger."""
-        return self._prepare_store([CacheEntry(key) for key in keys], req_context)
+        return self._prepare_store(entries, req_context)
 
     def complete_write(
         self,
@@ -930,6 +954,13 @@ class TieringOffloadingManager(OffloadingManager):
                 detector.stats,
             )
 
+    @property
+    @override
+    def supports_multi_chunk(self) -> bool:
+        return self.primary_tier.supports_multi_chunk and all(
+            tier.supports_multi_chunk for tier in self.secondary_tiers
+        )
+
     @override
     def lookup(
         self,
@@ -1195,7 +1226,7 @@ class TieringOffloadingManager(OffloadingManager):
         tier_idx: int,
         offload_keys: Collection[OffloadKey],
         req_context: ReqContext,
-    ) -> tuple[list[OffloadKey], np.ndarray] | None:
+    ) -> tuple[list[OffloadKey], np.ndarray, Mapping[OffloadKey, ChunkRange]] | None:
         """Allocate primary tier slots for promotion, after pinning the
         request's readable plan keys so the allocation cannot evict them.
         If the allocation fails, the request keeps no pins."""
@@ -1209,9 +1240,12 @@ class TieringOffloadingManager(OffloadingManager):
             state = None
         if state is not None:
             self._pin_readable(state, list(state.plan_sources))
-        primary_write_result = self.primary_tier.prepare_write(
-            offload_keys, req_context
-        )
+        readable = {} if state is None else state.promotion_readable
+        entries = [
+            CacheEntry(key, num_chunks=max(1, readable.get(key, 1)))
+            for key in dict.fromkeys(offload_keys)
+        ]
+        primary_write_result = self.primary_tier.prepare_write(entries, req_context)
 
         if primary_write_result is None:
             # Primary tier is full
@@ -1224,7 +1258,12 @@ class TieringOffloadingManager(OffloadingManager):
         assert isinstance(store_spec, CPULoadStoreSpec)
 
         self._metrics.on_promotion_allocated(tier_idx, len(store_spec.chunk_ids))
-        return [r.key for r in primary_write_result.ranges], store_spec.chunk_ids
+        ranges = {r.key: r for r in primary_write_result.ranges}
+        return (
+            [r.key for r in primary_write_result.ranges],
+            store_spec.chunk_ids,
+            ranges,
+        )
 
     def _initiate_promotion(
         self,
@@ -1410,7 +1449,15 @@ class TieringOffloadingManager(OffloadingManager):
                 continue
             if not req_context.load_tier_filter.allows(tier.medium, tier.locality):
                 continue
-            result = tier.lookup([key], req_context)[0]
+            if tier.supports_multi_chunk:
+                entry_lookup = tier.lookup_entries([key], req_context)[0]
+                result = entry_lookup.result
+                if result is LookupResult.HIT:
+                    state = self._req_state.get(req_context.req_id)
+                    if state is not None:
+                        state.promotion_readable[key] = entry_lookup.readable_chunks
+            else:
+                result = tier.lookup([key], req_context)[0]
             if result is LookupResult.HIT:
                 return _SecondaryCopy(i, result)
             if result is LookupResult.RETRY:
@@ -1664,6 +1711,7 @@ class TieringOffloadingManager(OffloadingManager):
         self._processed_jobs_this_step = True
         self._process_finished_jobs()
         state = self._get_req_state(req_context)
+        state.store_entries.update((entry.key, entry) for entry in entries)
 
         # Step 2: Store to primary tier (new chunks only).
         # Cascading of these newly-stored chunks to participating tiers
@@ -1811,10 +1859,25 @@ class TieringOffloadingManager(OffloadingManager):
         if success and keys:
             # Each participating tier gets its own pin for the async transfer.
             skip_tiers = state.skip_cascade_tiers
+            entries = [
+                state.store_entries[key] for key in keys if key in state.store_entries
+            ]
+            multi_chunk = any(entry.num_chunks > 1 for entry in entries)
+            primary_stored = {
+                key: result.readable_chunks
+                for key, result in zip(
+                    keys, self.primary_tier.lookup(list(keys), req_context)
+                )
+            }
             for tier_idx, tier in enumerate(self.secondary_tiers):
                 if skip_tiers is not None and tier_idx in skip_tiers:
                     continue
                 if not self._should_store_to_tier(tier, len(keys)):
+                    continue
+                if multi_chunk and tier.supports_multi_chunk:
+                    self._cascade_entries(
+                        tier_idx, tier, entries, primary_stored, req_context
+                    )
                     continue
                 claim = self._claim(keys, req_context, tier_idx, promote=False)
                 assert not claim.pending_keys and not claim.missing_keys
@@ -1826,6 +1889,40 @@ class TieringOffloadingManager(OffloadingManager):
         assert state.pending_primary_stores > 0
         state.pending_primary_stores -= 1
         self._maybe_finalize_request(req_id)
+
+    def _cascade_entries(
+        self,
+        tier_idx: int,
+        tier: SecondaryTierManager,
+        entries: Sequence[CacheEntry],
+        primary_stored: Mapping[OffloadKey, int],
+        req_context: ReqContext,
+    ) -> None:
+        """Offer multi-chunk entries to a secondary tier that stores them
+        whole, writing only the range both sides can hold."""
+        ranges = tier.prepare_store(entries, req_context)
+        to_write = []
+        for entry in entries:
+            chunk_range = ranges.get(entry.key)
+            if chunk_range is None:
+                continue
+            stop = min(chunk_range.stop, primary_stored.get(entry.key, 0))
+            if stop > chunk_range.start:
+                to_write.append(ChunkRange(entry.key, chunk_range.start, stop))
+        if not to_write:
+            return
+        spec = self.primary_tier.prepare_read(to_write, req_context)
+        assert isinstance(spec, CPULoadStoreSpec)
+        job = TieringTransferJob(
+            is_promotion=False,
+            job_id=self._next_job_id(),
+            req_context=req_context,
+            keys=[chunk_range.key for chunk_range in to_write],
+            chunk_ids=spec.chunk_ids,
+            key_ranges={chunk_range.key: chunk_range for chunk_range in to_write},
+        )
+        self._register_job(job, tier_idx)
+        tier.submit_store(job)
 
     def _quarantine_store(
         self, keys: Collection[OffloadKey], req_context: ReqContext
