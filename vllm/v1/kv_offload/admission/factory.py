@@ -15,10 +15,11 @@ def create_policy(
     name: str,
     cap_bytes: int | None = None,
     extra_step: bool = False,
+    cascade_share: float | None = None,
 ) -> TransferAdmissionPolicy:
     """Build the policy `name`, with `cap_bytes` as its hard cap when set."""
     if name == STATIC:
         return StaticAdmissionPolicy(cap_bytes)
     if name == ADAPTIVE:
-        return AdaptivePacingPolicy(cap_bytes, extra_step)
+        return AdaptivePacingPolicy(cap_bytes, extra_step, cascade_share)
     raise ValueError(f"Unknown admission policy: {name!r}. Supported: {list(NAMES)}.")

@@ -49,6 +49,9 @@ class TransferCandidate:
 
     req_id: str
     parts: tuple[TransferPart, ...]
+    # Flows whose own gate (a tier's backpressure) already refused them. Only
+    # a policy may override the verdict.
+    refused: frozenset[FlowId] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)

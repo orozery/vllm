@@ -869,6 +869,7 @@ class OffloadingSpec(ABC):
         {
             "access_mode",
             "admission_policy",
+            "cascade_share",
             "load_window_bytes",
             "offload_prompt_only",
             "self_describing_kv_events",

@@ -263,6 +263,8 @@ class _StoreJobSink:
             fenced_block_ids=fenced_block_ids,
             deferred_fence_block_ids=deferred_fence_block_ids,
         )
+        if job_id is None:
+            return
         self.jobs[job_id] = TransferJob(
             req_id=req_id, src_spec=src_spec, dst_spec=dst_spec
         )
@@ -533,15 +535,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
         """A window deferral waits for a refresh, not for another poll."""
         req_status.awaiting_refresh = True
         self._deferred_req_ids.add(req_status.req.request_id)
-
-    def _admit(self, req_id: ReqId, flow_id: FlowId, num_bytes: int) -> None:
-        """Ask the policy to admit `num_bytes` of `req_id`'s transfer."""
-        candidate = TransferCandidate(
-            req_id=req_id, parts=(TransferPart(flow_id, num_bytes),)
-        )
-        admission = self._admission_policy.admit(candidate, self._book)
-        # No policy in tree holds a connector transfer back yet.
-        assert isinstance(admission, Admit)
 
     def _remove_pending_job(self, job_id: int, block_ids: list[int] | None) -> None:
         for bid in block_ids or ():
@@ -1827,11 +1820,35 @@ class OffloadingConnectorScheduler(OffloadingParent):
         trigger: StoreTrigger,
         fenced_block_ids: list[int] | None,
         deferred_fence_block_ids: list[int] | None,
-    ) -> int:
-        """Give a store job a job ID, track it, and return the ID."""
+    ) -> int | None:
+        """Give a store job a job ID and track it, or drop it: stores cannot
+        wait, because their source blocks are short-lived."""
         store_keys = tuple(dict.fromkeys(keys))
         store_bytes = self._keys_bytes(store_keys)
-        self._admit(req_id, _STORE_FLOW, store_bytes)
+        req_status = self._req_status[req_id]
+        admitted = not req_status.store_skipped
+        if admitted:
+            admitted = isinstance(
+                self._admission_policy.admit(
+                    TransferCandidate(
+                        req_id=req_id,
+                        parts=(TransferPart(_STORE_FLOW, store_bytes),),
+                    ),
+                    self._book,
+                ),
+                Admit,
+            )
+        if not admitted:
+            # A skip sticks for the rest of the request's prefix, and the
+            # primary allocation prepare_store took goes back.
+            req_status.store_skipped = True
+            self.manager.complete_store(
+                store_keys,
+                req_status.make_req_context(),
+                trigger=trigger,
+                success=False,
+            )
+            return None
         self._book.reserve(req_id, _STORE_FLOW, store_bytes)
         job_status = TransferJobStatus(
             req_id=req_id,

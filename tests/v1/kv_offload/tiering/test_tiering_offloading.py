@@ -1089,6 +1089,40 @@ class TestTieringOffloadingManager:
 
         parent.refresh_request.assert_called_once_with(ctx_b.req_id)
 
+    def test_backpressure_skip_sticks_for_the_request_prefix(self, manager_lock):
+        """A cascade the tier's detector drops is not retried for later chunks
+        of the same request, so the stored prefix keeps no holes."""
+        detector = EMABackpressureDetector(high_water_s=1.0, low_water_s=0.5)
+        detector.policy.should_store = lambda verdict_detector: False
+        primary = CPUPrimaryTierOffloadingManager(
+            num_chunks=5, mmap_region=_mock_mmap_region(5)
+        )
+        parent_ctx = _parent_ctx(primary.get_kv_memoryview(), manager_lock)
+        tier = ExampleSecondaryTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=parent_ctx,
+            tier_type="example",
+            backpressure_detector=detector,
+        )
+        manager = TieringOffloadingManager(
+            lock=manager_lock, primary_tier=primary, secondary_tiers=[tier]
+        )
+        manager.on_new_request(_CTX)
+        trigger = StoreTrigger.ON_COMPUTE
+        first, more = to_keys([0, 1]), to_keys([2, 3])
+        assert manager.prepare_store(first, _CTX, trigger=trigger) is not None
+        manager.complete_store(first, _CTX, trigger=trigger)
+        assert manager._req_state[_CTX.req_id].skip_cascade_tiers == {0}
+
+        # The tier clears, but the skip sticks: no cascade is queued.
+        detector.policy.should_store = lambda verdict_detector: True
+        assert manager.prepare_store(more, _CTX, trigger=trigger) is not None
+        manager.complete_store(more, _CTX, trigger=trigger)
+        assert not [
+            job for job in manager._jobs.values() if not job.transfer_job.is_promotion
+        ]
+        tier.shutdown()
+
     def test_reset_releases_a_queued_promotion_reservation(self, manager_setup):
         """A promotion the reset drops leaves the book with it."""
         key = to_keys([1])[0]

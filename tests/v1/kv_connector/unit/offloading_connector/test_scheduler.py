@@ -123,7 +123,13 @@ from vllm.v1.kv_cache_interface import (
     MambaAttentionBackendEnum,
 )
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
-from vllm.v1.kv_offload.admission.base import FlowId, TransferFlow
+from vllm.v1.kv_offload.admission.base import (
+    Admit,
+    FlowId,
+    Skip,
+    TransferAdmissionPolicy,
+    TransferFlow,
+)
 from vllm.v1.kv_offload.admission.metrics import GPU_ENDPOINT, WINDOW_BYTES
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
@@ -1555,6 +1561,62 @@ def test_load_window_admits_a_load_on_an_idle_flow():
     _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
 
     assert scheduler.get_num_new_matched_tokens(request, 0) == (28, True)
+
+
+class _RefuseStores(TransferAdmissionPolicy):
+    """A policy that drops every store, for the sticky-skip path."""
+
+    def admit(self, candidate, book):
+        for part in candidate.parts:
+            if part.flow_id.flow is TransferFlow.STORE:
+                return Skip()
+        return Admit()
+
+
+def test_store_skip_sticks_for_the_request_prefix():
+    """A refused store is unwound and every later chunk of the prefix is
+    dropped without asking again."""
+    scheduler = _make_partial_tail_scheduler()
+    scheduler._admission_policy = _RefuseStores()
+    request = _make_partial_tail_request(scheduler, num_tokens=32)
+    req_status = scheduler._req_status["req"]
+    req_status.num_locally_computed_tokens = 0
+    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
+    _as_mock(scheduler.manager.prepare_store).side_effect = (
+        lambda keys, req_context, trigger, **_: generate_store_output(keys)
+    )
+    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
+    scheduler.update_state_after_alloc(
+        request,
+        KVCacheBlocks(
+            (
+                [KVCacheBlock(31), KVCacheBlock(32)],
+                [KVCacheBlock(0, is_null=True), KVCacheBlock(41)],
+            )
+        ),
+        num_external_tokens=28,
+    )
+    meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    [load_job_id] = meta.load_jobs
+    scheduler.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs={load_job_id: 1}
+            )
+        )
+    )
+
+    request.num_computed_tokens = 28
+    output = SchedulerOutput.make_empty()
+    _schedule_new_request(output, request, ([31, 32], [0, 41]), 4)
+    meta = scheduler.build_connector_meta(output)
+
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    assert meta.store_jobs == {}
+    assert req_status.store_skipped
+    # The primary allocation the store took is given back.
+    _as_mock(scheduler.manager.complete_store).assert_called()
 
 
 def test_partial_tail_lookup_delays_duplicate_inflight_load():

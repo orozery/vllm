@@ -437,6 +437,7 @@ class TieringOffloadingManager(OffloadingManager):
         offloading_parent: OffloadingParent | None = None,
         promotion_window_bytes: int | None = None,
         admission_policy: str = "static",
+        cascade_share: float | None = None,
     ):
         """Initialize the TieringOffloadingManager.
 
@@ -459,6 +460,9 @@ class TieringOffloadingManager(OffloadingManager):
                 own window treats it as the hard cap.
             admission_policy: The policy that decides transfers: "static" or
                 "adaptive".
+            cascade_share: The fraction of a tier's capacity guaranteed to
+                cascades, overriding its backpressure; None leaves cascades to
+                the detector alone.
 
         """
         # Guards this manager and every tier it composes, the primary tier
@@ -553,7 +557,7 @@ class TieringOffloadingManager(OffloadingManager):
             self._chunk_size_bytes = primary_view.strides[0]
         self._book = ReservationBook()
         self._admission_policy: TransferAdmissionPolicy = create_policy(
-            admission_policy, promotion_window_bytes
+            admission_policy, promotion_window_bytes, cascade_share=cascade_share
         )
         # Requests whose commit the window deferred, and whether this step
         # freed room that is worth waking them for.
@@ -970,17 +974,43 @@ class TieringOffloadingManager(OffloadingManager):
             )
 
     def _should_store_to_tier(
-        self, tier: SecondaryTierManager, num_blocks: int
+        self, req_context: ReqContext, tier_idx: int, num_blocks: int
     ) -> bool:
+        tier = self.secondary_tiers[tier_idx]
         # A read-only tier never accepts stores; skipping the job here (rather
         # than in the tier) avoids pinning primary chunks for a job that would
         # never complete.
         if not tier.access_mode.can_write:
             return False
         detector = tier.bp_detector
-        if detector is None:
-            return True
-        return detector.should_store(num_blocks)
+        refused: frozenset[FlowId] = frozenset()
+        if detector is not None and not detector.policy.should_store(detector):
+            refused = frozenset({FlowId(TransferFlow.STORE, tier_idx)})
+        candidate = TransferCandidate(
+            req_id=req_context.req_id,
+            parts=(
+                TransferPart(
+                    FlowId(TransferFlow.STORE, tier_idx),
+                    num_blocks * self._chunk_size_bytes,
+                ),
+            ),
+            refused=refused,
+        )
+        admitted = isinstance(
+            self._admission_policy.admit(candidate, self._book), Admit
+        )
+        if not admitted and detector is not None:
+            # Record the drop only once the policy has had its say, so an
+            # overriding floor is not counted as a drop.
+            detector.policy.on_store_skipped(num_blocks)
+        if not admitted:
+            # A skip sticks for the rest of the request's prefix: a stored
+            # prefix with a hole in it is worth nothing.
+            state = self._get_req_state(req_context)
+            if state.skip_cascade_tiers is None:
+                state.skip_cascade_tiers = set()
+            state.skip_cascade_tiers.add(tier_idx)
+        return admitted
 
     def _update_backpressure(
         self,
@@ -1880,7 +1910,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         for tier_idx in request_level_tiers:
             tier = self.secondary_tiers[tier_idx]
-            if not self._should_store_to_tier(tier, len(ready_keys)):
+            if not self._should_store_to_tier(req_context, tier_idx, len(ready_keys)):
                 continue
             claim = self._claim(ready_keys, req_context, tier_idx, promote=False)
             assert not claim.pending_keys and not claim.missing_keys
@@ -1950,7 +1980,7 @@ class TieringOffloadingManager(OffloadingManager):
             for tier_idx, tier in enumerate(self.secondary_tiers):
                 if skip_tiers is not None and tier_idx in skip_tiers:
                     continue
-                if not self._should_store_to_tier(tier, len(keys)):
+                if not self._should_store_to_tier(req_context, tier_idx, len(keys)):
                     continue
                 claim = self._claim(keys, req_context, tier_idx, promote=False)
                 assert not claim.pending_keys and not claim.missing_keys

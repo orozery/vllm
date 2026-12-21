@@ -7,6 +7,7 @@ from vllm.v1.kv_offload.admission.base import (
     Admit,
     Defer,
     FlowId,
+    Skip,
     TransferCandidate,
     TransferFlow,
     TransferPart,
@@ -65,6 +66,16 @@ def test_static_policy_ignores_stores_and_reports_its_window():
 
     assert isinstance(admission, Admit)
     assert policy.window_bytes() == _WINDOW
+
+
+def test_static_policy_honors_a_refused_cascade():
+    policy = StaticAdmissionPolicy()
+    store = FlowId(TransferFlow.STORE, 0)
+    candidate = TransferCandidate(
+        "r", (TransferPart(store, 16),), refused=frozenset({store})
+    )
+
+    assert isinstance(policy.admit(candidate, ReservationBook()), Skip)
 
 
 def test_static_policy_rejects_a_non_positive_window():

@@ -533,6 +533,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     admission_policy=self.extra_config.get(
                         "admission_policy", "static"
                     ),
+                    cascade_share=self.extra_config.get("cascade_share"),
                 )
                 self._manager = tiering_manager
             except Exception:

@@ -573,6 +573,9 @@ class RequestOffloadState:
     # Sources returned by the commit, kept for
     # get_external_cache_hit_sources().
     load_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
+    # Admission refused a store for this request; every later chunk of its
+    # prefix is skipped too, so the stored prefix stays hole-free.
+    store_skipped: bool = False
     # Context captured at request_finished() and reused by post-finish calls.
     finished_context: ReqContext | None = None
     key_index: _RequestKeyIndex = field(init=False)

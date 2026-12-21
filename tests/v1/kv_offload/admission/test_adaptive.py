@@ -7,6 +7,7 @@ from vllm.v1.kv_offload.admission.base import (
     Defer,
     FlowId,
     JobSample,
+    Skip,
     StepSample,
     TransferCandidate,
     TransferFlow,
@@ -63,6 +64,34 @@ def test_adaptive_policy_defers_a_busy_flow_past_its_window():
     assert isinstance(policy.admit(_candidate(1), book), Defer)
     # An idle flow admits whatever it is offered.
     assert isinstance(policy.admit(_candidate(1 << 20), ReservationBook()), Admit)
+
+
+def test_adaptive_floor_overrides_a_refused_cascade():
+    now = [0.0]
+    policy = AdaptivePacingPolicy(cascade_share=0.5, clock=lambda: now[0])
+    store = FlowId(TransferFlow.STORE, 0)
+    for _ in range(20):
+        now[0] += 1.0
+        policy.on_step(StepSample(step_s=1.0, consumed_bytes=1000))
+    # Capacity 10 kB/s, but only 1 kB written inside the lead: below the floor.
+    policy.on_job_finished(
+        JobSample(store, num_bytes=1_000, elapsed_s=0.1, success=True)
+    )
+    refused = TransferCandidate(
+        "r", (TransferPart(store, 100),), refused=frozenset({store})
+    )
+
+    assert isinstance(policy.admit(refused, ReservationBook()), Admit)
+
+
+def test_adaptive_honors_a_refusal_without_a_measurement():
+    policy = AdaptivePacingPolicy(cascade_share=0.5)
+    store = FlowId(TransferFlow.STORE, 0)
+    refused = TransferCandidate(
+        "r", (TransferPart(store, 100),), refused=frozenset({store})
+    )
+
+    assert isinstance(policy.admit(refused, ReservationBook()), Skip)
 
 
 def test_adaptive_policy_measures_tier_capacity():

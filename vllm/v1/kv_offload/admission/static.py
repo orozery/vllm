@@ -9,6 +9,7 @@ from vllm.v1.kv_offload.admission.base import (
     Admit,
     Defer,
     ReservationView,
+    Skip,
     TransferAdmissionPolicy,
     TransferCandidate,
     TransferFlow,
@@ -34,6 +35,12 @@ class StaticAdmissionPolicy(TransferAdmissionPolicy):
 
     @override
     def admit(self, candidate: TransferCandidate, book: ReservationView) -> Admission:
+        for part in candidate.parts:
+            if (
+                part.flow_id.flow is TransferFlow.STORE
+                and part.flow_id in candidate.refused
+            ):
+                return Skip()
         load_bytes = sum(
             part.num_bytes
             for part in candidate.parts

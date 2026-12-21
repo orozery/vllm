@@ -3,6 +3,7 @@
 """Adaptive pacing: windows measured from demand and latency."""
 
 import time
+from collections import deque
 from collections.abc import Callable
 
 from typing_extensions import override
@@ -14,6 +15,7 @@ from vllm.v1.kv_offload.admission.base import (
     DemandSample,
     JobSample,
     ReservationView,
+    Skip,
     StepSample,
     TransferAdmissionPolicy,
     TransferCandidate,
@@ -47,12 +49,18 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         self,
         cap_bytes: int | None = None,
         extra_step: bool = False,
+        cascade_share: float | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if cap_bytes is not None and cap_bytes <= 0:
             raise ValueError(f"cap_bytes must be positive, got {cap_bytes}")
+        if cascade_share is not None and not 0.0 <= cascade_share <= 1.0:
+            raise ValueError(
+                f"cascade_share must be a fraction between 0 and 1, got {cascade_share}"
+            )
         self._cap_bytes = cap_bytes
         self._extra_step = extra_step
+        self._cascade_share = cascade_share
         self._clock = clock
         self._q = _Q_START
         self._lead_s = _LEAD_START_S
@@ -63,6 +71,9 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         self._steps = SlidingQuantile()
         # A tier's capacity is a maximum, not a quantile; measured per tier.
         self._capacity: dict[int, SlidingMax] = {}
+        # Recent bytes read from and written to each tier, for the share floor.
+        self._reads: dict[int, deque[tuple[float, int]]] = {}
+        self._writes: dict[int, deque[tuple[float, int]]] = {}
 
     def window_bytes(self) -> int | None:
         """The current window, or the hard cap before any measurement."""
@@ -76,11 +87,16 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
 
     @override
     def admit(self, candidate: TransferCandidate, book: ReservationView) -> Admission:
-        load_bytes = sum(
-            part.num_bytes
-            for part in candidate.parts
-            if part.flow_id.flow is TransferFlow.LOAD
-        )
+        load_bytes = 0
+        for part in candidate.parts:
+            flow = part.flow_id.flow
+            if flow is TransferFlow.STORE and part.flow_id in candidate.refused:
+                # The guaranteed share, or the bandwidth the promotions leave
+                # unused, overrides the tier's backpressure verdict.
+                if not self._cascade_below_share(part.flow_id.tier):
+                    return Skip()
+            elif flow is TransferFlow.LOAD:
+                load_bytes += part.num_bytes
         window = self.window_bytes()
         if not load_bytes or window is None:
             return Admit()
@@ -98,9 +114,19 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         now = self._clock()
         if sample.elapsed_s <= 0:
             return
+        tier = sample.flow_id.tier
+        if tier is not None and sample.success and sample.num_bytes:
+            samples = (
+                self._writes
+                if sample.flow_id.flow is TransferFlow.STORE
+                else self._reads
+            )
+            recent = samples.setdefault(tier, deque())
+            recent.append((now, sample.num_bytes))
+            while recent and recent[0][0] < now - 2 * self._lead_s:
+                recent.popleft()
         if sample.flow_id.flow is TransferFlow.STORE:
             # A tier's write capacity: the maximum observed while it works.
-            tier = sample.flow_id.tier
             if tier is not None and sample.success and sample.num_bytes:
                 capacity = self._capacity.setdefault(tier, SlidingMax())
                 capacity.add(now, sample.num_bytes / sample.elapsed_s)
@@ -154,3 +180,26 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         if capacity is None:
             return None
         return capacity.max(self._clock(), self._lead_s)
+
+    def _rate(self, samples: deque[tuple[float, int]] | None) -> float:
+        """Bytes per second of the samples inside one lead time."""
+        if not samples or self._lead_s <= 0:
+            return 0.0
+        now = self._clock()
+        total = sum(num for at, num in samples if at >= now - self._lead_s)
+        return total / self._lead_s
+
+    def _cascade_below_share(self, tier: int | None) -> bool:
+        """Whether the floor admits a cascade on `tier` without its detector.
+
+        The floor is the larger of the guaranteed share and the bandwidth the
+        promotions leave unused, and it overrides backpressure below it.
+        """
+        if self._cascade_share is None or tier is None:
+            return False
+        capacity = self.tier_capacity_bytes_s(tier)
+        if capacity is None:
+            return False
+        write_rate = self._rate(self._writes.get(tier))
+        read_rate = self._rate(self._reads.get(tier))
+        return write_rate < max(self._cascade_share * capacity, capacity - read_rate)
