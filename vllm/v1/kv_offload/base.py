@@ -865,6 +865,7 @@ class OffloadingSpec(ABC):
     extra_config_keys: ClassVar[frozenset[str]] = frozenset(
         {
             "access_mode",
+            "load_window_bytes",
             "offload_prompt_only",
             "self_describing_kv_events",
             "store_trigger",

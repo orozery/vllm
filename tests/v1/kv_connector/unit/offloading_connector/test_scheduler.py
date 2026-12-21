@@ -124,6 +124,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.admission.base import FlowId, TransferFlow
+from vllm.v1.kv_offload.admission.metrics import GPU_ENDPOINT, WINDOW_BYTES
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     LookupResult,
@@ -1495,6 +1496,55 @@ def test_transfer_reservations_span_job_lifecycle():
         )
     )
     assert held(TransferFlow.STORE) == 0
+
+
+def test_load_window_defers_a_concurrent_load():
+    """A load that would overflow a busy flow waits; its hit is not committed
+    and nothing is pinned until the window opens."""
+    scheduler = _make_partial_tail_scheduler(
+        change_config=lambda config: config._replace(load_window_bytes=1)
+    )
+    first = _make_partial_tail_request(scheduler, request_id="a")
+    second = _make_partial_tail_request(scheduler, request_id="b")
+    # Distinct hashes: a shared prefix would defer on the first request's
+    # in-flight load instead of on the window.
+    second.block_hashes = [
+        BlockHash(f"b{i}".encode()) for i in range(len(second.block_hashes))
+    ]
+    scheduler.on_new_request(second)
+    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
+
+    assert scheduler.get_num_new_matched_tokens(first, 0) == (28, True)
+    scheduler.update_state_after_alloc(
+        first,
+        KVCacheBlocks(
+            (
+                [KVCacheBlock(31), KVCacheBlock(32)],
+                [KVCacheBlock(0, is_null=True), KVCacheBlock(41)],
+            )
+        ),
+        num_external_tokens=28,
+    )
+    stats = scheduler.get_stats()
+    assert stats is not None
+    assert stats.data["data"][WINDOW_BYTES][(GPU_ENDPOINT,)] == 1
+    assert scheduler._book.total_bytes(FlowId(TransferFlow.LOAD)) > 0
+
+    # The first load fills the window, so the second one waits.
+    assert scheduler.get_num_new_matched_tokens(second, 0) == (None, False)
+    assert scheduler._req_status["b"].load_sources == {}
+
+
+def test_load_window_admits_a_load_on_an_idle_flow():
+    """Windows pace concurrency, not size: the first load is never held back
+    by the window it exceeds."""
+    scheduler = _make_partial_tail_scheduler(
+        change_config=lambda config: config._replace(load_window_bytes=1)
+    )
+    request = _make_partial_tail_request(scheduler)
+    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (28, True)
 
 
 def test_partial_tail_lookup_delays_duplicate_inflight_load():

@@ -120,6 +120,8 @@ class SchedulerOffloadConfig(NamedTuple):
     retention_interval: int | None = None
     dcp_world_size: int = 1
     sync_load_budget_bytes: int = 0
+    # Bytes the load flow may hold at once; None leaves loads unbounded.
+    load_window_bytes: int | None = None
     # KV bytes per token on one worker, summed over the offloaded groups.
     kv_bytes_per_token: int = 0
 
@@ -262,6 +264,20 @@ class SchedulerOffloadConfig(NamedTuple):
                         f"tokens_per_chunk ({config.tokens_per_chunk})."
                     )
 
+        # Bytes the load flow may hold at once; None leaves loads unbounded.
+        # Free HBM is the hard cap, so the window never exceeds the KV pool.
+        load_window_bytes = spec.extra_config.get("load_window_bytes")
+        if load_window_bytes is not None:
+            load_window_bytes = int(load_window_bytes)
+            if load_window_bytes <= 0:
+                raise ValueError(
+                    f"load_window_bytes must be positive, got {load_window_bytes}"
+                )
+            load_window_bytes = min(
+                load_window_bytes,
+                kv_cache_config.num_blocks * kv_cache_config.max_stage_bytes_per_block,
+            )
+
         # Per-step KV bytes (per worker) loaded within the step (0 disables).
         sync_load_budget_bytes = int(spec.extra_config.get("sync_load_budget_bytes", 0))
         if sync_load_budget_bytes and has_partial_recurrent_group:
@@ -284,6 +300,7 @@ class SchedulerOffloadConfig(NamedTuple):
             retention_interval=retention_interval,
             dcp_world_size=dcp_world_size,
             sync_load_budget_bytes=sync_load_budget_bytes,
+            load_window_bytes=load_window_bytes,
             # Sized for the pipeline stage with the most bytes per token.
             kv_bytes_per_token=max(
                 sum(

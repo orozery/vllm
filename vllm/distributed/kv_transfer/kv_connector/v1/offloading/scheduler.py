@@ -59,7 +59,9 @@ from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
 from vllm.v1.kv_offload.admission.base import (
     Admit,
+    Defer,
     FlowId,
+    Skip,
     TransferAdmissionPolicy,
     TransferCandidate,
     TransferFlow,
@@ -70,6 +72,7 @@ from vllm.v1.kv_offload.admission.metrics import (
     GPU_ENDPOINT,
     HELD_BYTES,
     PRIMARY_ENDPOINT,
+    WINDOW_BYTES,
 )
 from vllm.v1.kv_offload.admission.static import StaticAdmissionPolicy
 from vllm.v1.kv_offload.base import (
@@ -305,9 +308,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
         # Bytes each request holds in each of the connector's transfer flows,
         # and the policy that decides admissions. The book is the mechanism;
-        # the policy admits everything until a window is set.
+        # the policy paces loads with the configured window.
         self._book = ReservationBook()
-        self._admission_policy: TransferAdmissionPolicy = StaticAdmissionPolicy()
+        self._admission_policy: TransferAdmissionPolicy = StaticAdmissionPolicy(
+            self.config.load_window_bytes
+        )
 
         # The static config facts ride on the first stats payload of this
         # process. A Prometheus child holds the values it received, so one
@@ -1244,6 +1249,33 @@ class OffloadingConnectorScheduler(OffloadingParent):
             # Nothing to read from offloaded memory; prefill instead.
             return 0
 
+        # The policy admits the load before anything is committed: a deferred
+        # load waits with nothing pinned, and a skipped one recomputes.
+        load_bytes = self._keys_bytes(keys)
+        admission = self._admission_policy.admit(
+            TransferCandidate(
+                req_id=req_status.req.request_id,
+                parts=(TransferPart(_LOAD_FLOW, load_bytes),),
+            ),
+            self._book,
+        )
+        if isinstance(admission, Skip):
+            logger.debug(
+                "Offloading load of %d bytes for %s skipped; recomputing",
+                load_bytes,
+                req_status.req.request_id,
+            )
+            req_status.partial_tail_boundary = None
+            req_status.load_sources = {}
+            return 0
+        if isinstance(admission, Defer):
+            logger.debug(
+                "Load window holds %d bytes for %s; waiting",
+                load_bytes,
+                req_status.req.request_id,
+            )
+            return None
+
         # Commit to the keys this load reads; None means they cannot all be served.
         sources = self.manager.commit_hits(
             keys, req_status.make_req_context(probe.load_tier_filter)
@@ -1572,7 +1604,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         load_keys = tuple(dict.fromkeys(keys_to_load))
         load_bytes = self._keys_bytes(load_keys)
-        self._admit(request.request_id, _LOAD_FLOW, load_bytes)
         self._book.reserve(request.request_id, _LOAD_FLOW, load_bytes)
         src_spec = self.manager.prepare_load(
             keys_to_load, req_status.make_req_context()
@@ -2156,6 +2187,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 HELD_BYTES,
                 self._book.total_bytes(flow_id),
                 labelvalues=(source, destination),
+            )
+        window = self._admission_policy.window_bytes()
+        if window is not None:
+            self._connector_stats.set_gauge(
+                WINDOW_BYTES, window, labelvalues=(GPU_ENDPOINT,)
             )
         stats: OffloadingConnectorStats | None = None
         if not self._connector_stats.is_empty():
