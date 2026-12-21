@@ -106,6 +106,14 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
             candidate.req_id, TransferFlow.LOAD
         )
         if held and held + load_bytes > window:
+            # When the secondary tier cannot keep up with demand, waiting for
+            # it leaves the GPU idle; recomputing uses that compute instead.
+            if any(
+                part.flow_id.flow is TransferFlow.LOAD
+                and self._tier_is_bottleneck(part.flow_id.tier)
+                for part in candidate.parts
+            ):
+                return Skip()
             return Defer()
         return Admit()
 
@@ -203,3 +211,12 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         write_rate = self._rate(self._writes.get(tier))
         read_rate = self._rate(self._reads.get(tier))
         return write_rate < max(self._cascade_share * capacity, capacity - read_rate)
+
+    def _tier_is_bottleneck(self, tier: int | None) -> bool:
+        """Whether demand outruns the tier's measured capacity."""
+        if tier is None:
+            return False
+        capacity = self.tier_capacity_bytes_s(tier)
+        if not capacity:
+            return False
+        return self._demand.rate_bytes_s(self._clock(), self._lead_s) > capacity

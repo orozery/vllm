@@ -94,6 +94,32 @@ def test_adaptive_honors_a_refusal_without_a_measurement():
     assert isinstance(policy.admit(refused, ReservationBook()), Skip)
 
 
+def test_adaptive_recomputes_a_bottlenecked_promotion():
+    """When the tier is the bottleneck, a promotion waiting on the window is
+    skipped so the starved GPU recomputes instead."""
+    now = [0.0]
+    slow = AdaptivePacingPolicy(cap_bytes=64, clock=lambda: now[0])
+    fast = AdaptivePacingPolicy(cap_bytes=64, clock=lambda: now[0])
+    for _ in range(20):
+        now[0] += 1.0
+        for policy in (slow, fast):
+            policy.on_step(StepSample(step_s=1.0, consumed_bytes=1000))
+    slow.on_job_finished(
+        JobSample(FlowId(TransferFlow.STORE, 0), 100, 1.0, success=True)
+    )
+    fast.on_job_finished(
+        JobSample(FlowId(TransferFlow.STORE, 0), 1_000_000, 1.0, success=True)
+    )
+    book = ReservationBook()
+    book.reserve("held", FlowId(TransferFlow.LOAD), 64)
+    promotion = TransferCandidate(
+        "r", (TransferPart(FlowId(TransferFlow.LOAD, 0), 16),)
+    )
+
+    assert isinstance(slow.admit(promotion, book), Skip)
+    assert isinstance(fast.admit(promotion, book), Defer)
+
+
 def test_adaptive_policy_measures_tier_capacity():
     now = [0.0]
     policy = AdaptivePacingPolicy(clock=lambda: now[0])

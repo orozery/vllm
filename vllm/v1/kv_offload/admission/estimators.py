@@ -99,5 +99,16 @@ class ConsumptionWindow:
         idx = min(len(totals) - 1, max(0, math.ceil(q * len(totals)) - 1))
         return totals[idx]
 
+    def rate_bytes_s(self, now_s: float, lead_s: float) -> float:
+        """Demand per second over the last lead time."""
+        if lead_s <= 0:
+            return 0.0
+        total = sum(
+            consumed + unmet
+            for at, consumed, unmet in self._samples
+            if at >= now_s - lead_s
+        )
+        return total / lead_s
+
     def clear(self) -> None:
         self._samples.clear()
