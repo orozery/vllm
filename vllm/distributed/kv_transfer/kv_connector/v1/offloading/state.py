@@ -607,6 +607,8 @@ class RequestOffloadState:
     key_index: _RequestKeyIndex = field(init=False)
     # Segment starts in chunks per config group, ascending with a leading 0.
     _boundary_chunks: dict[int, list[int]] = field(init=False, repr=False)
+    # Whether the router sent segment ends that replace local boundaries.
+    _has_hint_boundaries: bool = field(init=False, repr=False)
     # Derived entry keys, by (config group, start chunk, stop chunk).
     _entry_keys: dict[tuple[int, int, int], OffloadKey] = field(init=False, repr=False)
 
@@ -633,10 +635,12 @@ class RequestOffloadState:
         self.load_tier_filter = parse_load_tier_filter(params)
         self._entry_keys = {}
         self._boundary_chunks = {}
+        self._has_hint_boundaries = False
         if self.config.supports_entries:
             # Hints are floored to each group's chunk boundary; offsets that
             # collapse onto one boundary merge.
             ends = parse_segment_ends(params)
+            self._has_hint_boundaries = bool(ends)
             for config_group_idx, group in enumerate(self.config.kv_group_configs):
                 chunk_ends = {
                     end // group.tokens_per_chunk
@@ -750,6 +754,11 @@ class RequestOffloadState:
         return key
 
     # --- segments and entries ---
+
+    @property
+    def has_hint_boundaries(self) -> bool:
+        """Whether router hints set this request's boundaries."""
+        return self._has_hint_boundaries
 
     def boundary_chunks(self, config_group_idx: int) -> list[int]:
         """The request's segment starts, in chunks of the config group."""

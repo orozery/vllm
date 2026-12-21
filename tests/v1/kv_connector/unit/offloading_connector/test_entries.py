@@ -18,6 +18,9 @@ from tests.v1.kv_connector.unit.utils import create_request
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.segment_boundaries import (
+    SegmentBoundaryIndex,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     RequestOffloadState,
     SchedulerOffloadConfig,
@@ -165,3 +168,25 @@ def test_preemption_point_becomes_a_boundary():
     req_status.add_boundary_tokens(48)
     assert req_status.boundary_chunks(0) == [0, 3, 6]
     assert list(req_status.entry_spans(0, 8)) == [(0, 3), (3, 6), (6, 8)]
+
+
+def test_local_boundaries_come_from_an_earlier_request_end():
+    earlier = _make_turn_status(None, num_tokens=128)
+    later = _make_turn_status(None, num_tokens=160)
+    # Both requests share their first eight chunks (h0..h7).
+    index = SegmentBoundaryIndex()
+    index.record(earlier)
+
+    assert index.local_boundaries(later) == [(0, 128)]
+    assert index.local_boundaries(earlier) == [(0, 128)]
+
+
+def test_local_boundary_index_is_bounded():
+    earlier = _make_turn_status(None, num_tokens=128)
+    later = _make_turn_status(None, num_tokens=160)
+    index = SegmentBoundaryIndex(max_keys=1)
+    index.record(earlier)
+    # The prompt and request ends collapse onto one key here; a second
+    # request's end evicts it.
+    index.record(later)
+    assert index.local_boundaries(earlier) == []

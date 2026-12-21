@@ -35,6 +35,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     _ConnectorMetricName,
     _TransferMetricName,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.segment_boundaries import (  # noqa: E501
+    SegmentBoundaryIndex,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     GroupOffloadConfig,
     RequestGroupState,
@@ -397,6 +400,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
 
         self._req_status: dict[ReqId, RequestOffloadState] = {}
+        # Earlier requests' segment ends, for requests without router hints.
+        self._segment_boundary_index = SegmentBoundaryIndex()
         # A preemption spill stores the recurrent states itself, so the eager
         # hand-off and finished-decode stores are off in that mode.
         store_handoffs = (
@@ -573,6 +578,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
     def _remove_request(self, req_id: ReqId) -> None:
         """Remove the state of a request, and tell each store handler."""
+        if self.config.supports_entries:
+            self._segment_boundary_index.record(self._req_status[req_id])
         del self._req_status[req_id]
         self._events_tracker.on_request_removed(req_id)
         for handler in self._store_handlers.values():
@@ -1723,6 +1730,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
             req=request,
             offloading_context=RequestOffloadingContext(),
         )
+        if self.config.supports_entries and not req_status.has_hint_boundaries:
+            # No hints: split where an earlier request's ends appear among
+            # this request's keys.
+            for _, end_tokens in self._segment_boundary_index.local_boundaries(
+                req_status
+            ):
+                req_status.add_boundary_tokens(end_tokens)
         self._req_status[request.request_id] = req_status
         try:
             with self._manager_locked():
@@ -1836,6 +1850,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 self._maybe_observe_lookup_async_delay(req_status)
         if num_hit_tokens == 0:
             self._release_plan(req_status)
+        elif self.config.supports_entries and not req_status.has_hint_boundaries:
+            # Divergence points: where the GPU prefix hit ends and where the
+            # offload hit ends.
+            req_status.add_boundary_tokens(num_computed_tokens)
+            req_status.add_boundary_tokens(num_computed_tokens + num_hit_tokens)
         req_status.update_num_hit_chunks(num_computed_tokens + (num_hit_tokens or 0))
 
         sync_load = self._reserve_sync_load(
