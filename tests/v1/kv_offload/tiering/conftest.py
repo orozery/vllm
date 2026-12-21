@@ -15,6 +15,7 @@ from tests.v1.kv_connector.unit.offloading_connector.test_config import (
 )
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from tests.v1.kv_connector.unit.utils import as_single_stage
+from tests.v1.kv_offload.conftest import chunk_entries
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
 )
@@ -162,7 +163,7 @@ def run_eviction_and_cross_tp_restart_promotion(
         with manager1.lock:
             manager1.on_new_request(store_ctx)
             store_out = manager1.prepare_store(
-                target_keys, store_ctx, trigger=StoreTrigger.ON_COMPUTE
+                chunk_entries(target_keys), store_ctx, trigger=StoreTrigger.ON_COMPUTE
             )
             assert store_out is not None
             assert isinstance(store_out.store_spec, CPULoadStoreSpec)
@@ -179,7 +180,7 @@ def run_eviction_and_cross_tp_restart_promotion(
         with manager1.lock:
             manager1.on_new_request(evict_ctx)
             evict_out = manager1.prepare_store(
-                evict_keys, evict_ctx, trigger=StoreTrigger.ON_COMPUTE
+                chunk_entries(evict_keys), evict_ctx, trigger=StoreTrigger.ON_COMPUTE
             )
             assert evict_out is not None
             assert isinstance(evict_out.store_spec, CPULoadStoreSpec)

@@ -59,6 +59,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
 from vllm.v1.kv_offload.base import (
+    CacheEntry,
     CompletedTransfer,
     GPULoadStoreSpec,
     LoadStoreSpec,
@@ -196,12 +197,10 @@ class _StoreJobSink:
         *,
         drain: bool = False,
     ) -> PrepareStoreOutput | None:
-        manager = self._scheduler.manager
-        if drain:
-            return manager.prepare_store(
-                keys, req_context, trigger=self._trigger, drain=True
-            )
-        return manager.prepare_store(keys, req_context, trigger=self._trigger)
+        entries = [CacheEntry(key) for key in keys]
+        return self._scheduler.manager.prepare_store(
+            entries, req_context, trigger=self._trigger, drain=drain
+        )
 
     @property
     def transfers_completed(self) -> bool:
@@ -1270,13 +1269,13 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return None
         probe.readable_keys |= primary_only.readable_keys
         local_tokens = req_status.num_locally_computed_tokens
-        unit = math.lcm(
+        entry = math.lcm(
             self._mamba_align_size or 1,
             *(group.tokens_per_chunk for group in self.config.kv_group_configs),
         )
         # Boundary indices: `lo` commits; `hi` is refused or past the hit.
-        lo = floor_idx = (local_tokens + floor) // unit
-        hi = cdiv(local_tokens + refused_hit_tokens, unit)
+        lo = floor_idx = (local_tokens + floor) // entry
+        hi = cdiv(local_tokens + refused_hit_tokens, entry)
         if hi - lo <= 1:
             return floor
 
@@ -1286,7 +1285,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         sources = None
         while hi - lo > 1:
             mid = (lo + hi) // 2
-            keys = self._keys_to_commit(req_status, mid * unit)
+            keys = self._keys_to_commit(req_status, mid * entry)
             sources = self.manager.commit_hits(keys, req_context)
             if sources is None:
                 hi = mid
@@ -1294,7 +1293,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 lo = mid
 
         if lo > floor_idx:
-            num_cached_tokens = lo * unit
+            num_cached_tokens = lo * entry
         else:
             req_status.partial_tail_boundary = floor_tail
             num_cached_tokens = local_tokens + floor

@@ -3,9 +3,11 @@
 """Shared helpers for the KV offloading tests."""
 
 import time
+from collections.abc import Iterable
 from types import SimpleNamespace
 from typing import Any
 
+from vllm.v1.kv_offload.base import CacheEntry, OffloadKey
 from vllm.v1.kv_offload.config import (
     OffloadingCacheConfig,
     OffloadingConfig,
@@ -13,6 +15,14 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+
+
+def chunk_entries(keys: Iterable[OffloadKey]) -> list[CacheEntry]:
+    return [CacheEntry(key) for key in keys]
+
+
+def entry_keys(entries: Iterable[CacheEntry]) -> list[OffloadKey]:
+    return [entry.key for entry in entries]
 
 
 def elapse_p2p_retention_window(monkeypatch):

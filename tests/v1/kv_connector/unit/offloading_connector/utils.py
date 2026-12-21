@@ -16,6 +16,7 @@ from tests.v1.kv_connector.unit.utils import (
     create_model_runner_output,
     create_vllm_config,
 )
+from tests.v1.kv_offload.conftest import entry_keys
 from vllm import SamplingParams
 from vllm.config import (
     KVEventsConfig,
@@ -58,6 +59,7 @@ from vllm.v1.kv_cache_interface import (
     ManagerConfig,
 )
 from vllm.v1.kv_offload.base import (
+    CacheEntry,
     CanonicalKVCaches,
     DevicePointers,
     GPULoadStoreSpec,
@@ -924,3 +926,8 @@ def generate_store_output(keys: Iterable[OffloadKey]):
         store_spec=MockLoadStoreSpec(keys),
         evicted_keys=[],
     )
+
+
+def store_all_entries(entries: Iterable[CacheEntry], req_context, trigger, **_):
+    """A manager prepare_store that stores every offered entry."""
+    return generate_store_output(entry_keys(entries))

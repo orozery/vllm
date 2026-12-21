@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Entry tests for back-pressure detection in TieringOffloadingManager.
+"""Unit tests for back-pressure detection in TieringOffloadingManager.
 
 These tests use a DelayedSecondaryTierManager that holds completed jobs
 until explicitly released, allowing precise control over when the manager
@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from tests.v1.kv_offload.conftest import chunk_entries
 from vllm.v1.kv_offload.base import (
     LookupResult,
     OffloadKey,
@@ -290,7 +291,9 @@ class TestBackpressure:
 
     def _store_blocks(self, keys, ctx=_CTX):
         self._start_request(ctx)
-        result = self.manager.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        result = self.manager.prepare_store(
+            chunk_entries(keys), ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
         assert result is not None
         self.manager.complete_store(
             keys, ctx, trigger=StoreTrigger.ON_COMPUTE, success=True
@@ -487,7 +490,9 @@ class TestBackpressure:
         keys2 = to_keys(range(10, 12))
         # Force-submit since pressure is on (cascade would skip).
         for k in keys2:
-            self.primary.prepare_store([k], _CTX, trigger=StoreTrigger.ON_COMPUTE)
+            self.primary.prepare_store(
+                chunk_entries([k]), _CTX, trigger=StoreTrigger.ON_COMPUTE
+            )
             self.primary.complete_store([k], _CTX, trigger=StoreTrigger.ON_COMPUTE)
         job_meta = self.manager._claim(keys2, _CTX, 0).job
         assert job_meta is not None
@@ -602,7 +607,7 @@ class TestBackpressure:
         new = to_keys(range(10, 12))
         all_keys = existing + new
         result = self.manager.prepare_store(
-            all_keys, ctx, trigger=StoreTrigger.ON_COMPUTE
+            chunk_entries(all_keys), ctx, trigger=StoreTrigger.ON_COMPUTE
         )
         assert result is not None
 

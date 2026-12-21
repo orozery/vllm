@@ -6,10 +6,10 @@ import torch
 from tests.v1.kv_connector.unit.offloading_connector.utils import (
     MockLoadStoreSpec,
     RequestRunner,
-    generate_store_output,
     make_kv_cache_group,
     mamba_layer,
     sliding_window_layer,
+    store_all_entries,
 )
 from tests.v1.kv_connector.unit.utils import EOS_TOKEN_ID, create_model_runner_output
 from tests.v1.kv_offload.conftest import make_offloading_config
@@ -41,14 +41,14 @@ class _RecordingCPUManager(CPUOffloadingManager):
 
     def prepare_store(
         self,
-        keys,
+        entries,
         req_context,
         *,
         trigger: StoreTrigger,
         drain: bool = False,
     ):
         self.seen_store_triggers.append(trigger)
-        return super().prepare_store(keys, req_context, trigger=trigger, drain=drain)
+        return super().prepare_store(entries, req_context, trigger=trigger, drain=drain)
 
 
 def _attach_cpu_manager(
@@ -303,9 +303,7 @@ def test_preempt_after_rejected_spec_draft_never_stores_uncommitted_kv():
         speculative_config=SpeculativeConfig(model="ngram", num_speculative_tokens=1),
         extra_config_overrides={"store_trigger": "on_preemption"},
     )
-    runner.manager.prepare_store.side_effect = lambda keys, *a, **k: (
-        generate_store_output(keys)
-    )
+    runner.manager.prepare_store.side_effect = store_all_entries
     runner.new_request([1] * 6)
     runner.run(decoded_tokens=[2])
     req = runner.scheduler.running[0]
