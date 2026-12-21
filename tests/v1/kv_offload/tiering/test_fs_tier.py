@@ -21,6 +21,7 @@ import numpy as np
 import pytest
 import torch
 
+from tests.v1.kv_offload.conftest import chunk_units
 from tests.v1.kv_offload.tiering.conftest import (
     make_gqa_offloading_spec,
     run_eviction_and_cross_tp_restart_promotion,
@@ -1328,7 +1329,9 @@ def test_cascade_store_emits_fs_event_through_tiering_manager(tmp_path, manager_
         )
         manager.on_new_request(req_ctx)
         assert (
-            manager.prepare_store(keys, req_ctx, trigger=StoreTrigger.ON_COMPUTE)
+            manager.prepare_store(
+                chunk_units(keys), req_ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
             is not None
         )
         manager.complete_store(

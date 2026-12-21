@@ -216,6 +216,14 @@ class LoadStoreSpec:
     """
 
 
+class CacheUnit(NamedTuple):
+    """What a tier stores, looks up, loads, and evicts as a whole: one key mapped
+    to a list of chunks. The connector sets the key; a tier never derives it."""
+
+    key: OffloadKey
+    num_chunks: int = 1
+
+
 @dataclass(slots=True)
 class PrepareStoreOutput:
     keys_to_store: list[OffloadKey]
@@ -480,18 +488,19 @@ class OffloadingManager(ABC):
     @abstractmethod
     def prepare_store(
         self,
-        keys: Collection[OffloadKey],
+        units: Sequence[CacheUnit],
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
         drain: bool = False,
     ) -> PrepareStoreOutput | None:
-        """Prepare the given blocks to be offloaded.
-        The given blocks will be protected from eviction until
+        """Prepare the given units to be offloaded, each stored whole.
+        The given units will be protected from eviction until
         on_step_end() completes the store.
 
         Args:
-            keys: the keys identifying the blocks.
+            units: the units to store. A unit of more than one chunk is not
+                supported yet: managers assert against it.
             req_context: per-request context (e.g. kv_transfer_params).
             trigger: why the connector asks for the store.
             drain: whether the store continues a finished request's tail. A
@@ -499,12 +508,12 @@ class OffloadingManager(ABC):
                 for it: the suffix cannot be hit without the prefix.
 
         Returns:
-            A PrepareStoreOutput indicating which blocks need storing,
+            A PrepareStoreOutput indicating which unit keys need storing,
             where to store them (LoadStoreSpec), and list of blocks that
             were evicted as a result. A manager short on room may store
-            only some of the keys and report the rest in keys_to_retry,
-            under the constraints documented on that field.
-            None is returned if the blocks cannot be stored.
+            only some of the units and report the rest's keys in
+            keys_to_retry, under the constraints documented on that field.
+            None is returned if the units cannot be stored.
 
         """
         pass

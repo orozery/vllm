@@ -20,7 +20,7 @@ import numpy as np
 import pytest
 import torch
 
-from tests.v1.kv_offload.conftest import make_offloading_config
+from tests.v1.kv_offload.conftest import chunk_units, make_offloading_config
 from tests.v1.kv_offload.tiering.conftest import (
     make_gqa_offloading_spec,
     run_eviction_and_cross_tp_restart_promotion,
@@ -847,7 +847,9 @@ class TestMockObjTierFailures:
             new_req_ids=[], preempted_req_ids=(), live_plan_req_ids=()
         )
         manager.on_new_request(_CTX)
-        assert manager.prepare_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        assert manager.prepare_store(
+            chunk_units(keys), _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
         manager.on_schedule_end(schedule_context)
 
         with patch.object(
@@ -875,7 +877,7 @@ class TestMockObjTierFailures:
         primary_tier = manager.primary_tier
         keys = [key(1)]
         primary_result = primary_tier.prepare_store(
-            keys, _CTX, trigger=StoreTrigger.ON_COMPUTE
+            chunk_units(keys), _CTX, trigger=StoreTrigger.ON_COMPUTE
         )
         assert primary_result is not None
         primary_tier.complete_store(

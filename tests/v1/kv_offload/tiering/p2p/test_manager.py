@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 
 from tests.v1.kv_offload.conftest import (
+    chunk_units,
     elapse_p2p_retention_window,
     make_offloading_config,
 )
@@ -445,7 +446,9 @@ def test_primary_store_only_cascades_to_p2p_for_producers(
     try:
         tiering.on_new_request(ctx)
         assert (
-            tiering.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
+            tiering.prepare_store(
+                chunk_units(keys), ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
             is not None
         )
         tiering.complete_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
@@ -3714,7 +3717,7 @@ def _producer_with_cpu_hit(
     with tiering.lock:
         assert (
             tiering.primary_tier.prepare_store(
-                [key], seed_ctx, trigger=StoreTrigger.ON_COMPUTE
+                chunk_units([key]), seed_ctx, trigger=StoreTrigger.ON_COMPUTE
             )
             is not None
         )
@@ -3833,7 +3836,9 @@ def test_pd_store_counts_only_fetched_keys_as_demand(manager_lock):
     try:
         seed_ctx = ReqContext(req_id="seed")
         trigger = StoreTrigger.ON_COMPUTE
-        assert primary.prepare_store([unfetched], seed_ctx, trigger=trigger)
+        assert primary.prepare_store(
+            chunk_units([unfetched]), seed_ctx, trigger=trigger
+        )
         primary.complete_store([unfetched], seed_ctx, trigger=trigger)
 
         ctx = _req_context(_remote_prefiller_kv_params("B", 2))
@@ -4111,7 +4116,9 @@ def test_reset_cache_releases_parked_p2p_slots(drain_peers, manager_lock):
     keys = [OffloadKey(b"one"), OffloadKey(b"two")]
     try:
         tiering.on_new_request(ctx)
-        store = tiering.prepare_store(keys, ctx, trigger=StoreTrigger.ON_COMPUTE)
+        store = tiering.prepare_store(
+            chunk_units(keys), ctx, trigger=StoreTrigger.ON_COMPUTE
+        )
         assert store is not None
         tiering.complete_store(
             store.keys_to_store, ctx, trigger=StoreTrigger.ON_COMPUTE
@@ -4121,7 +4128,7 @@ def test_reset_cache_releases_parked_p2p_slots(drain_peers, manager_lock):
         tiering.on_reset_flushed()
         assert all(tiering.lookup(key, ctx) is LookupResult.MISS for key in keys)
         replacement = tiering.prepare_store(
-            [OffloadKey(str(i).encode()) for i in range(8)],
+            chunk_units([OffloadKey(str(i).encode()) for i in range(8)]),
             ctx,
             trigger=StoreTrigger.ON_COMPUTE,
         )
@@ -4200,7 +4207,7 @@ def test_reset_symmetric_lookup_rounds(drain_peers, manager_lock, fetch_before_r
 
     def store():
         output = tiering.prepare_store(
-            [key], local_ctx, trigger=StoreTrigger.ON_COMPUTE
+            chunk_units([key]), local_ctx, trigger=StoreTrigger.ON_COMPUTE
         )
         assert output is not None
         tiering.complete_store(

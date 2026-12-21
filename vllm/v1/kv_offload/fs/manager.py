@@ -3,11 +3,12 @@
 """Scheduler-side manager for direct device <-> filesystem offloading."""
 
 from collections import OrderedDict
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 
 from typing_extensions import override
 
 from vllm.v1.kv_offload.base import (
+    CacheUnit,
     LoadStoreSpec,
     LookupResult,
     Medium,
@@ -107,14 +108,17 @@ class FSOffloadingManager(OffloadingManager):
     @override
     def prepare_store(
         self,
-        keys: Collection[OffloadKey],
+        units: Sequence[CacheUnit],
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
         drain: bool = False,
     ) -> PrepareStoreOutput | None:
+        assert all(unit.num_chunks == 1 for unit in units)
         keys_to_store = [
-            k for k in keys if k not in self._index and k not in self._storing
+            u.key
+            for u in units
+            if u.key not in self._index and u.key not in self._storing
         ]
         self._storing.update(keys_to_store)
         # Empty, not None: None counts as an allocation failure.

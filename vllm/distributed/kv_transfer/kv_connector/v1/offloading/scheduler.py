@@ -58,6 +58,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
 from vllm.v1.kv_offload.base import (
+    CacheUnit,
     CompletedTransfer,
     GPULoadStoreSpec,
     LoadStoreSpec,
@@ -195,12 +196,10 @@ class _StoreJobSink:
         *,
         drain: bool = False,
     ) -> PrepareStoreOutput | None:
-        manager = self._scheduler.manager
-        if drain:
-            return manager.prepare_store(
-                keys, req_context, trigger=self._trigger, drain=True
-            )
-        return manager.prepare_store(keys, req_context, trigger=self._trigger)
+        units = [CacheUnit(key) for key in keys]
+        return self._scheduler.manager.prepare_store(
+            units, req_context, trigger=self._trigger, drain=drain
+        )
 
     @property
     def transfers_completed(self) -> bool:

@@ -34,6 +34,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
 )
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
+    CacheUnit,
     ConfigInfoMapping,
     LoadStoreSpec,
     LookupResult,
@@ -1547,7 +1548,7 @@ class TieringOffloadingManager(OffloadingManager):
     @override
     def prepare_store(
         self,
-        keys: Collection[OffloadKey],
+        units: Sequence[CacheUnit],
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
@@ -1563,7 +1564,7 @@ class TieringOffloadingManager(OffloadingManager):
         are immediately cascaded via submit_store().
 
         Args:
-            keys: Chunks to prepare for storing.
+            units: Units to prepare for storing.
             req_context: Per-request context.
             trigger: Why the connector asks for the store.
             drain: Whether the store continues a finished request's tail.
@@ -1596,7 +1597,7 @@ class TieringOffloadingManager(OffloadingManager):
         # happens later in complete_store(), after the GPU→Primary transfer
         # completes.
         primary_result = self.primary_tier.prepare_store(
-            keys, req_context, trigger=trigger, drain=drain
+            units, req_context, trigger=trigger, drain=drain
         )
 
         if primary_result is None:
@@ -1617,7 +1618,9 @@ class TieringOffloadingManager(OffloadingManager):
             # again.
             deferred_keys = set(primary_result.keys_to_store)
             deferred_keys.update(primary_result.keys_to_retry)
-            keys_already_in_primary = tuple(k for k in keys if k not in deferred_keys)
+            keys_already_in_primary = tuple(
+                u.key for u in units if u.key not in deferred_keys
+            )
             if keys_already_in_primary:
                 self._cascade_existing_chunks_to_request_level_tiers(
                     keys_already_in_primary, req_context, request_level_tiers

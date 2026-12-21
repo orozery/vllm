@@ -13,6 +13,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
 )
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
+    CacheUnit,
     ConfigInfoMapping,
     LoadStoreSpec,
     LookupResult,
@@ -413,14 +414,15 @@ class CPUOffloadingManager(OffloadingManager):
     @override
     def prepare_store(
         self,
-        keys: Collection[OffloadKey],
+        units: Sequence[CacheUnit],
         req_context: ReqContext,
         *,
         trigger: StoreTrigger,
         drain: bool = False,
     ) -> PrepareStoreOutput | None:
+        assert all(unit.num_chunks == 1 for unit in units)
         return self._prepare_store(
-            keys,
+            [unit.key for unit in units],
             req_context,
             allow_partial=True,
             record_stored=True,

@@ -6,6 +6,7 @@ from collections.abc import Iterator
 
 import pytest
 
+from tests.v1.kv_offload.conftest import chunk_units
 from tests.v1.kv_offload.cpu.helpers import insert_unit
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
@@ -318,7 +319,7 @@ def test_arc_manager_store_with_many_retained_chunks_stays_o_k():
     )
     mgr.on_new_request(retain_ctx)
     out = mgr.prepare_store(
-        keys[:n_retained], retain_ctx, trigger=StoreTrigger.ON_COMPUTE
+        chunk_units(keys[:n_retained]), retain_ctx, trigger=StoreTrigger.ON_COMPUTE
     )
     assert out is not None
     mgr.complete_store(keys[:n_retained], retain_ctx, trigger=StoreTrigger.ON_COMPUTE)
@@ -327,7 +328,7 @@ def test_arc_manager_store_with_many_retained_chunks_stays_o_k():
     unretained_ctx = ReqContext(req_id="unretained")
     mgr.on_new_request(unretained_ctx)
     out_u = mgr.prepare_store(
-        keys[n_retained:], unretained_ctx, trigger=StoreTrigger.ON_COMPUTE
+        chunk_units(keys[n_retained:]), unretained_ctx, trigger=StoreTrigger.ON_COMPUTE
     )
     assert out_u is not None
     mgr.complete_store(
@@ -338,7 +339,9 @@ def test_arc_manager_store_with_many_retained_chunks_stays_o_k():
     wrapped = _wrap_indexes(policy)
     new_keys = [_key(n_total + i) for i in range(8)]
     out2 = mgr.prepare_store(
-        new_keys, ReqContext(req_id="req-new"), trigger=StoreTrigger.ON_COMPUTE
+        chunk_units(new_keys),
+        ReqContext(req_id="req-new"),
+        trigger=StoreTrigger.ON_COMPUTE,
     )
     assert out2 is not None and len(out2.evicted_keys) == 8
     assert wrapped[0][1].yielded == 0

@@ -9,6 +9,7 @@ from collections.abc import Iterator
 
 import pytest
 
+from tests.v1.kv_offload.conftest import chunk_units
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     LookupResult,
@@ -78,7 +79,7 @@ def _write_file(mapper: FileMapper, key: OffloadKey) -> None:
 
 
 def _store(manager: FSOffloadingManager, key: OffloadKey, success=True) -> None:
-    manager.prepare_store([key], _CTX, trigger=_TRIGGER)
+    manager.prepare_store(chunk_units([key]), _CTX, trigger=_TRIGGER)
     manager.complete_store([key], _CTX, trigger=_TRIGGER, success=success)
 
 
@@ -124,11 +125,11 @@ def test_in_flight_store_is_pending_and_not_restored(manager):
     """A key whose store is in flight looks up as HIT_PENDING and is not
     handed out to a second store job."""
     key = _key(1)
-    first = manager.prepare_store([key], _CTX, trigger=_TRIGGER)
+    first = manager.prepare_store(chunk_units([key]), _CTX, trigger=_TRIGGER)
     assert first is not None and first.keys_to_store == [key]
 
     assert manager.lookup(key, _CTX) is LookupResult.HIT_PENDING
-    second = manager.prepare_store([key], _CTX, trigger=_TRIGGER)
+    second = manager.prepare_store(chunk_units([key]), _CTX, trigger=_TRIGGER)
     assert second is not None and second.keys_to_store == []
 
 
@@ -139,7 +140,7 @@ def test_successful_store_hits_and_is_not_restored(manager):
     _store(manager, key)
 
     assert manager.lookup(key, _CTX) is LookupResult.HIT
-    output = manager.prepare_store([key], _CTX, trigger=_TRIGGER)
+    output = manager.prepare_store(chunk_units([key]), _CTX, trigger=_TRIGGER)
     assert output is not None and output.keys_to_store == []
 
 
@@ -150,7 +151,7 @@ def test_failed_store_is_forgotten(manager):
     _store(manager, key, success=False)
 
     assert _resolve(manager, key) is LookupResult.MISS
-    output = manager.prepare_store([key], _CTX, trigger=_TRIGGER)
+    output = manager.prepare_store(chunk_units([key]), _CTX, trigger=_TRIGGER)
     assert output is not None and output.keys_to_store == [key]
 
 
@@ -187,18 +188,20 @@ def test_reset_cache_drops_index_and_in_flight_stores(manager):
     so both can be stored again."""
     stored, in_flight = _key(1), _key(2)
     _store(manager, stored)
-    manager.prepare_store([in_flight], _CTX, trigger=_TRIGGER)
+    manager.prepare_store(chunk_units([in_flight]), _CTX, trigger=_TRIGGER)
 
     manager.reset_cache()
 
-    output = manager.prepare_store([stored, in_flight], _CTX, trigger=_TRIGGER)
+    output = manager.prepare_store(
+        chunk_units([stored, in_flight]), _CTX, trigger=_TRIGGER
+    )
     assert output is not None
     assert output.keys_to_store == [stored, in_flight]
 
 
 def test_on_step_end_completes_stores_and_ignores_successful_loads(manager):
     stored, failed, loaded = _key(1), _key(2), _key(3)
-    manager.prepare_store([stored, failed], _CTX, trigger=_TRIGGER)
+    manager.prepare_store(chunk_units([stored, failed]), _CTX, trigger=_TRIGGER)
 
     result = manager.on_step_end(
         StepEndContext(
@@ -230,7 +233,7 @@ def test_failed_load_is_forgotten(manager, mapper):
     )
 
     assert _resolve(manager, key, other) is LookupResult.MISS
-    output = manager.prepare_store([key], other, trigger=_TRIGGER)
+    output = manager.prepare_store(chunk_units([key]), other, trigger=_TRIGGER)
     assert output is not None and output.keys_to_store == [key]
 
 

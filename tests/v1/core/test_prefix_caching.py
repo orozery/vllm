@@ -18,6 +18,7 @@ import torch
 
 import vllm.v1.core.kv_cache_manager as kv_cache_manager
 import vllm.v1.core.kv_cache_utils as kv_cache_utils
+from tests.v1.kv_offload.conftest import chunk_units
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.distributed.kv_events import (
     MEDIUM_CPU,
@@ -685,7 +686,7 @@ def test_connector_completes_partial_prefix_without_importing_missing_host_kv(
     end = 1 + max(1, available_tokens // HISPARSE_BLOCK_SIZE)
     keys = [make_offload_key(h, 1) for h in original.block_hashes[:end]]
     trigger = StoreTrigger.ON_COMPUTE
-    assert store.prepare_store(keys, ctx, trigger=trigger) is not None
+    assert store.prepare_store(chunk_units(keys), ctx, trigger=trigger) is not None
 
     blocks, local, _, diverged = Scheduler._get_local_prefix_cache_hit(
         scheduler, resumed
