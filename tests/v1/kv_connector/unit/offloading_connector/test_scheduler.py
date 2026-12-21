@@ -2397,12 +2397,13 @@ def test_refused_commit_loads_the_primary_tier_hit():
 
     assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 28
     calls = commit.call_args_list
-    assert len(calls) >= 3, "expected a refusal, the floor and a bisection probe"
-    refused, floor, final = calls[0], calls[1], calls[-1]
+    # The refusal is followed by the primary-only floor; the promotion set is
+    # never sliced, so there is no bisection probe.
+    assert len(calls) == 2, "expected a refusal and the primary-only floor"
+    refused, floor = calls
     assert refused.args[1].load_tier_filter is TierFilter.ALL
     assert floor.args[1].load_tier_filter == TierFilter(matchers=())
-    assert final.args[0] == floor.args[0]
-    assert set(req_status.load_sources) == set(final.args[0])
+    assert set(req_status.load_sources) == set(floor.args[0])
 
 
 @pytest.mark.cpu_test

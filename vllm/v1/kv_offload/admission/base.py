@@ -73,7 +73,9 @@ Admission = Admit | Defer | Skip
 class ReservationView(Protocol):
     """A policy's read-only view of the bytes one side holds."""
 
-    def total_bytes(self, flow_id: FlowId) -> int: ...
+    def flow_bytes(self, flow: TransferFlow) -> int: ...
+
+    def request_flow_bytes(self, req_id: str, flow: TransferFlow) -> int: ...
 
 
 class TransferAdmissionPolicy(ABC):

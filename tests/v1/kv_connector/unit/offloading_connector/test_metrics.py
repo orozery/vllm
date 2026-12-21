@@ -24,6 +24,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
+from vllm.v1.kv_offload.admission import metrics as admission_metrics
 from vllm.v1.kv_offload.base import (
     OffloadingCounterMetadata,
     OffloadingGaugeMetadata,
@@ -45,6 +46,21 @@ LOOKUP_LATENCY = "vllm:kv_offload_lookup_latency_seconds"
 READY = "vllm:kv_offload_ready"
 MY_COUNTER = "my_counter"
 MY_LABEL = "my_label"
+
+
+def test_connector_declares_the_admission_family():
+    """Both sides report one family, labeled by physical endpoints."""
+    metadata = get_connector_metric_definitions()
+
+    held = metadata[admission_metrics.HELD_BYTES]
+    assert isinstance(held, OffloadingGaugeMetadata)
+    assert held.labelnames == (
+        admission_metrics.SOURCE_LABEL,
+        admission_metrics.DESTINATION_LABEL,
+    )
+    window = metadata[admission_metrics.WINDOW_BYTES]
+    assert isinstance(window, OffloadingGaugeMetadata)
+    assert window.labelnames == (admission_metrics.DESTINATION_LABEL,)
 
 
 def test_connector_metric_histogram_buckets():

@@ -43,6 +43,20 @@ def test_book_ignores_zero_byte_reservations():
     assert book.total_bytes(FlowId(TransferFlow.LOAD)) == 0
 
 
+def test_book_reports_per_flow_and_per_request_bytes():
+    book = ReservationBook()
+    book.reserve("r", FlowId(TransferFlow.LOAD), 32)
+    book.reserve("r", FlowId(TransferFlow.LOAD, 1), 8)
+    book.reserve("s", FlowId(TransferFlow.STORE, 0), 16)
+
+    assert book.flow_bytes(TransferFlow.LOAD) == 40
+    assert book.flow_bytes(TransferFlow.STORE) == 16
+    assert book.bytes_for("r", FlowId(TransferFlow.LOAD)) == 32
+    assert book.bytes_for("r", FlowId(TransferFlow.LOAD, 1)) == 8
+    assert book.bytes_for("r", FlowId(TransferFlow.STORE, 0)) == 0
+    assert book.bytes_for("missing", FlowId(TransferFlow.LOAD)) == 0
+
+
 def test_book_clear_drops_every_reservation():
     book = ReservationBook()
     book.reserve("r", FlowId(TransferFlow.LOAD), 32)

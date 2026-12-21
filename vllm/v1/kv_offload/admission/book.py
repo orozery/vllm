@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Reservation accounting for offload transfer flows."""
 
-from vllm.v1.kv_offload.admission.base import FlowId
+from vllm.v1.kv_offload.admission.base import FlowId, TransferFlow
 
 
 class ReservationBook:
@@ -41,6 +41,23 @@ class ReservationBook:
 
     def total_bytes(self, flow_id: FlowId) -> int:
         return self._total.get(flow_id, 0)
+
+    def flow_bytes(self, flow: TransferFlow) -> int:
+        """Bytes held across every tier of `flow`."""
+        return sum(
+            held for flow_id, held in self._total.items() if flow_id.flow is flow
+        )
+
+    def bytes_for(self, req_id: str, flow_id: FlowId) -> int:
+        held = self._by_request.get(req_id)
+        return held.get(flow_id, 0) if held is not None else 0
+
+    def request_flow_bytes(self, req_id: str, flow: TransferFlow) -> int:
+        """Bytes one request holds across every tier of `flow`."""
+        held = self._by_request.get(req_id)
+        if held is None:
+            return 0
+        return sum(num for flow_id, num in held.items() if flow_id.flow is flow)
 
     def clear(self) -> None:
         """Drop every reservation, e.g. when the primary tier is reset."""

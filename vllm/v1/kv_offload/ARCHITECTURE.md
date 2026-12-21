@@ -40,7 +40,7 @@ Native offload core
 | `OffloadingSpec` | Backend factory: creates one manager and one worker; declares capabilities. | Executing transfers or scheduling. |
 | `OffloadingManager` | Scheduler-side cache index: key lifetime, refcounts, lookup/commit/prepare lifecycle. | GPU memory, I/O, model layout. |
 | `OffloadingWorker` | Worker-side async transfer for exactly one medium. | Scheduling, eviction, hashes beyond the spec. |
-| `admission/` (`TransferAdmissionPolicy`, `ReservationBook`) | The connector's transfer admission decisions, and the bytes each request holds per flow (loads and stores). | Transfer mechanics, tier I/O, GPU bytes. The policy decides; the book enforces. |
+| `admission/` (`TransferAdmissionPolicy`, `ReservationBook`) | Which transfer starts when, and the bytes each request holds per flow. One book and one policy per side: loads and stores in the connector, promotions and cascades in the tiering manager. | Transfer mechanics, tier I/O, GPU bytes. The policy decides; the book enforces. |
 | CPU primary tier manager | Chunk pool, refcounts, prepare/complete, eviction delegated to `CachePolicy`. Stays request-stateless where possible. | Secondary tiers, byte movement. |
 | `CachePolicy` | Eviction decision from keys and residency. | Bytes, requests, I/O. |
 | `RetentionLeases` | Per-request lease lifetime and expiry. | Bytes or I/O. |

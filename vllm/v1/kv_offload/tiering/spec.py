@@ -114,6 +114,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     STORE_TRIGGERS_ALLOWED = (StoreTrigger.ON_COMPUTE,)
     extra_config_keys = CPUOffloadingSpec.extra_config_keys | {
         "backpressure",
+        "promotion_window_bytes",
         "secondary_tiers",
         "tier_poll_interval_s",
     }
@@ -411,6 +412,12 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
             self.extra_config.get("tier_poll_interval_s", DEFAULT_TIER_POLL_INTERVAL_S)
         )
 
+        # Bytes the promotion flow may hold at once; None leaves it unbounded.
+        promotion_window = self.extra_config.get("promotion_window_bytes")
+        self.promotion_window_bytes = (
+            None if promotion_window is None else int(promotion_window)
+        )
+
         # Backpressure config is merged field-by-field in priority order
         # (highest first):
         #   1. Per-tier ``backpressure`` dict in the tier config
@@ -522,6 +529,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     secondary_tiers=secondary_tiers,
                     tier_poll_interval_s=self.tier_poll_interval_s,
                     offloading_parent=offloading_parent,
+                    promotion_window_bytes=self.promotion_window_bytes,
                 )
                 self._manager = tiering_manager
             except Exception:

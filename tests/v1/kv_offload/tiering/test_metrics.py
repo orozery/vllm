@@ -7,6 +7,9 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from vllm.v1.kv_offload.admission.base import FlowId, TransferFlow
+from vllm.v1.kv_offload.admission.book import ReservationBook
+from vllm.v1.kv_offload.admission.metrics import HELD_BYTES, WINDOW_BYTES
 from vllm.v1.kv_offload.base import LookupResult, ReqContext, make_offload_key
 from vllm.v1.kv_offload.tiering import metrics as tiering_metrics
 from vllm.v1.kv_offload.tiering.base import (
@@ -318,6 +321,28 @@ def test_tiering_metrics_tracker_reports_active_job_and_primary_usage_gauges():
         p2p_label
     ] == pytest.approx(3 / 6)
     assert values[TieringOffloadingMetrics.ACTIVE_PROMOTION_JOBS][p2p_label] == 1
+
+
+def test_tiering_metrics_tracker_reports_admission_gauges():
+    tracker = TieringMetricsTracker(
+        tier_types=["fs", "p2p"],
+        num_primary_chunks=4,
+        primary_chunk_size=16,
+    )
+    book = ReservationBook()
+    book.reserve("r", FlowId(TransferFlow.LOAD, 0), 32)
+    book.reserve("r", FlowId(TransferFlow.STORE, 1), 8)
+    tracker.record_admission(book, window_bytes=64)
+
+    stats = tracker.take_stats()
+
+    assert stats is not None
+    values = stats.data["data"]
+    assert values[HELD_BYTES][("1:fs", "0:primary")] == 32
+    assert values[HELD_BYTES][("0:primary", "1:fs")] == 0
+    assert values[HELD_BYTES][("2:p2p", "0:primary")] == 0
+    assert values[HELD_BYTES][("0:primary", "2:p2p")] == 8
+    assert values[WINDOW_BYTES][("0:primary",)] == 64
 
 
 def test_tiering_metrics_tracker_records_promotion_latency_histogram(monkeypatch):
