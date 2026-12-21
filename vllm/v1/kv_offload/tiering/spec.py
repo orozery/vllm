@@ -57,6 +57,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any
 
+import msgspec
 from typing_extensions import override
 
 from vllm.logger import init_logger
@@ -69,10 +70,17 @@ from vllm.v1.kv_offload.base import (
     OffloadingMetricMetadata,
     OffloadingParent,
     StoreTrigger,
+    WorkerContext,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
+from vllm.v1.kv_offload.cpu.endpoints.base import CPUEndpoint
 from vllm.v1.kv_offload.cpu.endpoints.local import LocalCPUEndpoint
 from vllm.v1.kv_offload.cpu.platforms.factory import get_device_runtime
+from vllm.v1.kv_offload.cpu.remote.base import (
+    RemoteBackend,
+    RemoteGeometry,
+)
+from vllm.v1.kv_offload.cpu.remote.factory import RemoteBackendFactory
 from vllm.v1.kv_offload.cpu.shared_offload_region import (
     REGION_SEGMENTS,
     SharedOffloadRegion,
@@ -95,6 +103,19 @@ from vllm.v1.kv_offload.tiering.manager import (
 logger = init_logger(__name__)
 
 
+def _teardown_setup(
+    worker: CPUOffloadingWorker | None, endpoint: CPUEndpoint | None
+) -> None:
+    """Tear down a failed setup: engines first, then their endpoint."""
+    if worker is not None:
+        try:
+            worker.shutdown()
+        except Exception:
+            logger.warning("cross-node worker shutdown failed", exc_info=True)
+    elif endpoint is not None:
+        endpoint.cleanup()
+
+
 class TieringOffloadingSpec(CPUOffloadingSpec):
     """Spec for multi-tier KV cache offloading.
 
@@ -114,6 +135,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
     STORE_TRIGGERS_ALLOWED = (StoreTrigger.ON_COMPUTE,)
     extra_config_keys = CPUOffloadingSpec.extra_config_keys | {
         "backpressure",
+        "remote_backend",
         "secondary_tiers",
         "tier_poll_interval_s",
     }
@@ -630,7 +652,28 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         return super()._num_kv_copies() // self.config.canonical_kv_replicas
 
     @override
-    def create_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
+    def create_worker(
+        self, kv_caches: CanonicalKVCaches, context: WorkerContext | None = None
+    ) -> CPUOffloadingWorker:
+        if self._shares_cpu_rows(context):
+            return self._create_spanning_worker(kv_caches, context)
+        return self._create_local_worker(kv_caches)
+
+    def _shares_cpu_rows(self, context: WorkerContext | None) -> bool:
+        """Whether workers on other nodes must address the head's CPU rows.
+
+        Only a scheduler-side tier reads CPU bytes across ranks; without one,
+        each node's workers serve their own region, so every other spanning
+        engine keeps the local per-node path.
+        """
+        return (
+            context is not None
+            and context.spans_nodes
+            and bool(self.secondary_tier_configs)
+            and not self.config.parallel.per_rank_engine
+        )
+
+    def _create_local_worker(self, kv_caches: CanonicalKVCaches) -> CPUOffloadingWorker:
         if self.secondary_tier_configs and self.config.parallel.world_size > 1:
             _reject_workers_across_nodes()
         runtime = get_device_runtime()
@@ -673,6 +716,185 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         except Exception:
             endpoint.abort_startup_cleanup()
             raise
+
+    def _create_spanning_worker(
+        self, kv_caches: CanonicalKVCaches, context: WorkerContext
+    ) -> CPUOffloadingWorker:
+        geometry = RemoteGeometry(
+            slot_bytes=self.cpu_page_size_per_worker,
+            row_stride=self.kv_bytes_per_chunk,
+            num_chunks=self.num_chunks,
+            blocks_per_chunk=self.blocks_per_chunk,
+        )
+        rank = self.config.parallel.rank
+        head = context.on_head_node[rank]
+        backend: RemoteBackend | None = None
+        endpoint: CPUEndpoint | None = None
+        worker: CPUOffloadingWorker | None = None
+        blob: bytes | None = None
+        failure: str | None = None
+        failure_exc: Exception | None = None
+        try:
+            self._require_spanning_supported(context)
+            backend = RemoteBackendFactory.create(
+                str(self.extra_config.get("remote_backend", "nixl")),
+                engine_id=self._engine_id,
+            )
+            backend.validate()
+            if head:
+                runtime = get_device_runtime()
+                # No barrier: the creator sizes segment 0 last and joiners wait
+                # for it, and a whole-engine barrier would block remote ranks
+                # that never open this region.
+                region = SharedOffloadRegion(
+                    engine_id=self._engine_id,
+                    num_chunks=self.num_chunks,
+                    rank=rank,
+                    kv_bytes_per_chunk=self.kv_bytes_per_chunk,
+                    cpu_page_size=self.cpu_page_size_per_worker,
+                    unlink_owner=False,
+                    num_segments=REGION_SEGMENTS,
+                    populate=True,
+                    registrar=runtime,
+                )
+                endpoint = LocalCPUEndpoint(
+                    kv_caches=kv_caches,
+                    blocks_per_chunk=self.blocks_per_chunk,
+                    num_cpu_chunks=self.num_chunks,
+                    mmap_region=region,
+                    canonical_layout=False,
+                    defer_host_setup=False,
+                    runtime=runtime,
+                    whole_region=rank == 0,
+                    on_cleanup=backend.close,
+                )
+                if rank == 0:
+                    blob = backend.export(region, geometry)
+        except Exception as exc:
+            # Every rank must still join the exchange below or the others block.
+            failure_exc = exc
+            failure = f"{type(exc).__name__}: {exc}"
+            if endpoint is not None:
+                endpoint.cleanup()
+                endpoint = None
+            elif backend is not None:
+                backend.close()
+                backend = None
+        try:
+            infos = self._exchange_payloads(context, geometry, blob, failure)
+            failures = [info["failure"] for info in infos if info["failure"]]
+            if failures:
+                if failure_exc is None:
+                    failure_exc = RuntimeError(
+                        f"cross-node CPU offload setup failed: {failures[0]}"
+                    )
+                    failure = f"RuntimeError: {failure_exc}"
+            else:
+                if not head:
+                    head_blob = infos[0]["blob"]
+                    if head_blob is None:
+                        raise RuntimeError("the head node did not export its region")
+                    assert backend is not None
+                    endpoint = backend.create_endpoint(
+                        kv_caches, geometry, rank, head_blob
+                    )
+                assert endpoint is not None
+                worker = CPUOffloadingWorker(endpoint=endpoint)
+        except Exception as exc:
+            if failure is None:
+                failure_exc = exc
+                failure = f"{type(exc).__name__}: {exc}"
+        # A rank that failed after the first exchange must not leave its peers
+        # returning a live worker: every rank reports its outcome once more.
+        try:
+            failures = self._exchange_outcome(context, failure)
+        except Exception:
+            _teardown_setup(worker, endpoint)
+            raise
+        if failures:
+            _teardown_setup(worker, endpoint)
+            if failure_exc is not None:
+                # This rank failed: keep its own error and traceback.
+                raise failure_exc
+            raise RuntimeError(
+                f"cross-node CPU offload setup failed: {failures[0]}"
+            ) from None
+        assert worker is not None
+        return worker
+
+    @staticmethod
+    def _exchange_outcome(context: WorkerContext, failure: str | None) -> list[str]:
+        payload = msgspec.msgpack.encode({"failure": failure})
+        infos = [msgspec.msgpack.decode(item) for item in context.exchange(payload)]
+        return [info["failure"] for info in infos if info["failure"]]
+
+    def _require_spanning_supported(self, context: WorkerContext) -> None:
+        parallel = self.config.parallel
+        if context.sleep_mode:
+            raise NotImplementedError(
+                "cross-node CPU offloading is not supported with sleep mode"
+            )
+        if parallel.data_parallel_size > 1:
+            raise NotImplementedError(
+                "cross-node CPU offloading is not supported with data parallelism"
+            )
+        if parallel.pp_size > 1 or parallel.pcp_size > 1:
+            raise NotImplementedError(
+                "cross-node CPU offloading is not supported with pipeline or "
+                "prefill context parallelism"
+            )
+        if self.replicated_layout:
+            raise NotImplementedError(
+                "the replicated direct layout is not supported on cross-node engines"
+            )
+        if self.config.canonical_layout:
+            raise NotImplementedError(
+                "cross-node CPU offloading supports the direct layout only"
+            )
+        if self.async_init:
+            raise NotImplementedError(
+                "cross-node CPU offloading requires async_init=false"
+            )
+        for tier_config in self.secondary_tier_configs:
+            try:
+                tier_cls = SecondaryTierFactory.get_tier_class(tier_config)
+            except ImportError as exc:
+                # A tier whose package is missing cannot run here; say so as a
+                # cross-node limit rather than an import error from the guard.
+                raise NotImplementedError(
+                    f"the {tier_config.get('type')} tier could not be loaded "
+                    f"for a cross-node engine: {exc}"
+                ) from exc
+            if not tier_cls.supports_cross_node:
+                raise NotImplementedError(
+                    f"the {tier_config.get('type')} tier is not supported on "
+                    "cross-node engines"
+                )
+
+    def _exchange_payloads(
+        self,
+        context: WorkerContext,
+        geometry: RemoteGeometry,
+        blob: bytes | None,
+        failure: str | None,
+    ) -> list[dict[str, Any]]:
+        geometry_key = (
+            geometry.slot_bytes,
+            geometry.row_stride,
+            geometry.num_chunks,
+            geometry.blocks_per_chunk,
+        )
+        payload = msgspec.msgpack.encode(
+            {"geometry": geometry_key, "blob": blob, "failure": failure}
+        )
+        infos = [msgspec.msgpack.decode(item) for item in context.exchange(payload)]
+        for info in infos:
+            if tuple(info["geometry"]) != geometry_key:
+                raise ValueError(
+                    "cross-node CPU offload workers disagree on the region "
+                    "geometry; every rank must have the same KV layout"
+                )
+        return infos
 
     @property
     def _scheduler_maps_region(self) -> bool:

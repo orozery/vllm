@@ -144,6 +144,8 @@ class ObjectStoreSecondaryTierManager(DeferredPrimaryRegionSetup):
     primary tier. Object keys are formed as `{prefix}/{hash_shard}/{hash}.bin`.
     """
 
+    supports_cross_node: ClassVar[bool] = True
+
     medium: ClassVar[Medium] = Medium.STORAGE
 
     def __init__(

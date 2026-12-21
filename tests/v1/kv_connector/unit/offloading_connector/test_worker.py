@@ -210,7 +210,9 @@ class BareExternalOffloadingSpec(OffloadingSpec):
     def get_manager(self, offloading_parent) -> OffloadingManager:
         raise NotImplementedError
 
-    def get_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
+    def get_worker(
+        self, kv_caches: CanonicalKVCaches, context=None
+    ) -> OffloadingWorker:
         raise NotImplementedError
 
 
@@ -1270,3 +1272,68 @@ def test_register_mamba_cache_block_stride_exceeds_page():
         canonical_tensor.tensor[3] = 1
     assert (cache[3] != 0).all()
     assert not cache[:3].any() and not cache[4:].any()
+
+
+def test_worker_context_falls_back_when_the_group_is_not_the_engine(monkeypatch):
+    """A DP engine whose group holds extra ranks keeps the local context
+    instead of failing every spec at startup."""
+    from types import SimpleNamespace
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
+        worker as worker_module,
+    )
+
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.vllm_config.parallel_config.world_size = 2
+    worker.vllm_config.model_config.enable_sleep_mode = False
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+
+    def no_inner_group():
+        raise AssertionError("no inner DP group")
+
+    monkeypatch.setattr(worker_module, "get_inner_dp_world_group", no_inner_group)
+    monkeypatch.setattr(
+        worker_module,
+        "get_world_group",
+        lambda: SimpleNamespace(world_size=4, cpu_group=None),
+    )
+
+    context = worker._worker_context()
+
+    assert context.on_head_node == (True, True)
+    assert not context.spans_nodes
+    with pytest.raises(NotImplementedError, match="could not build an exchange"):
+        context.exchange(b"")
+
+
+def test_worker_context_treats_a_failed_node_probe_as_local(monkeypatch):
+    """Rank 0 is on its own node; a False bit is a failed probe, not a headless
+    spanning engine."""
+    from types import SimpleNamespace
+
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
+        worker as worker_module,
+    )
+
+    worker, _ = _make_worker(_kv_cache_config(1))
+    worker.vllm_config.parallel_config.world_size = 2
+    worker.vllm_config.model_config.enable_sleep_mode = False
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+
+    def no_inner_group():
+        raise AssertionError("no inner DP group")
+
+    monkeypatch.setattr(worker_module, "get_inner_dp_world_group", no_inner_group)
+    monkeypatch.setattr(
+        worker_module,
+        "get_world_group",
+        lambda: SimpleNamespace(world_size=2, cpu_group=None),
+    )
+    monkeypatch.setattr(
+        worker_module, "in_the_same_node_as", lambda _group, source_rank: [False, True]
+    )
+
+    context = worker._worker_context()
+
+    assert context.on_head_node == (True, True)
+    assert not context.spans_nodes

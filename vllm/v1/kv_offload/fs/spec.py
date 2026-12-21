@@ -17,6 +17,7 @@ from vllm.v1.kv_offload.base import (
     OffloadingParent,
     OffloadingSpec,
     OffloadingWorker,
+    WorkerContext,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.kv_offload.file_mapper import FileMapper
@@ -101,7 +102,9 @@ class FSOffloadingSpec(OffloadingSpec):
         return self._manager
 
     @override
-    def get_worker(self, kv_caches: CanonicalKVCaches) -> OffloadingWorker:
+    def get_worker(
+        self, kv_caches: CanonicalKVCaches, context: WorkerContext | None = None
+    ) -> OffloadingWorker:
         if self._worker is None:
             self._worker = FSWorkerFactory.create_worker(
                 self.extra_config,

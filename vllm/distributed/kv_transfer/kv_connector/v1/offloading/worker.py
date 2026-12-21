@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import defaultdict
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import torch
 
@@ -17,6 +17,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
 )
+from vllm.distributed.parallel_state import (
+    get_inner_dp_world_group,
+    get_world_group,
+    in_the_same_node_as,
+)
+from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_utils import is_mamba_prefix_caching_group
 from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
@@ -34,8 +40,11 @@ from vllm.v1.kv_offload.base import (
     LoadStoreSpec,
     OffloadingSpec,
     OffloadingWorker,
+    WorkerContext,
 )
 from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
+
+logger = init_logger(__name__)
 
 
 class _StoreJob(NamedTuple):
@@ -102,8 +111,63 @@ class OffloadingConnectorWorker:
 
     def _init_worker(self, kv_caches: CanonicalKVCaches) -> None:
         self._kv_caches = kv_caches
-        self.worker = self.spec.get_worker(kv_caches)
+        self.worker = self.spec.get_worker(kv_caches, self._worker_context())
         self.worker.start_deferred_setup()
+
+    @staticmethod
+    def _no_exchange(payload: bytes) -> list[bytes]:
+        raise NotImplementedError(
+            "the offloading connector could not build an exchange over this "
+            "engine's ranks"
+        )
+
+    def _local_context(self, sleep_mode: bool) -> WorkerContext:
+        """Every rank on the head: an engine that cannot span nodes."""
+        parallel = self.vllm_config.parallel_config
+        return WorkerContext(
+            on_head_node=tuple(True for _ in range(parallel.world_size)),
+            exchange=self._no_exchange,
+            sleep_mode=sleep_mode,
+        )
+
+    def _worker_context(self) -> WorkerContext:
+        """Placement and a collective exchange over the engine's own ranks."""
+        parallel = self.vllm_config.parallel_config
+        sleep_mode = self.vllm_config.model_config.enable_sleep_mode
+        if parallel.world_size == parallel.local_world_size:
+            # One node by construction; skip the probe and its collective.
+            return self._local_context(sleep_mode)
+        if not torch.distributed.is_initialized():
+            return self._local_context(sleep_mode)
+        try:
+            group = get_inner_dp_world_group()
+        except AssertionError:
+            group = get_world_group()
+        if group.world_size != parallel.world_size:
+            # The group holds more ranks than this engine (data parallelism),
+            # so its node split is not this engine's. Keep the local path; a
+            # spec that needs the engine's own ranks fails when it exchanges.
+            return self._local_context(sleep_mode)
+        on_head = tuple(in_the_same_node_as(group.cpu_group, source_rank=0))
+        if not on_head[0]:
+            # Rank 0 is on its own node; a False bit means the probe failed and
+            # must not turn a local engine into a headless spanning one.
+            logger.error(
+                "KV offload node probe reported rank 0 off its own node; "
+                "keeping the local path"
+            )
+            return self._local_context(sleep_mode)
+
+        def exchange(payload: bytes) -> list[bytes]:
+            gathered: list[Any] = [None] * group.world_size
+            torch.distributed.all_gather_object(
+                gathered, payload, group=group.cpu_group
+            )
+            return [bytes(item) for item in gathered]
+
+        return WorkerContext(
+            on_head_node=on_head, exchange=exchange, sleep_mode=sleep_mode
+        )
 
     def register_kv_caches(self, kv_caches: KVCacheViews):
         kv_cache_config = self.kv_cache_config

@@ -307,6 +307,11 @@ class SecondaryTierManager(ABC):
     # Opt-in tiers must defer primary-memory access until workers finish pinning.
     allows_deferred_primary: ClassVar[bool] = False
 
+    # Whether the tier can run when the engine's workers span nodes and the
+    # CPU rows live on the head. A tier that needs node-local primary memory
+    # sets this False.
+    supports_cross_node: ClassVar[bool] = False
+
     def start_background_init(self) -> None:
         """Start deferred registration after all CPU workers finish pinning."""
         return

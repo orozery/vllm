@@ -57,6 +57,8 @@ class ExampleSecondaryTierManager(SecondaryTierManager):
     - Completes transfers immediately (synchronous)
     """
 
+    supports_cross_node: ClassVar[bool] = True
+
     allows_deferred_primary: ClassVar[bool] = True
     medium: ClassVar[Medium] = Medium.CPU
 

@@ -245,6 +245,8 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
     tier exists.
     """
 
+    supports_cross_node: ClassVar[bool] = True
+
     cache_hit_source: ClassVar[CacheHitSource] = CacheHitSource.P2P
     tolerates_off_thread_polling: ClassVar[bool] = True
 
