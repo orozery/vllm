@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 
 import pytest
 
@@ -72,7 +72,16 @@ class _ExternalFIFOPolicy(CachePolicy):
     ) -> None:
         return
 
-    def evict(self, n: int, protected: set[OffloadKey]) -> list[OffloadKey] | None:
+    def evict(
+        self,
+        n: int,
+        protected: set[OffloadKey],
+        *,
+        refreshed_before: Collection[OffloadKey] = (),
+    ) -> list[OffloadKey] | None:
+        # This policy tracks insertion order only, so it ignores the refresh
+        # bound; single-chunk stores never extend an entry.
+        del refreshed_before
         victims = [
             k
             for k, evictable in self.entries.items()

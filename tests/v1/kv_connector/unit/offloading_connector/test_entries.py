@@ -93,15 +93,10 @@ def _make_windowed_turn_status(
     spec_kwargs = dict(
         block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
     )
-    kv_cache_config = KVCacheConfig(
-        num_blocks=16,
-        kv_cache_tensors=[],
-        kv_cache_groups=[
-            make_kv_cache_group(
-                ["layer"],
-                sliding_window_layer(**spec_kwargs, sliding_window=sliding_window),
-            )
-        ],
+    kv_cache_config = _make_kv_cache_config()
+    kv_cache_config.kv_cache_groups[0] = make_kv_cache_group(
+        ["layer"],
+        sliding_window_layer(**spec_kwargs, sliding_window=sliding_window),
     )
     request = create_request(num_tokens=num_tokens, block_size=block_size)
     request.kv_transfer_params = None if hints is None else {"kv_segment_ends": hints}

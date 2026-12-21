@@ -6378,7 +6378,7 @@ def test_swa_load_does_not_wait_for_unusable_pending_suffix(
     assert isinstance(load.dst_spec, GPULoadStoreSpec)
     assert load.dst_spec.group_sizes == [2, 2]
     assert (
-        manager.lookup([swa[3]], state.make_req_context())[0]
+        manager.lookup([swa[3]], state.make_req_context())[0].result
         is LookupResult.HIT_PENDING
     )
 
@@ -6396,7 +6396,7 @@ def test_swa_load_does_not_wait_for_unusable_pending_suffix(
     resumed = runner.scheduler.schedule()
     assert resumed.num_scheduled_tokens == {"0": 9}
     assert (
-        manager.lookup([swa[3]], state.make_req_context())[0]
+        manager.lookup([swa[3]], state.make_req_context())[0].result
         is LookupResult.HIT_PENDING
     )
 
@@ -9849,7 +9849,7 @@ def test_dcp_partial_tail_store_is_independent_of_handoff_batching(split_handoff
     context = scheduler._req_status[request.request_id].make_req_context()
     earlier_attention_key = make_offload_key(request.block_hashes[11], 0)
     assert (
-        scheduler.manager.lookup([earlier_attention_key], context)[0]
+        scheduler.manager.lookup([earlier_attention_key], context)[0].result
         is LookupResult.MISS
     )
 
@@ -10361,7 +10361,7 @@ def test_sparse_mamba_decode_checkpoint_roundtrip_async_mtp(
         assert isinstance(manager, CPUOffloadingManager)
         decode_key = make_offload_key(producer.block_hashes[5], 1)
         assert (
-            manager.lookup([decode_key], ReqContext(req_id="probe"))[0]
+            manager.lookup([decode_key], ReqContext(req_id="probe"))[0].result
             is LookupResult.HIT
         ) == (not prompt_only)
 

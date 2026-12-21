@@ -28,6 +28,7 @@ from tests.v1.kv_offload.tiering.conftest import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading import canonical_mapping
 from vllm.v1.kv_offload.base import (
+    ChunkRange,
     Locality,
     LookupResult,
     Medium,
@@ -141,6 +142,7 @@ def make_job(
             alloc_fn=lambda k, ctx: (
                 list(k),
                 np.array(chunk_ids_list, dtype=np.int32),
+                {key: ChunkRange(key, 0, 1) for key in list(k)},
             ),
         )
     return TieringTransferJob(

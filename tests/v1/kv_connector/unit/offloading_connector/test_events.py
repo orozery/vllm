@@ -45,6 +45,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpecKind,
 )
 from vllm.v1.kv_offload.base import (
+    EntryLookup,
     Locality,
     LookupResult,
     Medium,
@@ -1156,7 +1157,7 @@ def test_partial_tail_pending_promotion_captures_payload_before_inventory(
         req_status,
         boundary,
         keys_for_boundary,
-        primary.lookup([key], ctx),
+        [result.result for result in primary.lookup([key], ctx)],
         False,
         probe=_LookupProbe(),
     ) == (True, False)
@@ -1226,7 +1227,7 @@ def test_partial_tail_lookup_retry_does_not_record_metadata():
     scheduler = SimpleNamespace(
         config=SimpleNamespace(kv_group_configs=[group]),
         manager=SimpleNamespace(
-            lookup=lambda keys, ctx: [LookupResult.RETRY] * len(keys)
+            lookup=lambda keys, ctx: [EntryLookup(LookupResult.RETRY)] * len(keys)
         ),
         _chunks_being_loaded=None,
         _events_tracker=tracker,
@@ -1360,7 +1361,7 @@ def test_unconfirmed_bridge_chunk_pending_promotion_captures_payload():
         config=scheduler.config,
         num_hash_lookahead_tokens=4,
         manager=SimpleNamespace(
-            lookup=lambda keys, ctx: [LookupResult.RETRY] * len(keys)
+            lookup=lambda keys, ctx: [EntryLookup(LookupResult.RETRY)] * len(keys)
         ),
         _chunks_being_loaded=None,
         _events_tracker=retry_tracker,
@@ -1415,7 +1416,7 @@ def test_partial_tail_multigroup_hit_pending_before_miss_captures_payload():
         req_status,
         boundary=boundary,
         keys_for_boundary=[(group0, key0), (group1, key1)],
-        results=primary.lookup([key0, key1], ctx),
+        results=[result.result for result in primary.lookup([key0, key1], ctx)],
         pending=False,
         probe=_LookupProbe(),
     ) == (False, False)

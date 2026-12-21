@@ -1634,16 +1634,14 @@ class TestARCPolicy:
         # Each eviction makes room for one new key. The rest is not consumed.
         expected_stored = new_keys[: len(expected_evicted)]
         assert output is not None
-        assert stored_keys(output) == to_keys(expected_stored)
+        accepted = stored_keys(output)
+        assert accepted == to_keys(expected_stored)
         assert output.evicted_keys == to_keys(expected_evicted)
         manager.complete_store(
-            to_keys(stored_keys), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+            accepted, _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
         )
-        for key in stored_keys:
-            assert (
-                manager.lookup([to_key(key)], _EMPTY_REQ_CTX)[0].result
-                is LookupResult.HIT
-            )
+        for key in accepted:
+            assert manager.lookup([key], _EMPTY_REQ_CTX)[0].result is LookupResult.HIT
         for key in pinned + protected:
             assert (
                 manager.lookup([to_key(key)], _EMPTY_REQ_CTX)[0].result

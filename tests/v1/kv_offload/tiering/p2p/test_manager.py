@@ -29,6 +29,7 @@ from tests.v1.kv_offload.tiering.test_tiering_offloading import _mock_mmap_regio
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import DEFAULT_NONE_HASH_SEED, init_none_hash
 from vllm.v1.kv_offload.base import (
+    ChunkRange,
     LookupResult,
     OffloadKey,
     OffloadPolicy,
@@ -927,7 +928,11 @@ def test_timed_out_load_holds_chunks_until_abort_ack(monkeypatch, manager_lock):
     def alloc_fn(keys, _ctx):
         chunk_ids = prepared.store_spec.chunk_ids  # type: ignore[attr-defined]
         tiering._metrics.on_promotion_allocated(0, len(chunk_ids))
-        return (list(keys), chunk_ids)
+        return (
+            list(keys),
+            chunk_ids,
+            {key: ChunkRange(key, 0, 1) for key in list(keys)},
+        )
 
     job = TieringTransferJob(
         job_id=7,
@@ -3461,7 +3466,11 @@ def test_reset_cache_aborts_load_from_silent_peer(monkeypatch, manager_lock):
     def alloc_fn(keys, _ctx):
         chunk_ids = prepared.store_spec.chunk_ids  # type: ignore[attr-defined]
         tiering._metrics.on_promotion_allocated(0, len(chunk_ids))
-        return (list(keys), chunk_ids)
+        return (
+            list(keys),
+            chunk_ids,
+            {key: ChunkRange(key, 0, 1) for key in list(keys)},
+        )
 
     job = TieringTransferJob(
         job_id=7,
@@ -3892,7 +3901,11 @@ class TestIdleWhileServingPeers:
 
             def alloc_fn(keys, _ctx):
                 tiering._metrics.on_promotion_allocated(0, 1)
-                return (list(keys), np.array([0], dtype=np.int32))
+                return (
+                    list(keys),
+                    np.array([0], dtype=np.int32),
+                    {key: ChunkRange(key, 0, 1) for key in list(keys)},
+                )
 
             consumer.submit_load(
                 TieringTransferJob(
@@ -4017,7 +4030,11 @@ def test_decoder_fetch_is_rejected_for_skipped_prefill(drain_peers, monkeypatch)
             decode,
             [OffloadKey(b"key")],
             is_promotion=True,
-            alloc_fn=lambda keys, ctx: (list(keys), np.array([0])),
+            alloc_fn=lambda keys, ctx: (
+                list(keys),
+                np.array([0]),
+                {key: ChunkRange(key, 0, 1) for key in list(keys)},
+            ),
         )
     )
     list(prefiller.get_finished_jobs())
