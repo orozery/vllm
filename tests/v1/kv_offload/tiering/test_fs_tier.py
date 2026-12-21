@@ -1696,6 +1696,7 @@ def test_fs_finished_load_results(
         allocation = (
             [key(i) for i in allocated_ids],
             np.arange(len(allocated_ids), dtype=np.int32),
+            {key(i): ChunkRange(key(i), 0, 1) for i in allocated_ids},
         )
     job = TieringTransferJob(
         job_id=2,
@@ -1774,7 +1775,11 @@ class TestFSPromotion:
             job_id=2,
             req_context=_CTX,
             keys=[key(1)],
-            alloc_fn=lambda k, ctx: ([key(1)], np.array([0], dtype=np.int32)),
+            alloc_fn=lambda k, ctx: (
+                [key(1)],
+                np.array([0], dtype=np.int32),
+                {key(1): ChunkRange(key(1), 0, 1)},
+            ),
         )
         job.materialize()  # Simulates allocation on the scheduler thread
         tier.submit_load(job)
@@ -1829,6 +1834,7 @@ class TestFSPromotion:
             alloc_fn=lambda req_keys, ctx: (
                 list(req_keys),
                 np.array([0, 1, 2, 3], dtype=np.int32),
+                {key: ChunkRange(key, 0, 1) for key in list(req_keys)},
             ),
         )
         tier.submit_load(job)
@@ -1847,6 +1853,7 @@ class TestFSPromotion:
             alloc_fn=lambda req_keys, ctx: (
                 list(uncached),
                 np.array([0, 1], dtype=np.int32),
+                {key: ChunkRange(key, 0, 1) for key in uncached},
             ),
         )
         tier.submit_load(job)
@@ -1861,7 +1868,7 @@ class TestFSPromotion:
             job_id=12,
             req_context=_CTX,
             keys=all_keys,
-            alloc_fn=lambda req_keys, ctx: ([], np.array([], dtype=np.int32)),
+            alloc_fn=lambda req_keys, ctx: ([], np.array([], dtype=np.int32), {}),
         )
         tier.submit_load(job)
         result = drain(tier)[0]
@@ -1893,6 +1900,7 @@ class TestFSPromotion:
             alloc_fn=lambda req_keys, ctx: (
                 list(req_keys),
                 np.array([0, 1, 2, 3], dtype=np.int32),
+                {key: ChunkRange(key, 0, 1) for key in list(req_keys)},
             ),
         )
         tier.submit_load(job)
@@ -1917,6 +1925,7 @@ class TestFSPromotion:
             alloc_fn=lambda req_keys, ctx: (
                 list(req_keys),
                 np.array([0, 1, 2, 3], dtype=np.int32),
+                {key: ChunkRange(key, 0, 1) for key in list(req_keys)},
             ),
         )
         tier.submit_load(job)
@@ -1943,6 +1952,7 @@ class TestFSPromotion:
             alloc_fn=lambda req_keys, ctx: (
                 list(req_keys),
                 np.array([0, 1, 2, 3], dtype=np.int32),
+                {key: ChunkRange(key, 0, 1) for key in list(req_keys)},
             ),
         )
         tier.submit_load(job)

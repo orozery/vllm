@@ -2772,7 +2772,9 @@ def test_zero_external_tokens_releases_plan_without_prepare_load():
     prepare_load = MagicMock(wraps=scheduler.manager.prepare_load)
     _as_mock(scheduler.manager).prepare_load = prepare_load
     commit_hits = _as_mock(scheduler.manager.commit_hits)
-    commit_hits.return_value = {make_offload_key(b"h3", 0): CacheHitSource.HOST}
+    commit_hits.return_value = _unit_hits(
+        {make_offload_key(b"h3", 0): CacheHitSource.HOST}
+    )
 
     assert scheduler.get_num_new_matched_tokens(request, 0)[0]
     commit_hits.reset_mock()
@@ -2832,7 +2834,7 @@ def test_partial_lookup_finds_a_tail_above_a_pending_anchor_chunk():
     def lookup(keys, req_context):
         results = resident(keys, req_context)
         return [
-            LookupResult.HIT_PENDING
+            EntryLookup(LookupResult.HIT_PENDING)
             if get_offload_group_idx(key) == 0 and get_offload_block_hash(key) == b"h3"
             else result
             for key, result in zip(keys, results)
@@ -4450,8 +4452,8 @@ def test_refresh_request_resolves_deferred_lookup(request_runner):
         async_scheduling=False,
     )
     runner.manager.lookup.side_effect = _lookup_all(LookupResult.RETRY)
-    runner.manager.commit_hits.side_effect = lambda keys, req_context: dict.fromkeys(
-        keys, CacheHitSource.HOST
+    runner.manager.commit_hits.side_effect = lambda keys, req_context: _unit_hits(
+        dict.fromkeys(keys, CacheHitSource.HOST)
     )
 
     runner.new_request(token_ids=[1] * 8)
@@ -4739,7 +4741,10 @@ def test_short_hit_probes_a_bounded_slice(request_runner):
     assert len(keys) == num_chunks
     resident = set(keys[:hit_chunks])
     runner.manager.lookup.side_effect = lambda batch, req_context: [
-        LookupResult.HIT if key in resident else LookupResult.MISS for key in batch
+        EntryLookup(LookupResult.HIT, 1)
+        if key in resident
+        else EntryLookup(LookupResult.MISS)
+        for key in batch
     ]
     runner.manager.reset_mock()
 
@@ -4781,7 +4786,10 @@ def test_short_hit_does_not_probe_past_the_full_attention_cap(request_runner):
     )
     resident = set(fa_keys[: cap_tokens // 16]) | set(swa_keys[: cap_tokens // 4])
     runner.manager.lookup.side_effect = lambda batch, req_context: [
-        LookupResult.HIT if key in resident else LookupResult.MISS for key in batch
+        EntryLookup(LookupResult.HIT, 1)
+        if key in resident
+        else EntryLookup(LookupResult.MISS)
+        for key in batch
     ]
     runner.manager.reset_mock()
 
@@ -9556,7 +9564,10 @@ def test_sparse_swa_stores_and_loads_only_reachable_tails(
 
     runner.manager.prepare_store.side_effect = store
     runner.manager.lookup.side_effect = lambda keys, req_context: [
-        LookupResult.HIT if key in stored_key_set else LookupResult.MISS for key in keys
+        EntryLookup(LookupResult.HIT, 1)
+        if key in stored_key_set
+        else EntryLookup(LookupResult.MISS)
+        for key in keys
     ]
     conv_block_ids: list[int] = []
 

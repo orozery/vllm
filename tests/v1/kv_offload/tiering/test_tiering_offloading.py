@@ -1225,7 +1225,7 @@ class TestTieringOffloadingManager:
         self.manager.complete_store(prefix, ctx, trigger=StoreTrigger.ON_COMPUTE)
 
         result = self.manager.prepare_store(
-            tail, ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
+            chunk_entries(tail), ctx, trigger=StoreTrigger.ON_COMPUTE, drain=True
         )
         assert result is not None
         assert stored_keys(result) == []
@@ -1725,7 +1725,7 @@ class TestTieringOffloadingManager:
         self.primary_tier.complete_write(chunk, _CTX, True)
 
         self._release(events)
-        assert self.primary_tier.lookup([chunk[0]], _CTX)[0] is LookupResult.HIT
+        assert self.primary_tier.lookup([chunk[0]], _CTX)[0].result is LookupResult.HIT
 
     def test_deferred_release_partial_failure_holds_only_failed_chunks(
         self, manager_setup, monkeypatch
@@ -1736,7 +1736,7 @@ class TestTieringOffloadingManager:
             monkeypatch, chunks, successful_indices=(0,)
         )
 
-        assert self.primary_tier.lookup([chunks[0]], _CTX)[0] is LookupResult.HIT
+        assert self.primary_tier.lookup([chunks[0]], _CTX)[0].result is LookupResult.HIT
         assert self.primary_tier.num_deferred_release_chunks == 2
         self._release(events)
         assert self.primary_tier.num_deferred_release_chunks == 0
@@ -2394,8 +2394,8 @@ class TestTieringOffloadingManager:
 
         assert self.manager._req_state[_CTX.req_id].commit_pins == set(residents)
         for key in residents:
-            assert self.primary_tier.lookup([key], _CTX)[0] is LookupResult.HIT
-        assert self.primary_tier.lookup([other], _CTX)[0] is LookupResult.MISS
+            assert self.primary_tier.lookup([key], _CTX)[0].result is LookupResult.HIT
+        assert self.primary_tier.lookup([other], _CTX)[0].result is LookupResult.MISS
 
     def test_failed_promotion_claim_releases_resident_pins(self, manager_setup):
         """A request's residents and its promotion slots are held together: a
@@ -2418,7 +2418,7 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
         assert self.manager._req_state[_CTX.req_id].commit_pins == set()
         for key in residents:
-            chunk = self.primary_tier._units.get(key)
+            chunk = self.primary_tier._entries.get(key)
             assert chunk is not None and chunk.chunks[0].ref_cnt == 0
 
         # The next step reads the failed claim back.
@@ -2503,7 +2503,7 @@ class TestTieringOffloadingManager:
         # pins go as usual.
         self._simulate_on_schedule_end()
         self._simulate_on_schedule_end()
-        assert self.primary_tier.lookup([secondary], _CTX)[0] is LookupResult.HIT
+        assert self.primary_tier.lookup([secondary], _CTX)[0].result is LookupResult.HIT
         self.manager.on_schedule_end(
             ScheduleEndContext(
                 new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set()
@@ -2578,7 +2578,7 @@ class TestTieringOffloadingManager:
             (gone, LookupResult.MISS),
             (resident, LookupResult.HIT),
         ):
-            assert self.primary_tier.lookup([key], _CTX)[0] is result
+            assert self.primary_tier.lookup([key], _CTX)[0].result is result
 
         writer = ReqContext(req_id="writer")
         self._start_request(writer)
@@ -2588,7 +2588,7 @@ class TestTieringOffloadingManager:
         )
         self.manager.complete_store([relanded], writer, trigger=trigger)
         assert state.commit_pins == {relanded}
-        assert self.primary_tier.lookup([resident], _CTX)[0] is LookupResult.HIT
+        assert self.primary_tier.lookup([resident], _CTX)[0].result is LookupResult.HIT
 
         self.manager.on_schedule_end(not_live)
         assert state.commit_pins == set()
@@ -2697,7 +2697,7 @@ class TestTieringOffloadingManager:
         self._start_request(other)
         for key in to_keys(range(89, 94)):
             self._store_ready([key], other)
-        assert self.primary_tier.lookup([chunk], _CTX)[0] is LookupResult.MISS
+        assert self.primary_tier.lookup([chunk], _CTX)[0].result is LookupResult.MISS
         self.secondary_tier1.chunks[chunk] = True
 
         # Re-commit promotes from tier1: source updates from HOST to DISK.
@@ -2831,7 +2831,7 @@ class TestTieringOffloadingManager:
         self._commit_promotion([chunk])
         self._simulate_on_schedule_end()
         self._simulate_on_schedule_end()
-        assert self.primary_tier.lookup([chunk], _CTX)[0] is LookupResult.MISS
+        assert self.primary_tier.lookup([chunk], _CTX)[0].result is LookupResult.MISS
 
         claim = self.manager._claim([chunk], _CTX, 0)
 
@@ -3514,7 +3514,9 @@ class TestTieringOffloadingManager:
         assert self.primary_tier._num_allocated_chunks == 0
         assert self.primary_tier._free_list == []
         for chunk in chunks:
-            assert self.primary_tier.lookup([chunk], _CTX)[0] is LookupResult.MISS
+            assert (
+                self.primary_tier.lookup([chunk], _CTX)[0].result is LookupResult.MISS
+            )
 
         # Pending submission was dropped, not submitted.
         tier1_submit_load.assert_not_called()
@@ -3708,7 +3710,7 @@ class TestTieringOffloadingManager:
                 self.primary_tier.prepare_write(chunk_entries([key]), _CTX) is not None
             )
             self.primary_tier.complete_write([key], _CTX, success=True)
-        assert self.primary_tier.lookup([chunk], _CTX)[0] is LookupResult.MISS
+        assert self.primary_tier.lookup([chunk], _CTX)[0].result is LookupResult.MISS
 
     def test_repeat_commit_repromotes_an_evicted_recorded_key(self, manager_setup):
         """A key the plan recorded but that was evicted while the request
@@ -4612,7 +4614,7 @@ def test_tiering_request_invalidate_keeps_promoted_keys():
     other = ReqContext("r2")
     mgr.on_new_request(other)
     assert mgr.lookup([k1], other)[0].result is LookupResult.HIT
-    assert mgr.primary_tier.lookup([k2], other)[0] is LookupResult.MISS
+    assert mgr.primary_tier.lookup([k2], other)[0].result is LookupResult.MISS
 
 
 def test_tiering_invalidated_store_is_neither_promoted_nor_cascaded():

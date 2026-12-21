@@ -35,6 +35,8 @@ class _RecordingCPUManager(CPUOffloadingManager):
     def __init__(self, num_chunks: int):
         super().__init__(num_chunks=num_chunks)
         self.seen_store_triggers: list[StoreTrigger] = []
+        # Keys the last accepted store wrote, in offer order.
+        self.stored_keys: list[OffloadKey] = []
 
     def _get_load_store_spec(self, chunks):
         return MockLoadStoreSpec([chunk.chunk_id for chunk in chunks])
@@ -48,7 +50,12 @@ class _RecordingCPUManager(CPUOffloadingManager):
         drain: bool = False,
     ):
         self.seen_store_triggers.append(trigger)
-        return super().prepare_store(entries, req_context, trigger=trigger, drain=drain)
+        output = super().prepare_store(
+            entries, req_context, trigger=trigger, drain=drain
+        )
+        if output is not None:
+            self.stored_keys = [chunk_range.key for chunk_range in output.ranges]
+        return output
 
 
 def _attach_cpu_manager(
@@ -429,7 +436,7 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
     # committed tokens (prompt + decode) across both SWA and Full groups.
     assert isinstance(job.dst_spec, MockLoadStoreSpec)
     req2_ctx = runner.connector_scheduler._req_status[req2_id].make_req_context()
-    keys_stored: list[OffloadKey] = list(req2_ctx.get_prefix_keys(None))
+    keys_stored: list[OffloadKey] = list(cpu_manager.stored_keys)
     runner.scheduler.update_from_output(
         output,
         create_model_runner_output(

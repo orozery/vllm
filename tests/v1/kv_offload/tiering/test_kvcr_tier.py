@@ -33,6 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
 )
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
+    ChunkRange,
     LookupResult,
     Medium,
     OffloadKey,
@@ -186,7 +187,11 @@ def _job(
         keys=[key if key is not None else OffloadKey(b"k0")],
         is_promotion=True,
         req_context=req_context,
-        alloc_fn=lambda keys, ctx: (list(keys), chunk_ids),
+        alloc_fn=lambda keys, ctx: (
+            list(keys),
+            chunk_ids,
+            {key: ChunkRange(key, 0, 1) for key in list(keys)},
+        ),
     )
 
 
@@ -752,6 +757,7 @@ def test_kvcr_tier_accumulates_block_results(monkeypatch, successes, expected):
             alloc_fn=lambda keys, ctx: (
                 list(keys),
                 np.array([0, 1], dtype=np.int64),
+                {key: ChunkRange(key, 0, 1) for key in list(keys)},
             ),
         )
     )

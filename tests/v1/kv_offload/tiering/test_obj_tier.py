@@ -534,7 +534,7 @@ class TestMockObjTierBasic:
             keys=[],
             req_context=_CTX,
             is_promotion=True,
-            alloc_fn=lambda keys, ctx: ([], np.empty(0, dtype=np.int32)),
+            alloc_fn=lambda keys, ctx: ([], np.empty(0, dtype=np.int32), {}),
         )
         register_memory = MagicMock(wraps=self.agent.register_memory)
         self.agent.register_memory = register_memory
