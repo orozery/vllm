@@ -80,19 +80,52 @@ def test_segment_boundaries_default_is_chunk():
         SegmentBoundaries.from_config("block")
 
 
-def test_turn_refuses_windowed_groups():
-    spec_kwargs = dict(block_size=16, num_kv_heads=1, head_size=1, dtype=torch.float32)
+def _make_windowed_turn_status(
+    hints: list[int] | None,
+    *,
+    sliding_window: int = 32,
+    num_tokens: int = 128,
+    block_size: int = 16,
+) -> RequestOffloadState:
+    spec_kwargs = dict(
+        block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
     kv_cache_config = KVCacheConfig(
         num_blocks=16,
         kv_cache_tensors=[],
         kv_cache_groups=[
             make_kv_cache_group(
-                ["layer"], sliding_window_layer(**spec_kwargs, sliding_window=32)
+                ["layer"],
+                sliding_window_layer(**spec_kwargs, sliding_window=sliding_window),
             )
         ],
     )
-    with pytest.raises(ValueError, match="full-attention"):
-        _make_config(kv_cache_config, segment_boundaries="turn")
+    request = create_request(num_tokens=num_tokens, block_size=block_size)
+    request.kv_transfer_params = None if hints is None else {"kv_segment_ends": hints}
+    request.block_hashes = [
+        BlockHash(f"h{idx}".encode()) for idx in range(num_tokens // block_size)
+    ]
+    return RequestOffloadState(
+        config=_make_config(
+            kv_cache_config, segment_boundaries="turn", offload_prompt_only=False
+        ),
+        req=request,
+        offloading_context=RequestOffloadingContext(),
+    )
+
+
+def test_turn_windowed_entries_hold_the_window_ending_at_the_segment():
+    req_status = _make_windowed_turn_status([48, 96])
+    assert req_status.boundary_chunks(0) == [0, 3, 6]
+    # The window is two chunks, clipped to each segment.
+    assert list(req_status.entry_spans(0, 8)) == [(1, 3), (4, 6), (6, 8)]
+
+
+def test_turn_window_shorter_than_the_segment_keeps_the_segment():
+    req_status = _make_windowed_turn_status([96], sliding_window=16)
+    # A one-chunk window: the entry is the segment's last chunk.
+    assert req_status.boundary_chunks(0) == [0, 6]
+    assert list(req_status.entry_spans(0, 8)) == [(5, 6), (7, 8)]
 
 
 def test_turn_entries_follow_hint_boundaries():

@@ -1156,12 +1156,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         return num_hit_tokens, full_attention_hit_boundary
 
-    def _entry_alignment(self) -> int:
-        """The token grid every group's chunk boundary falls on."""
-        return math.lcm(
-            *(group.tokens_per_chunk for group in self.config.kv_group_configs)
-        )
-
     def _entry_load_ranges(
         self,
         req_status: RequestOffloadState,
@@ -1170,14 +1164,18 @@ class OffloadingConnectorScheduler(OffloadingParent):
         end_chunk_idx: int,
     ) -> list[_EntryLoadRange]:
         """The entry chunk ranges a load of chunks [start, end) reads."""
+        group_config = self.config.kv_group_configs[config_group_idx]
         group_state = req_status.group_states[config_group_idx]
-        assert end_chunk_idx <= req_status.open_end_chunk(config_group_idx), (
+        open_end = req_status.open_end_chunk(config_group_idx)
+        assert end_chunk_idx <= open_end, (
             f"request {req_status.req.request_id} loads chunks past its keyed tokens"
         )
+        spans = list(req_status.entry_spans(config_group_idx, open_end))
+        if group_config.is_recurrent:
+            # Only the state at the loaded segment end is read.
+            spans = [span for span in spans if span[1] <= end_chunk_idx][-1:]
         ranges: list[_EntryLoadRange] = []
-        for entry_start, entry_stop in req_status.entry_spans(
-            config_group_idx, req_status.open_end_chunk(config_group_idx)
-        ):
+        for entry_start, entry_stop in spans:
             if entry_start >= end_chunk_idx:
                 break
             lo = max(entry_start, start_chunk_idx)
@@ -1197,23 +1195,129 @@ class OffloadingConnectorScheduler(OffloadingParent):
             )
         return ranges
 
+    def _entry_load_start_chunk(
+        self, req_status: RequestOffloadState, config_group_idx: int, hit_end: int
+    ) -> int:
+        """The first chunk a group reads for a hit ending at `hit_end`."""
+        group_config = self.config.kv_group_configs[config_group_idx]
+        tokens_per_chunk = group_config.tokens_per_chunk
+        start_chunk_idx = req_status.num_locally_computed_tokens // tokens_per_chunk
+        if group_config.is_windowed:
+            assert group_config.sliding_window_size_in_chunks is not None
+            end_chunk_idx = cdiv(hit_end, tokens_per_chunk)
+            start_chunk_idx = max(
+                start_chunk_idx,
+                end_chunk_idx - group_config.sliding_window_size_in_chunks,
+            )
+        return start_chunk_idx
+
     def _entry_load_ranges_for_tokens(
         self, req_status: RequestOffloadState, num_cached_tokens: int
     ) -> list[_EntryLoadRange]:
         """Every group's entry ranges for a load from the computed tokens."""
-        local_tokens = req_status.num_locally_computed_tokens
         ranges: list[_EntryLoadRange] = []
         for config_group_idx, group_config in enumerate(self.config.kv_group_configs):
-            tokens_per_chunk = group_config.tokens_per_chunk
             ranges.extend(
                 self._entry_load_ranges(
                     req_status,
                     config_group_idx,
-                    local_tokens // tokens_per_chunk,
-                    cdiv(num_cached_tokens, tokens_per_chunk),
+                    self._entry_load_start_chunk(
+                        req_status, config_group_idx, num_cached_tokens
+                    ),
+                    cdiv(num_cached_tokens, group_config.tokens_per_chunk),
                 )
             )
         return ranges
+
+    def _entry_group_keys(
+        self,
+        req_status: RequestOffloadState,
+        config_group_idx: int,
+        end_chunk_idx: int,
+    ) -> list[tuple[int, int, OffloadKey]]:
+        """The entries a walk up to `end_chunk_idx` may read, in order."""
+        group_config = self.config.kv_group_configs[config_group_idx]
+        group_state = req_status.group_states[config_group_idx]
+        open_end = req_status.open_end_chunk(config_group_idx)
+        keys: list[tuple[int, int, OffloadKey]] = []
+        for entry_start, entry_stop in req_status.entry_spans(
+            config_group_idx, open_end
+        ):
+            if group_config.is_windowed or group_config.is_recurrent:
+                # A window or state ends at its segment end; a segment that is
+                # not complete yet cannot be read.
+                if entry_stop > end_chunk_idx:
+                    break
+            elif entry_start >= end_chunk_idx:
+                break
+                # A full-attention entry may be read partly.
+            key = req_status.entry_key(
+                config_group_idx, entry_start, entry_stop, group_state
+            )
+            keys.append((entry_start, entry_stop, key))
+        return keys
+
+    def _entry_prefix_end(
+        self,
+        req_status: RequestOffloadState,
+        config_group_idx: int,
+        keys: list[tuple[int, int, OffloadKey]],
+        probes: dict[OffloadKey, EntryLookup],
+        end_chunk_idx: int,
+    ) -> tuple[int | None, bool]:
+        """A full-attention group's readable end in tokens, and whether the
+        walk deferred."""
+        group_config = self.config.kv_group_configs[config_group_idx]
+        tokens_per_chunk = group_config.tokens_per_chunk
+        local_tokens = req_status.num_locally_computed_tokens
+        start_chunk_idx = local_tokens // tokens_per_chunk
+        group_end = local_tokens
+        deferred = False
+        for entry_start, entry_stop, key in keys:
+            hi = min(entry_stop, end_chunk_idx)
+            if hi <= start_chunk_idx:
+                continue
+            result = probes[key]
+            if result.result is LookupResult.RETRY:
+                deferred = True
+                break
+            if result.result is LookupResult.MISS:
+                break
+            if result.readable_chunks < hi - entry_start:
+                group_end = (entry_start + result.readable_chunks) * tokens_per_chunk
+                break
+            group_end = hi * tokens_per_chunk
+            if hi < entry_stop:
+                break
+        return group_end, deferred
+
+    def _entry_suffix_end(
+        self,
+        req_status: RequestOffloadState,
+        config_group_idx: int,
+        keys: list[tuple[int, int, OffloadKey]],
+        probes: dict[OffloadKey, EntryLookup],
+        bound_tokens: int,
+    ) -> tuple[int | None, bool]:
+        """A windowed or recurrent group's end: the latest readable segment
+        end at or below `bound_tokens`, and whether the walk deferred."""
+        group_config = self.config.kv_group_configs[config_group_idx]
+        tokens_per_chunk = group_config.tokens_per_chunk
+        local_tokens = req_status.num_locally_computed_tokens
+        for entry_start, entry_stop, key in reversed(keys):
+            end_tokens = entry_stop * tokens_per_chunk
+            if end_tokens > bound_tokens:
+                continue
+            result = probes[key]
+            if result.result is LookupResult.RETRY:
+                return None, True
+            # A partially stored window or state counts as a miss.
+            if (
+                result.result is LookupResult.HIT
+                and result.readable_chunks >= entry_stop - entry_start
+            ):
+                return end_tokens, False
+        return local_tokens, False
 
     def _lookup_entries(
         self,
@@ -1222,96 +1326,98 @@ class OffloadingConnectorScheduler(OffloadingParent):
         *,
         probe: _LookupProbe,
     ) -> int | None:
-        """Full-attention entry lookup: one key per boundary and group."""
+        """Entry lookup: one key per boundary and entry class."""
         local_tokens = req_status.num_locally_computed_tokens
         max_hit_size_tokens = self._initial_max_hit_size_tokens(
             req_status, max_num_new_tokens
         )
         req_context = req_status.make_req_context(probe.load_tier_filter)
+        group_keys: dict[int, list[tuple[int, int, OffloadKey]]] = {}
         probes: dict[OffloadKey, EntryLookup] = {}
-        probed: list[tuple[int, OffloadKey]] = []
+        all_keys: list[OffloadKey] = []
         for config_group_idx in self._lookup_groups:
             group_config = self.config.kv_group_configs[config_group_idx]
-            group_state = req_status.group_states[config_group_idx]
-            tokens_per_chunk = group_config.tokens_per_chunk
             end_chunk_idx = min(
-                cdiv(max_hit_size_tokens, tokens_per_chunk),
+                cdiv(max_hit_size_tokens, group_config.tokens_per_chunk),
                 req_status.open_end_chunk(config_group_idx),
             )
-            for entry_start, entry_stop in req_status.entry_spans(
-                config_group_idx, req_status.open_end_chunk(config_group_idx)
-            ):
-                if entry_stop <= local_tokens // tokens_per_chunk:
-                    continue
-                if entry_start >= end_chunk_idx:
-                    break
-                key = req_status.entry_key(
-                    config_group_idx, entry_start, entry_stop, group_state
-                )
-                probed.append((config_group_idx, key))
-        if not probed:
+            keys = self._entry_group_keys(req_status, config_group_idx, end_chunk_idx)
+            group_keys[config_group_idx] = keys
+            all_keys.extend(key for _, _, key in keys)
+        if not all_keys:
             return 0
         _ensure_entry_results(
             self.manager,
             probes,
-            [key for _, key in probed],
+            all_keys,
             req_context,
             record_sync=probe.scheduling,
         )
 
-        deferred = False
-        hit_end = max_hit_size_tokens
+        # Each group's readable end, lowered to a segment end for the
+        # windowed and recurrent groups, until the bound stops moving.
+        prefix_ends: dict[int, int] = {}
         for config_group_idx in self._lookup_groups:
             group_config = self.config.kv_group_configs[config_group_idx]
-            group_state = req_status.group_states[config_group_idx]
-            tokens_per_chunk = group_config.tokens_per_chunk
-            start_chunk_idx = local_tokens // tokens_per_chunk
-            end_chunk_idx = min(
-                cdiv(max_hit_size_tokens, tokens_per_chunk),
-                req_status.open_end_chunk(config_group_idx),
+            if group_config.is_windowed or group_config.is_recurrent:
+                continue
+            end, deferred = self._entry_prefix_end(
+                req_status,
+                config_group_idx,
+                group_keys[config_group_idx],
+                probes,
+                min(
+                    cdiv(max_hit_size_tokens, group_config.tokens_per_chunk),
+                    req_status.open_end_chunk(config_group_idx),
+                ),
             )
-            group_end = local_tokens
-            for entry_start, entry_stop in req_status.entry_spans(
-                config_group_idx, req_status.open_end_chunk(config_group_idx)
-            ):
-                if entry_start >= end_chunk_idx:
-                    break
-                hi = min(entry_stop, end_chunk_idx)
-                if hi <= start_chunk_idx:
-                    continue
-                key = req_status.entry_key(
-                    config_group_idx, entry_start, entry_stop, group_state
+            if deferred:
+                return None
+            assert end is not None
+            prefix_ends[config_group_idx] = end
+        bound_tokens = min(prefix_ends.values(), default=max_hit_size_tokens)
+        bound_tokens = min(bound_tokens, max_hit_size_tokens)
+
+        suffix_groups = [
+            config_group_idx
+            for config_group_idx in self._lookup_groups
+            if self.config.kv_group_configs[config_group_idx].is_windowed
+            or self.config.kv_group_configs[config_group_idx].is_recurrent
+        ]
+        while True:
+            new_bound = min(prefix_ends.values(), default=bound_tokens)
+            deferred = False
+            for config_group_idx in suffix_groups:
+                end, group_deferred = self._entry_suffix_end(
+                    req_status,
+                    config_group_idx,
+                    group_keys[config_group_idx],
+                    probes,
+                    bound_tokens,
                 )
-                result = probes[key]
-                if result.result is LookupResult.RETRY:
+                if group_deferred:
                     deferred = True
                     break
-                if result.result is LookupResult.MISS:
-                    break
-                if result.readable_chunks < hi - entry_start:
-                    group_end = (
-                        entry_start + result.readable_chunks
-                    ) * tokens_per_chunk
-                    break
-                group_end = min(hi * tokens_per_chunk, max_hit_size_tokens)
-                if hi < entry_stop:
-                    break
-            hit_end = min(hit_end, group_end)
+                assert end is not None
+                if end < new_bound:
+                    new_bound = end
+            if deferred:
+                logger.debug(
+                    "Offloading manager delayed request %s as backend requested",
+                    req_status.req.request_id,
+                )
+                return None
+            new_bound = min(new_bound, max_hit_size_tokens)
+            if new_bound >= bound_tokens:
+                break
+            bound_tokens = new_bound
 
-        if deferred:
-            logger.debug(
-                "Offloading manager delayed request %s as backend requested",
-                req_status.req.request_id,
-            )
-            return None
-        alignment = self._entry_alignment()
-        hit_end -= hit_end % alignment
-        num_hit_tokens = hit_end - local_tokens
+        num_hit_tokens = bound_tokens - local_tokens
         if num_hit_tokens <= 0:
             return 0
 
-        probe.readable_full_attention_boundary = hit_end
-        load_ranges = self._entry_load_ranges_for_tokens(req_status, hit_end)
+        probe.readable_full_attention_boundary = bound_tokens
+        load_ranges = self._entry_load_ranges_for_tokens(req_status, bound_tokens)
         for load_range in load_ranges:
             chunk_range = load_range.range
             result = probes.get(chunk_range.key)
@@ -2261,16 +2367,21 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         chunk_range = load_range.range
                         load_ranges.append(chunk_range)
                         keys_to_load.append(chunk_range.key)
-                        range_start = max(
-                            load_start_gpu_block_idx * tokens_per_block,
-                            (load_range.entry_start + chunk_range.start)
-                            * tokens_per_chunk,
-                        )
-                        range_end = min(
-                            num_cached_tokens,
-                            (load_range.entry_start + chunk_range.stop)
-                            * tokens_per_chunk,
-                        )
+                        if group_config.is_recurrent:
+                            # A recurrent state serves the whole reused prefix.
+                            range_start = num_locally_computed_tokens
+                            range_end = num_cached_tokens
+                        else:
+                            range_start = max(
+                                load_start_gpu_block_idx * tokens_per_block,
+                                (load_range.entry_start + chunk_range.start)
+                                * tokens_per_chunk,
+                            )
+                            range_end = min(
+                                num_cached_tokens,
+                                (load_range.entry_start + chunk_range.stop)
+                                * tokens_per_chunk,
+                            )
                         req_status.load_key_ranges.append(
                             (range_start, range_end, chunk_range.key)
                         )

@@ -348,6 +348,9 @@ def select_store_entries(
     for config_group_idx, (group_config, group_state, stored_chunk_idx) in enumerate(
         zip(config.kv_group_configs, req_status.group_states, start_chunk_idxs)
     ):
+        if group_config.is_recurrent:
+            # Recurrent states are captured by the boundary handlers.
+            continue
         num_chunks = req_status.storable_chunks(
             group_config, group_state, num_offloadable_tokens
         )
@@ -365,7 +368,9 @@ def select_store_entries(
                 break
             if entry_stop <= stored_chunk_idx:
                 continue
-            from_chunk = max(entry_start, stored_chunk_idx)
+            # Check the whole entry: a write may start before this request's
+            # progress, and a reused source block anywhere in it ends it.
+            from_chunk = entry_start
             chunks = list(
                 iter_store_chunks(
                     config,

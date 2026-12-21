@@ -96,6 +96,16 @@ class GroupOffloadConfig(NamedTuple):
     def manager_cls(self) -> type[SingleTypeKVCacheManager]:
         return self.manager_config.manager_cls
 
+    @property
+    def is_windowed(self) -> bool:
+        """Whether the group keeps a sliding window."""
+        return self.sliding_window_size_in_chunks is not None
+
+    @property
+    def is_recurrent(self) -> bool:
+        """Whether the group's entry is a recurrent state at the segment end."""
+        return self.requires_cow_source
+
     def load_window_size_in_chunks(self, num_tokens: int) -> int | None:
         window = self.sliding_window_size_in_chunks
         config = self.manager_config
@@ -309,24 +319,14 @@ class SchedulerOffloadConfig(NamedTuple):
         segment_boundaries = SegmentBoundaries.from_config(
             spec.extra_config.get("segment_boundaries")
         )
-        if segment_boundaries is SegmentBoundaries.TURN:
-            unsupported_groups = [
-                config.group_idx
-                for config in kv_group_configs
-                if config.sliding_window_size_in_chunks is not None
-                or config.requires_cow_source
-            ]
-            if unsupported_groups:
-                raise ValueError(
-                    "segment_boundaries='turn' supports full-attention groups "
-                    f"only; group(s) {unsupported_groups} are windowed or "
-                    "recurrent"
-                )
-            if retention_interval not in (None, 0):
-                raise ValueError(
-                    "segment_boundaries='turn' does not support "
-                    "prefix_cache_retention_interval"
-                )
+        if segment_boundaries is SegmentBoundaries.TURN and retention_interval not in (
+            None,
+            0,
+        ):
+            raise ValueError(
+                "segment_boundaries='turn' does not support "
+                "prefix_cache_retention_interval"
+            )
 
         return cls(
             num_workers=vllm_config.parallel_config.world_size,
@@ -804,14 +804,8 @@ class RequestOffloadState:
             self.num_offloadable_tokens(self.req.num_tokens) // group.tokens_per_chunk,
         )
 
-    def entry_spans(
-        self, config_group_idx: int, num_chunks: int
-    ) -> Iterator[tuple[int, int]]:
-        """The spans of the request's segments, up to `num_chunks` chunks.
-
-        The last span runs to `num_chunks`: its end is not fixed until the
-        request finishes, or a preemption adds a boundary.
-        """
+    def segment_ends(self, config_group_idx: int, num_chunks: int) -> Iterator[int]:
+        """The end chunk of each segment of the request, up to `num_chunks`."""
         starts = self.boundary_chunks(config_group_idx)
         for idx, start in enumerate(starts):
             if start >= num_chunks:
@@ -819,6 +813,34 @@ class RequestOffloadState:
             stop = starts[idx + 1] if idx + 1 < len(starts) else num_chunks
             stop = min(stop, num_chunks)
             if stop > start:
+                yield stop
+
+    def entry_spans(
+        self, config_group_idx: int, num_chunks: int
+    ) -> Iterator[tuple[int, int]]:
+        """The chunk spans of the request's entries, up to `num_chunks` chunks.
+
+        A full-attention entry holds its whole segment. A windowed entry holds
+        the window ending at its segment's end, clipped to the segment. A
+        recurrent entry holds the state at its segment's end, one chunk. The
+        last span runs to `num_chunks`: its end is not fixed until the request
+        finishes, or a preemption adds a boundary.
+        """
+        group = self.config.kv_group_configs[config_group_idx]
+        starts = self.boundary_chunks(config_group_idx)
+        for idx, start in enumerate(starts):
+            if start >= num_chunks:
+                break
+            stop = starts[idx + 1] if idx + 1 < len(starts) else num_chunks
+            stop = min(stop, num_chunks)
+            if stop <= start:
+                continue
+            if group.is_recurrent:
+                yield stop - 1, stop
+            elif group.is_windowed:
+                assert group.sliding_window_size_in_chunks is not None
+                yield max(start, stop - group.sliding_window_size_in_chunks), stop
+            else:
                 yield start, stop
 
     def make_entry(

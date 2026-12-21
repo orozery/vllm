@@ -22,9 +22,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
     build_aligned_boundary_store_jobs,
 )
+from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.kv_cache_interface import get_reusable_prefix_length
 from vllm.v1.kv_offload.base import GPULoadStoreSpec, StoreTrigger
+
+logger = init_logger(__name__)
 
 
 class OnHandoffStoreHandler(StoreTriggerHandler):
@@ -140,18 +143,43 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                 for config_group_idx, group in enumerate(self._config.kv_group_configs)
             ):
                 continue
-            keys = [
-                req_status.register_boundary_key(group.group_idx, boundary)
-                for group in self._config.kv_group_configs
-            ]
-            block_ids = [
-                cow_blocks[group.group_idx]
-                if group.group_idx in self._cow_source_groups
-                else group_states[group.group_idx].block_ids[
-                    group_block_idx[config_group_idx]
+            if self._config.supports_entries:
+                # A hand-off becomes a state entry only at a segment end.
+                group_indices = [
+                    config_group_idx
+                    for config_group_idx, group in enumerate(
+                        self._config.kv_group_configs
+                    )
+                    if group.is_recurrent
+                    and boundary // group.tokens_per_chunk
+                    in req_status.boundary_chunks(config_group_idx)
                 ]
-                for config_group_idx, group in enumerate(self._config.kv_group_configs)
+                if not group_indices:
+                    logger.debug(
+                        "Request %s: skipping hand-off at %d, not a segment end",
+                        req_id,
+                        boundary,
+                    )
+                    continue
+            else:
+                group_indices = list(range(len(self._config.kv_group_configs)))
+            keys = [
+                req_status.register_boundary_key(
+                    self._config.kv_group_configs[config_group_idx].group_idx,
+                    boundary,
+                )
+                for config_group_idx in group_indices
             ]
+            block_ids = []
+            for config_group_idx in group_indices:
+                group = self._config.kv_group_configs[config_group_idx]
+                block_ids.append(
+                    cow_blocks[group.group_idx]
+                    if group.group_idx in self._cow_source_groups
+                    else group_states[group.group_idx].block_ids[
+                        group_block_idx[config_group_idx]
+                    ]
+                )
             if any(block_id == 0 for block_id in block_ids):
                 # The scheduler zeroed a source block after it was reused.
                 continue
@@ -168,15 +196,14 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
             if not accepted_keys:
                 continue
 
-            for group_config, key in zip(self._config.kv_group_configs, keys):
+            for config_group_idx, key in zip(group_indices, keys):
+                group_config = self._config.kv_group_configs[config_group_idx]
                 if key in accepted_keys:
                     self._events_tracker.record_partial_store(
                         req, group_config, boundary, key
                     )
 
-            group_by_key = {
-                key: config_group_idx for config_group_idx, key in enumerate(keys)
-            }
+            group_by_key = {key: i for i, key in zip(group_indices, keys)}
             accepted_groups = [group_by_key[key] for key in accepted_keys]
             group_sizes = [0] * len(self._config.kv_group_configs)
             block_indices = [0] * len(self._config.kv_group_configs)
@@ -184,7 +211,8 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
                 group_sizes[config_group_idx] = 1
                 block_indices[config_group_idx] = group_block_idx[config_group_idx]
             source_blocks = [
-                block_ids[config_group_idx] for config_group_idx in accepted_groups
+                block_ids[group_indices.index(config_group_idx)]
+                for config_group_idx in accepted_groups
             ]
 
             sink.add_job(

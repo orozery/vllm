@@ -17,9 +17,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base
     StoreJobSink,
     stored_keys,
 )
+from vllm.logger import init_logger
 from vllm.utils.math_utils import round_down
 from vllm.v1.kv_offload.base import GPULoadStoreSpec
 from vllm.v1.request import RequestStatus
+
+logger = init_logger(__name__)
 
 
 def _last_decode_boundary(
@@ -99,6 +102,21 @@ def resolve_cached_decode_states(
     ]
 
 
+def _is_segment_end(
+    req_status: RequestOffloadState,
+    config_group_idx: int,
+    boundary_tokens: int,
+    *,
+    allow_open_end: bool,
+) -> bool:
+    """Whether a state at `boundary_tokens` is an entry the lookup can hit."""
+    group = req_status.config.kv_group_configs[config_group_idx]
+    chunk = boundary_tokens // group.tokens_per_chunk
+    if chunk in req_status.boundary_chunks(config_group_idx):
+        return True
+    return allow_open_end and chunk == req_status.open_end_chunk(config_group_idx)
+
+
 def build_aligned_boundary_store_jobs(
     config: SchedulerOffloadConfig,
     events_tracker: OffloadingEventsTracker,
@@ -130,6 +148,19 @@ def build_aligned_boundary_store_jobs(
                 or boundary > max_boundary
                 or boundary % group_config.tokens_per_chunk != 0
             ):
+                continue
+            if config.supports_entries and not _is_segment_end(
+                req_status,
+                config_group_idx,
+                boundary,
+                allow_open_end=finished_source,
+            ):
+                # Only a state at a segment end is an entry the lookup can hit.
+                logger.debug(
+                    "Request %s: skipping state at %d, not a segment end",
+                    req_id,
+                    boundary,
+                )
                 continue
 
             key = req_status.register_boundary_key(group_idx, boundary)
