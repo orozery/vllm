@@ -36,8 +36,8 @@ class _RecordingCPUManager(CPUOffloadingManager):
         super().__init__(num_chunks=num_chunks)
         self.seen_store_triggers: list[StoreTrigger] = []
 
-    def _get_load_store_spec(self, keys, chunks):
-        return MockLoadStoreSpec(list(keys))
+    def _get_load_store_spec(self, chunks):
+        return MockLoadStoreSpec([chunk.chunk_id for chunk in chunks])
 
     def prepare_store(
         self,
@@ -428,8 +428,8 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
     # Complete the flushed transfer and verify resumed req2 reloads all 20
     # committed tokens (prompt + decode) across both SWA and Full groups.
     assert isinstance(job.dst_spec, MockLoadStoreSpec)
-    keys_stored: list[OffloadKey] = job.dst_spec.offload_keys
     req2_ctx = runner.connector_scheduler._req_status[req2_id].make_req_context()
+    keys_stored: list[OffloadKey] = list(req2_ctx.get_prefix_keys(None))
     runner.scheduler.update_from_output(
         output,
         create_model_runner_output(
@@ -441,7 +441,8 @@ def test_preemption_hybrid_swa_preserves_live_window_blocks_on_same_step_reuse(
         ),
     )
     assert all(
-        result.name == "HIT" for result in cpu_manager.lookup(keys_stored, req2_ctx)
+        result.result.name == "HIT"
+        for result in cpu_manager.lookup(keys_stored, req2_ctx)
     )
     runner.scheduler.finish_requests([req0_id, req1_id], RequestStatus.FINISHED_ABORTED)
     assert runner.scheduler.reset_prefix_cache()

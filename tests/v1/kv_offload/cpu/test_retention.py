@@ -5,7 +5,7 @@ from collections.abc import Sequence
 
 import pytest
 
-from tests.v1.kv_offload.conftest import chunk_entries
+from tests.v1.kv_offload.conftest import chunk_entries, chunk_ranges, stored_keys
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
@@ -155,8 +155,8 @@ def _store(
     mgr.on_new_request(ctx)
     out = mgr.prepare_store(chunk_entries(keys), ctx, trigger=_TRIGGER)
     assert out is not None
-    if complete and out.keys_to_store:
-        mgr.complete_store(out.keys_to_store, ctx, trigger=_TRIGGER)
+    if complete and stored_keys(out):
+        mgr.complete_store(stored_keys(out), ctx, trigger=_TRIGGER)
     mgr.on_request_finished(ctx)
     return out.evicted_keys
 
@@ -173,7 +173,7 @@ def _reuse(
     """Run one request that loads keys from CPU and finishes."""
     ctx = _ctx(*actions, keys=keys)
     mgr.on_new_request(ctx)
-    mgr.prepare_load(keys, ctx)
+    mgr.prepare_load(chunk_ranges(keys), ctx)
     mgr.complete_load(keys, ctx)
     mgr.on_request_finished(ctx)
 
@@ -395,7 +395,7 @@ def test_retain_counts_each_key_per_lease(
     for key in (k1, k2, k3):
         out = mgr.prepare_store(chunk_entries([key]), ctx, trigger=_TRIGGER)
         assert out is not None
-        mgr.complete_store(out.keys_to_store, ctx, trigger=_TRIGGER)
+        mgr.complete_store(stored_keys(out), ctx, trigger=_TRIGGER)
     # k3 evicted one earlier key before the request finished, leaving two.
     mgr.on_request_finished(ctx)
     assert _hint_keys(mgr) == {
@@ -420,7 +420,7 @@ def test_invalidate_counts_dropped_and_kept_keys(clock: _FakeClock) -> None:
     # Evict k1 while L1 still lists it, and pin k2 in an in-flight load.
     _store(mgr, [k3], retain="L3")
     _reuse(mgr, [k2], _act("cpu.retain", lease_id="L3"))
-    mgr.prepare_load([k2], _ctx())
+    mgr.prepare_load(chunk_ranges([k2]), _ctx())
     _hint_keys(mgr)
 
     # L1 finds evicted k1 (not_cached) and k2 still retained by L2 and L3.
@@ -450,7 +450,7 @@ def test_retained_evicted_last_and_still_evictable(
     assert _store(mgr, [k3], retain="L2") == [k2]
     # Whole cache retained: stores still succeed by evicting a retained chunk.
     assert _store(mgr, [k4]) == [k1]
-    assert mgr.lookup([k4], _ctx())[0] is LookupResult.HIT
+    assert mgr.lookup([k4], _ctx())[0].result is LookupResult.HIT
 
 
 @pytest.mark.parametrize("policy", ["lru", "arc"])
@@ -513,7 +513,7 @@ def test_release_cancels_retain_of_active_request(clock: _FakeClock) -> None:
     mgr.on_new_request(active)
     out = mgr.prepare_store(chunk_entries([k1]), active, trigger=_TRIGGER)
     assert out is not None
-    mgr.complete_store(out.keys_to_store, active, trigger=_TRIGGER)
+    mgr.complete_store(stored_keys(out), active, trigger=_TRIGGER)
 
     # Another request releases L1 before `active` finishes.
     _send(mgr, _act("cpu.release", lease_id="L1"))
@@ -602,11 +602,11 @@ def test_refresh_adds_new_keys_and_never_shortens_ttl(
     clock.advance(10.0)
     t2 = _ctx(_act("cpu.retain", lease_id="sess", ttl_s=50.0), keys=[k1, k2])
     mgr.on_new_request(t2)
-    mgr.prepare_load([k1], t2)
+    mgr.prepare_load(chunk_ranges([k1]), t2)
     mgr.complete_load([k1], t2)
     out = mgr.prepare_store(chunk_entries([k2]), t2, trigger=_TRIGGER)
     assert out is not None
-    mgr.complete_store(out.keys_to_store, t2, trigger=_TRIGGER)
+    mgr.complete_store(stored_keys(out), t2, trigger=_TRIGGER)
     mgr.on_request_finished(t2)
 
     _store(mgr, [k3])
@@ -686,7 +686,7 @@ def test_shared_envelope_children_each_retain_their_keys(clock: _FakeClock) -> N
     for child, key in zip(children, (k2, k3)):
         out = mgr.prepare_store(chunk_entries([key]), child, trigger=_TRIGGER)
         assert out is not None
-        mgr.complete_store(out.keys_to_store, child, trigger=_TRIGGER)
+        mgr.complete_store(stored_keys(out), child, trigger=_TRIGGER)
         mgr.on_request_finished(child)
     # All three chunks are retained, so the oldest (k1) goes rather than k3.
     assert _store(mgr, [_key(4)]) == [k1]
@@ -708,7 +708,7 @@ def test_write_pending_in_flight_load_and_failed_store(
 
     # Releasing during a load clears retention once the load ends.
     loader = _ctx()
-    mgr.prepare_load([k1], loader)
+    mgr.prepare_load(chunk_ranges([k1]), loader)
     _send(mgr, _act("cpu.release", lease_id="L1"))
     mgr.complete_load([k1], loader)
     assert _store(mgr, [_key(4)]) == [k1]
@@ -721,7 +721,7 @@ def test_retain_covers_a_key_pending_when_offered(
     mgr = CPUOffloadingManager(num_chunks=2, cache_policy=policy)
     k1, k2, k3 = _key(1), _key(2), _key(3)
     writer = _ctx(keys=[k1])
-    mgr.prepare_store([k1], writer, trigger=_TRIGGER)
+    mgr.prepare_store(chunk_entries([k1]), writer, trigger=_TRIGGER)
 
     _store(mgr, [k1], retain="L1")
     mgr.complete_store([k1], writer, trigger=_TRIGGER)
@@ -763,7 +763,7 @@ def test_reset_cache_drops_leases_and_pending_retains(clock: _FakeClock) -> None
     _store(mgr, [k1])
     out = mgr.prepare_store(chunk_entries([k2]), active, trigger=_TRIGGER)
     assert out is not None
-    mgr.complete_store(out.keys_to_store, active, trigger=_TRIGGER)
+    mgr.complete_store(stored_keys(out), active, trigger=_TRIGGER)
     mgr.on_request_finished(active)
     assert _store(mgr, [k3]) == [k1]
     assert _store(mgr, [_key(4)]) == [k2]
@@ -942,7 +942,7 @@ def test_invalidate_lease_frees_its_idle_chunks(clock: _FakeClock, policy: str) 
     _removed(mgr)
 
     _send(mgr, _act("cpu.invalidate", lease_id="L1"))
-    assert mgr.lookup([k1], _ctx())[0] is LookupResult.MISS
+    assert mgr.lookup([k1], _ctx())[0].result is LookupResult.MISS
     assert _removed(mgr) == [[k1]]
     # One free chunk plus evictable k2: two of three new keys fit.
     assert _store(mgr, [_key(3), _key(4), _key(5)]) == [k2]
@@ -958,8 +958,8 @@ def test_invalidate_keeps_keys_another_lease_retains(
     _reuse(mgr, [k1], _act("cpu.retain", lease_id="L2"))
 
     _send(mgr, _act("cpu.invalidate", lease_id="L1"))
-    assert mgr.lookup([k1], _ctx())[0] is LookupResult.HIT
-    assert mgr.lookup([k2], _ctx())[0] is LookupResult.MISS
+    assert mgr.lookup([k1], _ctx())[0].result is LookupResult.HIT
+    assert mgr.lookup([k2], _ctx())[0].result is LookupResult.MISS
 
 
 @pytest.mark.parametrize("policy", ["lru", "arc"])
@@ -972,11 +972,11 @@ def test_invalidate_removes_a_loading_chunk_when_its_load_completes(
     _store(mgr, [k2])
     loader = _ctx(keys=[k1])
     mgr.on_new_request(loader)
-    mgr.prepare_load([k1], loader)
+    mgr.prepare_load(chunk_ranges([k1]), loader)
     _removed(mgr)
 
     _send(mgr, _act("cpu.invalidate", lease_id="L1"))
-    assert mgr.lookup([k1], _ctx())[0] is LookupResult.MISS
+    assert mgr.lookup([k1], _ctx())[0].result is LookupResult.MISS
     assert _removed(mgr) == []
     mgr.complete_load([k1], loader)
     assert _removed(mgr) == [[k1]]
@@ -992,7 +992,7 @@ def test_request_invalidate_drops_only_the_keys_it_stored(
     _store(mgr, [k1])
     req = _ctx(_act("cpu.invalidate", scope="request"), keys=[k1, k2, k3])
     mgr.on_new_request(req)
-    mgr.prepare_load([k1], req)
+    mgr.prepare_load(chunk_ranges([k1]), req)
     mgr.complete_load([k1], req)
     out = mgr.prepare_store(chunk_entries([k2, k3]), req, trigger=_TRIGGER)
     assert out is not None
@@ -1007,7 +1007,7 @@ def test_request_invalidate_drops_only_the_keys_it_stored(
     lifetimes = stats.data["data"][CPUOffloadingMetrics.CPU_CHUNK_LIFETIME]
     assert len(lifetimes[("invalidation",)]) == 1
 
-    assert [mgr.lookup([k], _ctx())[0] for k in (k1, k2, k3)] == [
+    assert [mgr.lookup([k], _ctx())[0].result for k in (k1, k2, k3)] == [
         LookupResult.HIT,
         LookupResult.MISS,
         LookupResult.MISS,
@@ -1035,7 +1035,7 @@ def test_request_invalidate_preserves_another_requests_store(
 
     if pending:
         assert mgr.complete_store([key], other, trigger=_TRIGGER) == []
-    assert mgr.lookup([key], _ctx())[0] is LookupResult.HIT
+    assert mgr.lookup([key], _ctx())[0].result is LookupResult.HIT
     assert _hint_keys(mgr) == {("cpu.invalidate", "not_cached"): 1}
 
 
@@ -1050,7 +1050,7 @@ def test_request_invalidate_survives_reset_cache() -> None:
     mgr.on_new_request(idle_before)
     out = mgr.prepare_store(chunk_entries([k1]), stored_before, trigger=_TRIGGER)
     assert out is not None
-    mgr.complete_store(out.keys_to_store, stored_before, trigger=_TRIGGER)
+    mgr.complete_store(stored_keys(out), stored_before, trigger=_TRIGGER)
 
     mgr.reset_cache()
     # A second reset must keep the state the first one rebuilt.
@@ -1060,13 +1060,13 @@ def test_request_invalidate_survives_reset_cache() -> None:
     _store(mgr, [k1])
     for req, key in ((stored_before, k2), (idle_before, k3)):
         out = mgr.prepare_store(chunk_entries([key]), req, trigger=_TRIGGER)
-        assert out is not None and out.keys_to_store == [key]
-        mgr.complete_store(out.keys_to_store, req, trigger=_TRIGGER)
+        assert out is not None and stored_keys(out) == [key]
+        mgr.complete_store(stored_keys(out), req, trigger=_TRIGGER)
         mgr.on_request_finished(req)
 
-    assert mgr.lookup([k1], _ctx())[0] is LookupResult.HIT
-    assert mgr.lookup([k2], _ctx())[0] is LookupResult.MISS
-    assert mgr.lookup([k3], _ctx())[0] is LookupResult.MISS
+    assert mgr.lookup([k1], _ctx())[0].result is LookupResult.HIT
+    assert mgr.lookup([k2], _ctx())[0].result is LookupResult.MISS
+    assert mgr.lookup([k3], _ctx())[0].result is LookupResult.MISS
 
 
 def test_only_a_request_scoped_invalidate_records_stored_keys(
@@ -1081,8 +1081,8 @@ def test_only_a_request_scoped_invalidate_records_stored_keys(
         assert (
             mgr.prepare_store(chunk_entries([key]), req, trigger=_TRIGGER) is not None
         )
-    assert mgr._request_accesses[plain.req_id].stored_chunks is None
-    stored = mgr._request_accesses[scoped.req_id].stored_chunks
+    assert mgr._request_accesses[plain.req_id].stored_entries is None
+    stored = mgr._request_accesses[scoped.req_id].stored_entries
     assert stored is not None and stored.keys() == {k2}
 
 
@@ -1096,11 +1096,11 @@ def test_retain_skips_the_keys_a_request_invalidates(clock: _FakeClock) -> None:
         keys=[k1, k2],
     )
     mgr.on_new_request(req)
-    mgr.prepare_load([k1], req)
+    mgr.prepare_load(chunk_ranges([k1]), req)
     mgr.complete_load([k1], req)
     out = mgr.prepare_store(chunk_entries([k2]), req, trigger=_TRIGGER)
     assert out is not None
-    mgr.complete_store(out.keys_to_store, req, trigger=_TRIGGER)
+    mgr.complete_store(stored_keys(out), req, trigger=_TRIGGER)
     mgr.on_request_finished(req)
 
     # L1 retains the reused k1 but not k2, even once k2 is stored again.
@@ -1115,7 +1115,7 @@ def test_invalidate_ignores_an_expired_lease(clock: _FakeClock) -> None:
     clock.advance(10.0)
     # No on_schedule_end has swept L1 yet.
     _send(mgr, _act("cpu.invalidate", lease_id="L1"))
-    assert mgr.lookup([k1], _ctx())[0] is LookupResult.HIT
+    assert mgr.lookup([k1], _ctx())[0].result is LookupResult.HIT
 
 
 def test_request_invalidate_ignores_an_expired_lease(clock: _FakeClock) -> None:
@@ -1127,11 +1127,11 @@ def test_request_invalidate_ignores_an_expired_lease(clock: _FakeClock) -> None:
     mgr.on_new_request(req)
     out = mgr.prepare_store(chunk_entries([k1]), req, trigger=_TRIGGER)
     assert out is not None
-    mgr.complete_store(out.keys_to_store, req, trigger=_TRIGGER)
+    mgr.complete_store(stored_keys(out), req, trigger=_TRIGGER)
     clock.advance(10.0)
     # No on_schedule_end has swept L1 yet.
     mgr.on_request_finished(req)
-    assert mgr.lookup([k1], _ctx())[0] is LookupResult.MISS
+    assert mgr.lookup([k1], _ctx())[0].result is LookupResult.MISS
 
 
 def test_invalidated_loading_chunk_is_not_retained_when_offered(
@@ -1142,7 +1142,7 @@ def test_invalidated_loading_chunk_is_not_retained_when_offered(
     _store(mgr, [k1], retain="L1")
     loader = _ctx(keys=[k1])
     mgr.on_new_request(loader)
-    mgr.prepare_load([k1], loader)
+    mgr.prepare_load(chunk_ranges([k1]), loader)
     _send(mgr, _act("cpu.invalidate", lease_id="L1"))
     _store(mgr, [k1], retain="L2")
     mgr.complete_load([k1], loader)
@@ -1164,9 +1164,9 @@ def test_invalidated_loading_chunk_is_not_retained_on_finish(
     holder = _ctx(keys=[k1])
     retainer = _ctx(_act("cpu.retain", lease_id="L2"), keys=[k1])
     mgr.on_new_request(holder)
-    mgr.prepare_load([k1], holder)
+    mgr.prepare_load(chunk_ranges([k1]), holder)
     mgr.on_new_request(retainer)
-    mgr.prepare_load([k1], retainer)
+    mgr.prepare_load(chunk_ranges([k1]), retainer)
     mgr.complete_load([k1], retainer)
 
     _send(mgr, _act("cpu.invalidate", lease_id="L1"))
@@ -1194,14 +1194,14 @@ def test_invalidated_write_pending_chunk_is_not_retained_on_finish(
     writer = _ctx(_act("cpu.retain", lease_id="L2"), keys=[k1])
     mgr.on_new_request(writer)
     out = mgr.prepare_store(chunk_entries([k1]), writer, trigger=_TRIGGER)
-    assert out is not None and out.keys_to_store == [k1]
+    assert out is not None and stored_keys(out) == [k1]
 
     _send(mgr, _act("cpu.invalidate", lease_id="L1"))
     # writer finishes before its now-invalidated store completes.
     mgr.on_request_finished(writer)
     assert _gauges(mgr)[CPUOffloadingMetrics.CPU_CACHE_RETAINED_PERC] == 0.0
 
-    assert mgr.complete_store(out.keys_to_store, writer, trigger=_TRIGGER) == [k1]
+    assert mgr.complete_store(stored_keys(out), writer, trigger=_TRIGGER) == [k1]
 
     _store(mgr, [k1])
     _store(mgr, [k2])

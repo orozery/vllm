@@ -60,6 +60,7 @@ from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
 from vllm.v1.kv_offload.base import (
     CacheEntry,
+    ChunkRange,
     CompletedTransfer,
     GPULoadStoreSpec,
     LoadStoreSpec,
@@ -135,7 +136,7 @@ def _ensure_results(
     else:
         fetched = manager.lookup(missing, req_context, record_sync=False)
     assert len(fetched) == len(missing), "lookup must answer every key"
-    results.update(zip(missing, fetched))
+    results.update(zip(missing, (entry_result.result for entry_result in fetched)))
 
 
 def _probe_samples(num_keys: int) -> list[int]:
@@ -1561,7 +1562,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 self._pin_junction_for_recompute(req_status)
             return 0
 
-        req_status.load_sources = dict(sources)
+        req_status.load_sources = {key: hit.source for key, hit in sources.items()}
         # The walk just looked up every committed key; one it saw pending is
         # still pending, so wait and walk again next step.
         unreadable = [key for key in keys if key not in probe.readable_keys]
@@ -1635,7 +1636,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 req_status.partial_tail_boundary = None
                 req_status.load_sources = {}
                 return 0
-        req_status.load_sources = dict(sources or {})
+        req_status.load_sources = {
+            key: hit.source for key, hit in (sources or {}).items()
+        }
         if lo == floor_idx:
             return floor
         if not self._confirm_readable(req_status, num_cached_tokens, probe):
@@ -1970,7 +1973,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             handler.on_load_scheduled(req_status, num_cached_tokens)
 
         src_spec = self.manager.prepare_load(
-            keys_to_load, req_status.make_req_context()
+            [ChunkRange(key, 0, 1) for key in keys_to_load],
+            req_status.make_req_context(),
         )
         dst_spec = GPULoadStoreSpec(
             dst_block_ids, group_sizes=group_sizes, block_indices=block_indices

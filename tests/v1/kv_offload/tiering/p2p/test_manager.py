@@ -23,6 +23,7 @@ from tests.v1.kv_offload.conftest import (
     chunk_entries,
     elapse_p2p_retention_window,
     make_offloading_config,
+    stored_keys,
 )
 from tests.v1.kv_offload.tiering.test_tiering_offloading import _mock_mmap_region
 from vllm.utils.hashing import sha256
@@ -842,7 +843,7 @@ def test_pd_partial_promotion_does_not_refetch_tail(manager_lock):
     def prefix_lookup():
         results = []
         for key in prompt:
-            results.append(tiering.lookup([key], ctx)[0])
+            results.append(tiering.lookup([key], ctx)[0].result)
             if results[-1] is LookupResult.MISS:
                 break
         return results
@@ -942,7 +943,7 @@ def test_timed_out_load_holds_chunks_until_abort_ack(monkeypatch, manager_lock):
     now[0] += _PD_LOAD_TIMEOUT_S + 1.0
     tiering._process_finished_jobs()
     assert 7 not in tiering._jobs
-    assert primary.lookup([key], ctx)[0] is LookupResult.MISS
+    assert primary.lookup([key], ctx)[0].result is LookupResult.MISS
     assert primary.num_deferred_release_chunks == 1
     assert primary._get_num_free_chunks() == free_before
 
@@ -4120,20 +4121,20 @@ def test_reset_cache_releases_parked_p2p_slots(drain_peers, manager_lock):
             chunk_entries(keys), ctx, trigger=StoreTrigger.ON_COMPUTE
         )
         assert store is not None
-        tiering.complete_store(
-            store.keys_to_store, ctx, trigger=StoreTrigger.ON_COMPUTE
-        )
+        tiering.complete_store(stored_keys(store), ctx, trigger=StoreTrigger.ON_COMPUTE)
         tiering.on_schedule_end(ScheduleEndContext([], (), ()))
         tiering.reset_cache()
         tiering.on_reset_flushed()
-        assert all(tiering.lookup([key], ctx)[0] is LookupResult.MISS for key in keys)
+        assert all(
+            tiering.lookup([key], ctx)[0].result is LookupResult.MISS for key in keys
+        )
         replacement = tiering.prepare_store(
             chunk_entries([OffloadKey(str(i).encode()) for i in range(8)]),
             ctx,
             trigger=StoreTrigger.ON_COMPUTE,
         )
         assert replacement is not None
-        assert len(replacement.keys_to_store) == 8
+        assert len(stored_keys(replacement)) == 8
     finally:
         tiering.shutdown()
         region.cleanup()
@@ -4211,7 +4212,7 @@ def test_reset_symmetric_lookup_rounds(drain_peers, manager_lock, fetch_before_r
         )
         assert output is not None
         tiering.complete_store(
-            output.keys_to_store, local_ctx, trigger=StoreTrigger.ON_COMPUTE
+            stored_keys(output), local_ctx, trigger=StoreTrigger.ON_COMPUTE
         )
         tiering.on_schedule_end(step)
 

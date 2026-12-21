@@ -16,7 +16,7 @@ from tests.v1.kv_connector.unit.utils import (
     create_model_runner_output,
     create_vllm_config,
 )
-from tests.v1.kv_offload.conftest import entry_keys
+from tests.v1.kv_offload.conftest import chunk_ranges, entry_keys
 from vllm import SamplingParams
 from vllm.config import (
     KVEventsConfig,
@@ -62,6 +62,7 @@ from vllm.v1.kv_offload.base import (
     CacheEntry,
     CanonicalKVCaches,
     DevicePointers,
+    EntryLookup,
     GPULoadStoreSpec,
     LoadStoreSpec,
     LookupResult,
@@ -259,9 +260,11 @@ class MockOffloadingSpec(OffloadingSpec):
         self.async_init = bool(self.extra_config.get("async_init", False))
 
         self.manager = MagicMock(spec=OffloadingManager)
-        self.manager.prepare_load = lambda keys, req_context: MockLoadStoreSpec(keys)
+        self.manager.prepare_load = lambda ranges, req_context: MockLoadStoreSpec(
+            [chunk_range.key for chunk_range in ranges]
+        )
         self.manager.lookup.side_effect = lambda keys, req_context, **_: (
-            [LookupResult.MISS] * len(keys)
+            [EntryLookup(LookupResult.MISS)] * len(keys)
         )
         self.manager.commit_hits.return_value = {}
         self.manager.prepare_store.return_value.keys_to_retry = []
@@ -924,7 +927,7 @@ def release_worker_region_on_shutdown(scheduler, region: SharedOffloadRegion) ->
 def generate_store_output(keys: Iterable[OffloadKey]):
     keys = list(keys)
     return PrepareStoreOutput(
-        keys_to_store=list(keys),
+        ranges=chunk_ranges(keys),
         store_spec=MockLoadStoreSpec(keys),
         evicted_keys=[],
     )

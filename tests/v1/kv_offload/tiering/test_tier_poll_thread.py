@@ -18,6 +18,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import vllm.v1.kv_offload.tiering.manager as tiering_manager
+from tests.v1.kv_offload.conftest import entry_hits, stored_keys
 from vllm.v1.kv_offload.base import (
     LookupResult,
     Medium,
@@ -865,11 +866,11 @@ def test_commit_hits_pins_readable_keys():
         key = OffloadKey(b"k")
         write = manager.primary_tier.prepare_write([key], ctx)
         assert write is not None
-        manager.primary_tier.complete_write(write.keys_to_store, ctx, True)
-        assert manager.primary_tier.lookup([key], ctx)[0] is LookupResult.HIT
+        manager.primary_tier.complete_write(stored_keys(write), ctx, True)
+        assert manager.primary_tier.lookup([key], ctx)[0].result is LookupResult.HIT
 
         sources = manager.commit_hits([key], ctx)
-        assert sources == {key: CacheHitSource.HOST}
+        assert sources == entry_hits({key: CacheHitSource.HOST})
         assert key in manager._req_state["req-1"].commit_pins
 
         manager.commit_hits((), ctx)

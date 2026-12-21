@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import ctypes
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Sequence
+from collections.abc import Collection, Iterable, Sequence
+from dataclasses import dataclass
+from typing import ClassVar
 
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 
@@ -26,43 +28,58 @@ class ChunkStatus(ctypes.Structure):
     """Offloading status for a single chunk of KV data.
     Holds the following information:
 
-    ref_cnt - the current number of transfers using this chunk as a source.
-        A value of -1 indicates the chunk is not yet ready to be read.
-    lease_cnt - the number of leases preferring to keep the chunk resident.
+    ref_cnt - the current number of reads using this chunk as a source.
     chunk_id - index of the physical CPU buffer slot.
     ready_time - monotonic time at which the chunk became readable.
     last_demand_time - monotonic time of the last demand, or ready_time
         if there was none.
     ever_used - whether a GPU load or a peer demanded the chunk.
-    invalidated - whether an invalidate hint dropped the chunk while it was
-        in use; lookups miss it and it is removed once its transfers complete.
     """
 
     _fields_ = [
         ("ref_cnt", ctypes.c_int32),
-        ("lease_cnt", ctypes.c_int32),
         ("chunk_id", ctypes.c_int64),
         ("ready_time", ctypes.c_double),
         ("last_demand_time", ctypes.c_double),
         ("ever_used", ctypes.c_bool),
-        ("invalidated", ctypes.c_bool),
     ]
 
     def __init__(self, chunk_id: int):
         super().__init__()
-        # initialize chunk as "not ready" (ref_cnt = -1)
-        self.ref_cnt = -1
         self.chunk_id = chunk_id
+
+
+@dataclass(slots=True)
+class EntryStatus:
+    """One cache entry's chunks and write progress.
+
+    `chunks` holds the allocated chunks in entry order: the readable prefix
+    `chunks[:stored_chunks]`, plus the range being written while `writing` is
+    set. An entry never holds a hole.
+    """
+
+    chunks: list[ChunkStatus]
+    num_chunks: int
+    stored_chunks: int = 0
+    writing: bool = False
+    invalidated: bool = False
+    lease_cnt: int = 0
+    # The entry's chunk keys, when KV events are enabled. See CacheEntry.
+    event_keys: Sequence[OffloadKey] | None = None
 
     @property
     def retained(self) -> bool:
-        """Return whether this chunk has an active retention lease."""
+        """Whether this entry has an active retention lease."""
         return self.lease_cnt > 0
 
     @property
-    def is_ready(self) -> bool:
-        """Returns whether the chunk is ready to be read."""
-        return self.ref_cnt >= 0
+    def evictable(self) -> bool:
+        """Whether this entry may be evicted now."""
+        return (
+            not self.writing
+            and not self.invalidated
+            and all(chunk.ref_cnt == 0 for chunk in self.chunks)
+        )
 
 
 class CachePolicy(ABC):
@@ -78,13 +95,19 @@ class CachePolicy(ABC):
     `on_request_finished` ignore keys that identify no entry.
     """
 
+    # Whether the policy's order accounts for entries holding more than one
+    # chunk. A manager refuses a multi-chunk entry when it does not.
+    supports_multi_chunk: ClassVar[bool] = True
+
     def __init__(self, cache_capacity: int) -> None:
         self.cache_capacity = cache_capacity
 
     @abstractmethod
     def insert(self, key: OffloadKey, num_chunks: int, req_context: ReqContext) -> None:
         """Add the entry identified by key, holding num_chunks newly allocated
-        chunks, with the storing request's context.
+        chunks, with the storing request's context. Called again when a store
+        extends the entry, to update its size and recency; the entry is not
+        evictable then.
 
         For ARC: also removes from ghost lists.
         """
@@ -135,9 +158,19 @@ class CachePolicy(ABC):
         """
 
     @abstractmethod
-    def evict(self, n: int, protected: set[OffloadKey]) -> list[OffloadKey] | None:
+    def evict(
+        self,
+        n: int,
+        protected: set[OffloadKey],
+        *,
+        refreshed_before: Collection[OffloadKey] = (),
+    ) -> list[OffloadKey] | None:
         """Evict evictable entries holding at least n chunks in total, skipping
         entries whose key is in protected.
+
+        `refreshed_before` names the entries the store extends: a candidate must
+        have been refreshed before every one of them, so two short entries
+        cannot evict each other in turn. Empty allows any evictable entry.
 
         Built-in policies prefer eligible non-retained entries, falling back
         to eligible retained entries if needed. Retention is optional for

@@ -15,7 +15,7 @@ from tests.v1.kv_connector.unit.offloading_connector.test_config import (
 )
 from tests.v1.kv_connector.unit.offloading_connector.utils import make_kv_cache_group
 from tests.v1.kv_connector.unit.utils import as_single_stage
-from tests.v1.kv_offload.conftest import chunk_entries
+from tests.v1.kv_offload.conftest import chunk_entries, chunk_ranges
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
 )
@@ -113,7 +113,9 @@ def _lookup_and_promote(
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         with manager.lock:
-            results = list(manager.lookup(keys, req_ctx))
+            results = [
+                entry_result.result for entry_result in manager.lookup(keys, req_ctx)
+            ]
             if all(r == LookupResult.HIT for r in results):
                 return
             assert all(
@@ -194,13 +196,14 @@ def run_eviction_and_cross_tp_restart_promotion(
 
         probe_ctx = ReqContext(req_id="after-eviction")
         with manager1.lock:
-            assert list(primary1.lookup(target_keys, probe_ctx)) == [
-                LookupResult.MISS
-            ] * len(target_keys)
+            assert [
+                entry_result.result
+                for entry_result in primary1.lookup(target_keys, probe_ctx)
+            ] == [LookupResult.MISS] * len(target_keys)
             manager1.on_new_request(probe_ctx)
         _lookup_and_promote(manager1, target_keys, probe_ctx)
         with manager1.lock:
-            load_spec1 = manager1.prepare_load(target_keys, probe_ctx)
+            load_spec1 = manager1.prepare_load(chunk_ranges(target_keys), probe_ctx)
             assert isinstance(load_spec1, CPULoadStoreSpec)
             assert torch.equal(tensor1[load_spec1.block_ids], expected)
             manager1.complete_load(target_keys, probe_ctx)
@@ -213,13 +216,14 @@ def run_eviction_and_cross_tp_restart_promotion(
     try:
         restart_ctx = ReqContext(req_id="tp2-restart")
         with manager2.lock:
-            assert list(primary2.lookup(target_keys, restart_ctx)) == [
-                LookupResult.MISS
-            ] * len(target_keys)
+            assert [
+                entry_result.result
+                for entry_result in primary2.lookup(target_keys, restart_ctx)
+            ] == [LookupResult.MISS] * len(target_keys)
             manager2.on_new_request(restart_ctx)
         _lookup_and_promote(manager2, target_keys, restart_ctx)
         with manager2.lock:
-            load_spec2 = manager2.prepare_load(target_keys, restart_ctx)
+            load_spec2 = manager2.prepare_load(chunk_ranges(target_keys), restart_ctx)
             assert isinstance(load_spec2, CPULoadStoreSpec)
             assert torch.equal(tensor2[load_spec2.block_ids], expected)
             manager2.complete_load(target_keys, restart_ctx)

@@ -218,21 +218,49 @@ class LoadStoreSpec:
 
 class CacheEntry(NamedTuple):
     """What a tier stores, looks up, loads, and evicts as a whole: one key mapped
-    to a list of chunks. The connector sets the key; a tier never derives it."""
+    to an ordered list of chunks. The connector sets the key and the chunk
+    count; a tier never derives either."""
 
     key: OffloadKey
     num_chunks: int = 1
+    # The entry's chunk keys, in chunk order, when KV events are on. The tier
+    # emits them, not the entry key, in the entry's store and eviction events.
+    event_keys: Sequence[OffloadKey] | None = None
+
+
+class EntryLookup(NamedTuple):
+    result: LookupResult
+    # Number of leading chunks of the entry that are readable now.
+    readable_chunks: int = 0
+
+
+class EntryHit(NamedTuple):
+    """What commit_hits() pins for one entry."""
+
+    source: CacheHitSource
+    # Number of leading chunks the caller may read.
+    readable_chunks: int
+
+
+class ChunkRange(NamedTuple):
+    """Chunks [start, stop) of the entry `key`, in the entry's chunk order."""
+
+    key: OffloadKey
+    start: int
+    stop: int
 
 
 @dataclass(slots=True)
 class PrepareStoreOutput:
-    keys_to_store: list[OffloadKey]
+    # The chunks to write, one range per accepted entry, in offer order. An entry
+    # that needs no write now, because it is stored or being written, has none.
+    ranges: list[ChunkRange]
     store_spec: LoadStoreSpec
     evicted_keys: list[OffloadKey]
     # Offered keys to offer again because the manager had no room. Within a
     # group (get_offload_group_idx), they are the offered keys from the first
     # one that did not fit on, by token position, including keys that are
-    # already stored. Disjoint from keys_to_store.
+    # already stored. Disjoint from the keys of `ranges`.
     keys_to_retry: list[OffloadKey] = field(default_factory=list)
 
 
@@ -408,6 +436,11 @@ class OffloadingManager(ABC):
         """
         return nullcontext()
 
+    @property
+    def supports_multi_chunk(self) -> bool:
+        """Whether this manager stores entries of more than one chunk."""
+        return False
+
     @abstractmethod
     def lookup(
         self,
@@ -415,8 +448,8 @@ class OffloadingManager(ABC):
         req_context: ReqContext,
         *,
         record_sync: bool = True,
-    ) -> Sequence[LookupResult]:
-        """Checks whether the given blocks are offloaded and ready to be read.
+    ) -> Sequence[EntryLookup]:
+        """Checks whether the given entries are offloaded and ready to be read.
 
         The call is total: it returns exactly one result per key, in order,
         and never stops at a miss or searches for a window. Those scan rules
@@ -429,15 +462,16 @@ class OffloadingManager(ABC):
         by the request context.
 
         Args:
-            keys: the keys identifying the blocks to look up.
+            keys: the entry keys to look up.
             req_context: per-request context (e.g. kv_transfer_params).
             record_sync: record blocking lookup time and queried keys. False
                 for an off-step refresh, which does not block the scheduler.
 
         Returns:
-            One result per key: HIT if the block is offloaded and ready, MISS
-            if not found, HIT_PENDING if found but not yet readable, or RETRY
-            if the lookup should be retried later.
+            One result per key: HIT if the entry is readable, MISS if not
+            found, HIT_PENDING if found but not yet readable, or RETRY if the
+            lookup should be retried later. A HIT also reports how many
+            leading chunks of the entry are readable now.
 
         """
         pass
@@ -445,7 +479,7 @@ class OffloadingManager(ABC):
     @abstractmethod
     def commit_hits(
         self, keys: Collection[OffloadKey], req_context: ReqContext
-    ) -> Mapping[OffloadKey, CacheHitSource] | None:
+    ) -> Mapping[OffloadKey, EntryHit] | None:
         """Commit to reading `keys` after a converged `lookup`.
 
         The caller looks keys up first, then commits to the set it will read.
@@ -463,13 +497,14 @@ class OffloadingManager(ABC):
         recorded keys that are readable now.
 
         Args:
-            keys: Every key the load will read.
+            keys: Every entry key the load will read.
             req_context: per-request context (e.g. kv_transfer_params).
 
         Returns:
-            A mapping from each key to the tier it came from, or None if the
-            set cannot be committed. None means the caller prefills; a
-            committed set is never empty, so an empty `keys` returns None.
+            A mapping from each key to its tier and readable chunk count, or
+            None if the set cannot be committed. None means the caller
+            prefills; a committed set is never empty, so an empty `keys`
+            returns None.
 
         """
         pass
@@ -477,16 +512,15 @@ class OffloadingManager(ABC):
     @abstractmethod
     def prepare_load(
         self,
-        keys: Collection[OffloadKey],
+        ranges: Sequence[ChunkRange],
         req_context: ReqContext,
     ) -> LoadStoreSpec:
-        """Prepare the given blocks to be read.
-        The given blocks will be protected from eviction until
-        on_step_end() completes the load.
-        It assumes all given blocks are offloaded.
+        """Prepare the given chunk ranges to be read.
+        They will be protected from eviction until on_step_end() completes the
+        load. It assumes every range is offloaded and readable.
 
         Args:
-            keys: the keys identifying the blocks.
+            ranges: the chunk ranges of each entry to load.
             req_context: per-request context (e.g. kv_transfer_params).
 
         Returns:
@@ -505,13 +539,14 @@ class OffloadingManager(ABC):
         trigger: StoreTrigger,
         drain: bool = False,
     ) -> PrepareStoreOutput | None:
-        """Prepare the given entries to be offloaded, each stored whole.
+        """Prepare the given entries to be offloaded.
         The given entries will be protected from eviction until
         on_step_end() completes the store.
 
         Args:
-            entries: the entries to store. An entry of more than one chunk is not
-                supported yet: managers assert against it.
+            entries: the entries to store. A manager that cannot hold entries of
+                more than one chunk (supports_multi_chunk) asserts against
+                them.
             req_context: per-request context (e.g. kv_transfer_params).
             trigger: why the connector asks for the store.
             drain: whether the store continues a finished request's tail. A
@@ -519,12 +554,12 @@ class OffloadingManager(ABC):
                 for it: the suffix cannot be hit without the prefix.
 
         Returns:
-            A PrepareStoreOutput indicating which entry keys need storing,
-            where to store them (LoadStoreSpec), and list of blocks that
-            were evicted as a result. A manager short on room may store
-            only some of the entries and report the rest's keys in
-            keys_to_retry, under the constraints documented on that field.
-            None is returned if the entries cannot be stored.
+            A PrepareStoreOutput answering the chunk range to write for each
+            accepted entry, where to store them (LoadStoreSpec), and the list
+            of entries that were evicted as a result. A manager short on room
+            may store only part of an extending entry, or report the rest's
+            keys in keys_to_retry, under the constraints documented on that
+            field. None is returned if the entries cannot be stored.
 
         """
         pass

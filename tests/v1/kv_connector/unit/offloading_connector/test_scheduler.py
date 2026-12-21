@@ -4,7 +4,7 @@ import mmap
 import threading
 import weakref
 from array import array
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import FrozenInstanceError, replace
 from itertools import chain, repeat
 from types import SimpleNamespace
@@ -43,7 +43,12 @@ from tests.v1.kv_connector.unit.utils import (
     make_kv_cache_config,
     set_mtp_config,
 )
-from tests.v1.kv_offload.conftest import chunk_entries, entry_keys
+from tests.v1.kv_offload.conftest import (
+    chunk_entries,
+    chunk_ranges,
+    entry_keys,
+    stored_keys,
+)
 from tests.v1.spec_decode.utils import attach_speculator_config
 from vllm import SamplingParams
 from vllm.config import (
@@ -126,6 +131,8 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
 from vllm.v1.kv_offload.base import (
+    EntryHit,
+    EntryLookup,
     GPULoadStoreSpec,
     LookupResult,
     Medium,
@@ -173,7 +180,7 @@ def _as_batched(lookup):
     """Adapt a per-key lookup to the manager's batched signature."""
 
     def batched(keys, req_context, **kwargs):
-        return [lookup(key, req_context) for key in keys]
+        return [EntryLookup(lookup(key, req_context)) for key in keys]
 
     return batched
 
@@ -182,9 +189,16 @@ def _lookup_all(result: LookupResult):
     """Manager lookup side effect answering `result` for every key."""
 
     def batched(keys, req_context, **kwargs):
-        return [result] * len(keys)
+        return [EntryLookup(result, 1 if result is LookupResult.HIT else 0)] * len(keys)
 
     return batched
+
+
+def _unit_hits(
+    sources: Mapping[OffloadKey, CacheHitSource],
+) -> dict[OffloadKey, EntryHit]:
+    """A commit_hits answer for whole single-chunk entries."""
+    return {key: EntryHit(source, 1) for key, source in sources.items()}
 
 
 def test_admission_builds_only_requested_offload_keys():
@@ -399,7 +413,7 @@ def test_swa_offload_window_covers_unaligned_hit(
     )
     assert store is not None and not store.evicted_keys
     manager.complete_store(
-        store.keys_to_store, state.make_req_context(), trigger=StoreTrigger.ON_COMPUTE
+        stored_keys(store), state.make_req_context(), trigger=StoreTrigger.ON_COMPUTE
     )
     if left_state == "pending":
         assert (
@@ -1448,7 +1462,7 @@ def test_partial_tail_lookup_delays_duplicate_inflight_load():
     )
     assert stored is not None
     manager.complete_store(
-        stored.keys_to_store,
+        stored_keys(stored),
         first_state.make_req_context(),
         trigger=StoreTrigger.ON_COMPUTE,
     )
@@ -1503,7 +1517,7 @@ def test_deferred_load_does_not_leave_manager_locked():
         )
         assert stored is not None
         manager.complete_store(
-            stored.keys_to_store,
+            stored_keys(stored),
             req_status.make_req_context(),
             trigger=StoreTrigger.ON_COMPUTE,
         )
@@ -1732,7 +1746,7 @@ def _make_pending_attention_scheduler():
         )
         is not None
     )
-    assert manager.lookup([pending[0]], producer)[0] is LookupResult.HIT_PENDING
+    assert manager.lookup([pending[0]], producer)[0].result is LookupResult.HIT_PENDING
     return scheduler, request, manager, producer, pending
 
 
@@ -1742,7 +1756,7 @@ def test_pending_attention_outside_hit_keeps_shared_prefix_junction():
 
     assert scheduler.get_num_new_matched_tokens(request, 0) == (16, True)
     assert request.shared_prefix_boundary == 32
-    assert manager.lookup([pending[0]], producer)[0] is LookupResult.HIT_PENDING
+    assert manager.lookup([pending[0]], producer)[0].result is LookupResult.HIT_PENDING
 
 
 def test_pending_attention_bounds_the_junction_not_the_tail_search():
@@ -2331,7 +2345,7 @@ def test_refused_commit_loads_the_primary_tier_hit():
     def commit_hits(keys, req_context):
         if any(resident(key, req_context) is not LookupResult.HIT for key in keys):
             return None
-        return dict.fromkeys(keys, CacheHitSource.HOST)
+        return _unit_hits(dict.fromkeys(keys, CacheHitSource.HOST))
 
     manager = scheduler.manager
     _as_mock(manager.lookup).side_effect = _as_batched(lookup)
@@ -2368,9 +2382,9 @@ def test_committed_set_must_be_readable_before_the_hit_is_reported():
         return 10
 
     scheduler._lookup = walk  # type: ignore[method-assign]
-    _as_mock(manager.commit_hits).return_value = {
-        make_offload_key(b"h3", 0): CacheHitSource.HOST
-    }
+    _as_mock(manager.commit_hits).return_value = _unit_hits(
+        {make_offload_key(b"h3", 0): CacheHitSource.HOST}
+    )
     _as_mock(manager.lookup).reset_mock()
 
     assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
@@ -2506,9 +2520,9 @@ def test_skip_reading_after_deferred_commit_releases_commit():
     )
     manager = scheduler.manager
     scheduler._lookup = lambda rs, max_new=None, *, probe: 10  # type: ignore[method-assign]
-    _as_mock(manager.commit_hits).return_value = {
-        make_offload_key(b"h3", 0): CacheHitSource.HOST
-    }
+    _as_mock(manager.commit_hits).return_value = _unit_hits(
+        {make_offload_key(b"h3", 0): CacheHitSource.HOST}
+    )
 
     assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
     assert req_status.load_sources
@@ -2533,7 +2547,9 @@ def test_empty_commit_keys_after_deferred_commit_releases_commit():
     manager = scheduler.manager
     commit_key = make_offload_key(b"h3", 0)
     scheduler._lookup = lambda rs, max_new=None, *, probe: 10  # type: ignore[method-assign]
-    _as_mock(manager.commit_hits).return_value = {commit_key: CacheHitSource.HOST}
+    _as_mock(manager.commit_hits).return_value = _unit_hits(
+        {commit_key: CacheHitSource.HOST}
+    )
 
     assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
     assert req_status.load_sources
@@ -2564,7 +2580,7 @@ def test_cold_zero_hit_and_deferred_none_preserve_commit_contract():
     # Pending commit followed by deferred None keeps committed plan intact.
     commit_sources = {make_offload_key(b"h3", 0): CacheHitSource.HOST}
     scheduler._lookup = lambda rs, max_new=None, *, probe: 10  # type: ignore[method-assign]
-    _as_mock(manager.commit_hits).return_value = commit_sources
+    _as_mock(manager.commit_hits).return_value = _unit_hits(commit_sources)
     assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
 
     _as_mock(manager.commit_hits).reset_mock()
@@ -2692,11 +2708,15 @@ def test_partial_lookup_defers_only_for_viable_pending_boundary(
     }
 
     def lookup(keys, req_context):
-        return [
+        results = [
             (pending_result if get_offload_group_idx(key) == 0 else required_result)
             if key in boundary_keys
             else LookupResult.MISS
             for key in keys
+        ]
+        return [
+            EntryLookup(result, 1 if result is LookupResult.HIT else 0)
+            for result in results
         ]
 
     _as_mock(scheduler.manager.lookup).side_effect = lookup
@@ -2711,9 +2731,9 @@ def test_deferred_load_keeps_its_plan_live():
     request, req_status = _make_anchored_partial_tail_request(
         scheduler, {0: {b"h3", b"h4", b"h6"}, 1: {b"h4", b"h6"}}
     )
-    _as_mock(scheduler.manager.commit_hits).return_value = {
-        make_offload_key(b"h3", 0): CacheHitSource.HOST
-    }
+    _as_mock(scheduler.manager.commit_hits).return_value = _unit_hits(
+        {make_offload_key(b"h3", 0): CacheHitSource.HOST}
+    )
     assert scheduler.get_num_new_matched_tokens(request, 0)[0]
     assert req_status.load_sources
     output = MagicMock()
@@ -2736,7 +2756,7 @@ def test_commit_map_becomes_the_load_sources():
         scheduler, {0: {b"h3", b"h4", b"h6"}, 1: {b"h4", b"h6"}}
     )
     sources = {make_offload_key(b"h3", 0): CacheHitSource.DISK}
-    _as_mock(scheduler.manager.commit_hits).return_value = sources
+    _as_mock(scheduler.manager.commit_hits).return_value = _unit_hits(sources)
 
     assert scheduler.get_num_new_matched_tokens(request, 0)[0]
     assert req_status.load_sources == sources
@@ -2907,7 +2927,7 @@ def test_partial_lookup_keeps_tail_below_longer_attention_prefix(
     )
     assert store is not None
     scheduler.manager.complete_store(
-        store.keys_to_store, context, trigger=StoreTrigger.ON_COMPUTE
+        stored_keys(store), context, trigger=StoreTrigger.ON_COMPUTE
     )
     if pending_anchor:
         assert (
@@ -3168,7 +3188,7 @@ def test_cache_reset_holds_promotions_until_flushed_jobs_report(promotes):
         # The engine must keep stepping until the flushed jobs report, even
         # with no request left: the flush still has to reach the workers.
         assert scheduler.has_requests()
-        assert manager.lookup([key], ctx)[0] is LookupResult.MISS
+        assert manager.lookup([key], ctx)[0].result is LookupResult.MISS
         output = scheduler.schedule()
         meta = output.kv_connector_metadata
         assert isinstance(meta, OffloadingConnectorMetadata)
@@ -3176,7 +3196,7 @@ def test_cache_reset_holds_promotions_until_flushed_jobs_report(promotes):
         _report_jobs(scheduler, output, flushed)
 
         assert not scheduler.has_requests()
-        promoted = manager.lookup([key], ctx)[0] is not LookupResult.MISS
+        promoted = manager.lookup([key], ctx)[0].result is not LookupResult.MISS
         assert promoted is promotes
         manager.on_request_finished(ctx)
     finally:
@@ -3208,10 +3228,10 @@ def test_cache_reset_never_promotes_after_a_flushed_job_fails_fatally(
         _report_jobs(scheduler, scheduler.schedule(), flushed)
 
         assert not scheduler.has_requests()
-        assert manager.lookup([key], ctx)[0] is LookupResult.MISS
+        assert manager.lookup([key], ctx)[0].result is LookupResult.MISS
         assert scheduler.reset_prefix_cache(reset_connector=True)
         assert not scheduler.has_requests()
-        assert manager.lookup([key], ctx)[0] is LookupResult.MISS
+        assert manager.lookup([key], ctx)[0].result is LookupResult.MISS
         manager.on_request_finished(ctx)
     finally:
         scheduler.shutdown()
@@ -3911,7 +3931,8 @@ def test_drain_stores_what_fits_beside_the_requests_own_chunks(async_scheduling)
 
         def stored(req) -> list[bool]:
             return [
-                manager.lookup([make_offload_key(h, 0)], ctx)[0] is LookupResult.HIT
+                manager.lookup([make_offload_key(h, 0)], ctx)[0].result
+                is LookupResult.HIT
                 for h in req.block_hashes
             ]
 
@@ -3965,7 +3986,7 @@ def test_drain_declined_with_no_pending_work_is_abandoned(async_scheduling):
         assert request.is_finished()
         ctx = ReqContext(req_id="lookup")
         assert all(
-            manager.lookup([make_offload_key(h, 0)], ctx)[0] is LookupResult.MISS
+            manager.lookup([make_offload_key(h, 0)], ctx)[0].result is LookupResult.MISS
             for h in request.block_hashes
         )
     finally:
@@ -4405,7 +4426,8 @@ def test_scheduler_reports_lookup_async_delay_on_resolve(request_runner):
     results = iter([LookupResult.RETRY, LookupResult.MISS])
 
     def lookup(keys, req_context):
-        return [next(results)] * len(keys)
+        result = next(results)
+        return [EntryLookup(result, 1 if result is LookupResult.HIT else 0)] * len(keys)
 
     runner.manager.lookup.side_effect = lookup
     runner.manager.prepare_store.side_effect = lambda keys, req_context, trigger, **_: (
@@ -4646,7 +4668,7 @@ def test_promotion_hit_precedes_stored_event_translation(
             OffloadingEvent(keys=[key], medium=Medium.CPU, removed=False)
             for key in keys
         )
-        return [LookupResult.HIT] * len(keys)
+        return [EntryLookup(LookupResult.HIT, 1)] * len(keys)
 
     runner.manager.lookup.side_effect = lookup
     _report_raw_events(runner.manager, raw_events)
@@ -5569,16 +5591,16 @@ def test_sliding_window_chunk_with_null_block_is_not_stored(
         kv_cache_groups=kv_cache_groups,
     )
 
-    stored_keys: set[OffloadKey] = set()
+    stored_key_set: set[OffloadKey] = set()
 
     def store(entries, req_context, trigger, **_):
         keys = entry_keys(entries)
-        stored_keys.update(keys)
+        stored_key_set.update(keys)
         return generate_store_output(keys)
 
     runner.manager.lookup.side_effect = _as_batched(
         lambda key, req_context: (
-            LookupResult.HIT if key in stored_keys else LookupResult.MISS
+            LookupResult.HIT if key in stored_key_set else LookupResult.MISS
         )
     )
 
@@ -6339,7 +6361,7 @@ def test_swa_load_does_not_wait_for_unusable_pending_suffix(
     )
     assert ready is not None
     manager.complete_store(
-        ready.keys_to_store, state.make_req_context(), trigger=StoreTrigger.ON_COMPUTE
+        stored_keys(ready), state.make_req_context(), trigger=StoreTrigger.ON_COMPUTE
     )
     pending = manager.prepare_store(
         chunk_entries(swa[3:4]),
@@ -6658,7 +6680,8 @@ def test_full_attention_pending_store_fence(async_scheduling, shared_prefix):
     assert block_hash is not None
     scheduler.update_from_output(output, create_model_runner_output(scheduler.running))
     assert (
-        manager.lookup([key], state.make_req_context())[0] is LookupResult.HIT_PENDING
+        manager.lookup([key], state.make_req_context())[0].result
+        is LookupResult.HIT_PENDING
     )
 
     scheduler.finish_requests(request_a.request_id, RequestStatus.FINISHED_STOPPED)
@@ -6692,7 +6715,10 @@ def test_full_attention_pending_store_fence(async_scheduling, shared_prefix):
                 ),
             ),
         )
-        assert manager.lookup([key], state.make_req_context())[0] is LookupResult.HIT
+        assert (
+            manager.lookup([key], state.make_req_context())[0].result
+            is LookupResult.HIT
+        )
     else:
         assert b_block.block_hash != block_hash
         assert jobs <= (metadata.jobs_to_flush or set())
@@ -7109,7 +7135,7 @@ def test_store_job_preserves_order_and_deduplicates_keys(
         keys = entry_keys(entries)
         returned_keys.extend(keys)
         output = generate_store_output(keys)
-        output.keys_to_store.append(keys[0])
+        output.ranges.append(chunk_ranges(keys[:1])[0])
         return output
 
     runner.manager.prepare_store.side_effect = prepare_store
@@ -8097,7 +8123,9 @@ def test_swa_lookup_matches_stored_replay_tail(
     runner.scheduler.reset_prefix_cache()
     runner.new_request(token_ids=[0] * prompt_tokens)
     runner.manager.lookup.side_effect = lambda keys, ctx: [
-        LookupResult.HIT if (key, 0) in runner.offloaded else LookupResult.MISS
+        EntryLookup(LookupResult.HIT, 1)
+        if (key, 0) in runner.offloaded
+        else EntryLookup(LookupResult.MISS)
         for key in keys
     ]
     runner.run(decoded_tokens=[EOS_TOKEN_ID], expected_loaded=expected_blocks)
@@ -8287,10 +8315,10 @@ def test_shared_sliding_window_block_survives_delayed_store(
     )
     assert stored is not None
     manager.complete_store(
-        stored.keys_to_store, state.make_req_context(), trigger=StoreTrigger.ON_COMPUTE
+        stored_keys(stored), state.make_req_context(), trigger=StoreTrigger.ON_COMPUTE
     )
     # Pin every chunk so A's store cannot allocate and the cursor stays put.
-    manager.prepare_load(occupied, state.make_req_context())
+    manager.prepare_load(chunk_ranges(occupied), state.make_req_context())
 
     output = runner.scheduler.schedule()
     metadata = output.kv_connector_metadata
@@ -8323,7 +8351,7 @@ def test_shared_sliding_window_block_survives_delayed_store(
     assert all(group_state.block_ids[i] == bid for i, bid in shared)
     target_keys = {group_state.offload_keys[i // blocks_per_chunk] for i, _ in shared}
     assert all(
-        manager.lookup([key], state.make_req_context())[0] is LookupResult.MISS
+        manager.lookup([key], state.make_req_context())[0].result is LookupResult.MISS
         for key in target_keys
     )
 
@@ -8349,7 +8377,7 @@ def test_shared_sliding_window_block_survives_delayed_store(
         ),
     )
     assert all(
-        manager.lookup([key], state.make_req_context())[0] is LookupResult.HIT
+        manager.lookup([key], state.make_req_context())[0].result is LookupResult.HIT
         for key in target_keys
     )
 
@@ -8527,15 +8555,15 @@ def test_reset_cache_before_binding_the_kv_cache_manager(
         chunk_entries([key]), req_context, trigger=StoreTrigger.ON_COMPUTE
     )
     manager.complete_store([key], req_context, trigger=StoreTrigger.ON_COMPUTE)
-    assert manager.lookup([key], req_context)[0] is LookupResult.HIT
+    assert manager.lookup([key], req_context)[0].result is LookupResult.HIT
 
     if sliding_window:
         with pytest.raises(AssertionError, match="bind_core_block_ids"):
             connector.reset_cache()
-        assert manager.lookup([key], req_context)[0] is LookupResult.HIT
+        assert manager.lookup([key], req_context)[0].result is LookupResult.HIT
     else:
         assert connector.reset_cache()
-        assert manager.lookup([key], req_context)[0] is LookupResult.MISS
+        assert manager.lookup([key], req_context)[0].result is LookupResult.MISS
 
 
 @pytest.mark.parametrize("reset_running_requests", [False, True])
@@ -9519,16 +9547,16 @@ def test_sparse_swa_stores_and_loads_only_reachable_tails(
         ],
         retention_interval=0,
     )
-    stored_keys: set[OffloadKey] = set()
+    stored_key_set: set[OffloadKey] = set()
 
     def store(entries, req_context, trigger, **_):
         keys = entry_keys(entries)
-        stored_keys.update(keys)
+        stored_key_set.update(keys)
         return generate_store_output(keys)
 
     runner.manager.prepare_store.side_effect = store
     runner.manager.lookup.side_effect = lambda keys, req_context: [
-        LookupResult.HIT if key in stored_keys else LookupResult.MISS for key in keys
+        LookupResult.HIT if key in stored_key_set else LookupResult.MISS for key in keys
     ]
     conv_block_ids: list[int] = []
 
@@ -10048,7 +10076,7 @@ def test_sparse_mamba_decode_checkpoint_roundtrip(
 
         def cpu_hit(group, boundary):
             key = make_offload_key(producer.block_hashes[boundary // 16 - 1], group)
-            return manager.lookup([key], context)[0] is LookupResult.HIT
+            return manager.lookup([key], context)[0].result is LookupResult.HIT
 
         assert cpu_hit(1, 48)
         assert cpu_hit(0, attention_tokens)
@@ -10150,12 +10178,12 @@ def test_sparse_mamba_decode_checkpoint_fences_reuse(reuse_in_store_step):
                 and job.req_id == producer.request_id
             ]
         assert checkpoint_job in (meta.jobs_to_flush or ())
-        assert manager.lookup([key], context)[0] is LookupResult.HIT_PENDING
+        assert manager.lookup([key], context)[0].result is LookupResult.HIT_PENDING
         engine.update_from_output(
             reuse_step,
             _sparse_mamba_runner_output(consumer, {checkpoint_job, *meta.store_jobs}),
         )
-        assert manager.lookup([key], context)[0] is LookupResult.HIT
+        assert manager.lookup([key], context)[0].result is LookupResult.HIT
     finally:
         engine.shutdown()
 
@@ -10185,14 +10213,14 @@ def test_sparse_mamba_decode_checkpoint_reset_flushes_store():
             for job_id, job in jobs.items()
             if job.src_spec.block_ids.tolist() == [source.block_id]
         ]
-        assert manager.lookup([key], context)[0] is LookupResult.HIT_PENDING
+        assert manager.lookup([key], context)[0].result is LookupResult.HIT_PENDING
         _report_jobs(engine, output, set(jobs) - {job_id})
 
         assert engine.reset_connector_cache()
         output = engine.schedule()
         assert job_id in output.kv_connector_metadata.jobs_to_flush
         _report_jobs(engine, output, {job_id})
-        assert manager.lookup([key], context)[0] is LookupResult.MISS
+        assert manager.lookup([key], context)[0].result is LookupResult.MISS
         assert not engine.has_requests()
     finally:
         engine.shutdown()
@@ -10252,8 +10280,8 @@ def test_sparse_mamba_decode_checkpoint_stores_confirmed_boundary_in_flight_stop
         context = ReqContext(req_id="probe")
         prompt_key = make_offload_key(producer.block_hashes[2], 1)
         decode_key = make_offload_key(producer.block_hashes[5], 1)
-        assert manager.lookup([prompt_key], context)[0] is LookupResult.HIT
-        assert manager.lookup([decode_key], context)[0] is LookupResult.HIT
+        assert manager.lookup([prompt_key], context)[0].result is LookupResult.HIT
+        assert manager.lookup([decode_key], context)[0].result is LookupResult.HIT
     finally:
         engine.shutdown()
 

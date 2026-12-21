@@ -9,6 +9,9 @@ from typing_extensions import override
 
 from vllm.v1.kv_offload.base import (
     CacheEntry,
+    ChunkRange,
+    EntryHit,
+    EntryLookup,
     LoadStoreSpec,
     Locality,
     LookupResult,
@@ -80,7 +83,7 @@ class FSOffloadingManager(OffloadingManager):
         req_context: ReqContext,
         *,
         record_sync: bool = True,
-    ) -> Sequence[LookupResult]:
+    ) -> Sequence[EntryLookup]:
         results = [LookupResult.MISS] * len(keys)
         unprobed: list[int] = []
         for i, key in enumerate(keys):
@@ -107,24 +110,29 @@ class FSOffloadingManager(OffloadingManager):
                 self._index.move_to_end(key)
             else:
                 self._remember(key)
-        return results
+        # The file tier keeps one single-chunk entry per file.
+        return [
+            EntryLookup(result, 1 if result is LookupResult.HIT else 0)
+            for result in results
+        ]
 
     @override
     def commit_hits(
         self, keys: Collection[OffloadKey], req_context: ReqContext
-    ) -> Mapping[OffloadKey, CacheHitSource] | None:
+    ) -> Mapping[OffloadKey, EntryHit] | None:
         # Nothing to pin, and the bounded index may already have dropped a key
         # the lookup just found: trust the lookup, as a missing file fails the
         # load like any other read error.
         if not keys:
             return None
-        return dict.fromkeys(keys, CacheHitSource.DISK)
+        return {key: EntryHit(CacheHitSource.DISK, 1) for key in keys}
 
     @override
     def prepare_load(
-        self, keys: Collection[OffloadKey], req_context: ReqContext
+        self, ranges: Sequence[ChunkRange], req_context: ReqContext
     ) -> LoadStoreSpec:
-        return FSLoadStoreSpec(list(keys))
+        assert all(r.start == 0 and r.stop == 1 for r in ranges)
+        return FSLoadStoreSpec([r.key for r in ranges])
 
     @override
     def prepare_store(
@@ -144,7 +152,7 @@ class FSOffloadingManager(OffloadingManager):
         self._storing.update(keys_to_store)
         # Empty, not None: None counts as an allocation failure.
         return PrepareStoreOutput(
-            keys_to_store=keys_to_store,
+            ranges=[ChunkRange(key, 0, 1) for key in keys_to_store],
             store_spec=FSLoadStoreSpec(keys_to_store),
             evicted_keys=[],
         )

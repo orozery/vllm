@@ -19,6 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base import (  # noqa: E501
     StoreJobSink,
     StoreTriggerHandler,
+    stored_keys,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
     build_aligned_boundary_store_jobs,
@@ -302,11 +303,11 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 == (chunk_idx >= group_store_ranges[config_group_idx][1])
                 for key, (config_group_idx, chunk_idx) in key_chunks.items()
             ), "The keys to retry are not each group's offered keys from its cut"
-            assert retried_keys.isdisjoint(store_output.keys_to_store), (
+            assert retried_keys.isdisjoint(stored_keys(store_output)), (
                 "A key is both stored and retried"
             )
 
-        if not store_output.keys_to_store:
+        if not stored_keys(store_output):
             for config_group_idx, (_, num_chunks) in enumerate(group_store_ranges):
                 next_idxs[config_group_idx] = max(
                     next_idxs[config_group_idx], num_chunks

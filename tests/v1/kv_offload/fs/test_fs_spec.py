@@ -6,7 +6,11 @@ import dataclasses
 
 import pytest
 
-from tests.v1.kv_offload.conftest import chunk_entries, make_offloading_config
+from tests.v1.kv_offload.conftest import (
+    chunk_entries,
+    make_offloading_config,
+    stored_keys,
+)
 from vllm.config.kv_transfer import KVCacheAccess, KVTransferConfig
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
@@ -97,7 +101,7 @@ def test_read_mode_does_not_gate_the_manager(tmp_path):
     )
 
     assert output is not None
-    assert output.keys_to_store == [key]
+    assert stored_keys(output) == [key]
 
 
 @pytest.mark.parametrize(
@@ -129,7 +133,7 @@ def test_store_events_need_the_global_and_tier_flags(
     stored, failed = make_offload_key(b"a", 0), make_offload_key(b"b", 0)
     ctx = ReqContext(req_id="r1", _offload_key_positions={stored: 16, failed: 32})
     trigger = StoreTrigger.ON_COMPUTE
-    manager.prepare_store([stored, failed], ctx, trigger=trigger)
+    manager.prepare_store(chunk_entries([stored, failed]), ctx, trigger=trigger)
 
     result = manager.on_step_end(
         StepEndContext(

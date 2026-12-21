@@ -35,7 +35,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import (
     CacheEntry,
+    ChunkRange,
     ConfigInfoMapping,
+    EntryHit,
+    EntryLookup,
     LoadStoreSpec,
     LookupResult,
     OffloadingEvent,
@@ -266,7 +269,7 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> PrepareStoreOutput | None:
         """Prepare a secondary-to-primary write. It has no store trigger."""
-        return self._prepare_store(keys, req_context)
+        return self._prepare_store([CacheEntry(key) for key in keys], req_context)
 
     def complete_write(
         self,
@@ -286,7 +289,8 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         Cascade reads and commit pins are implementation details of tiering,
         not request accesses, so they must not alter request-scoped recency.
         """
-        return self._prepare_load(keys, req_context, record_access=False)
+        ranges = [ChunkRange(key, 0, 1) for key in keys]
+        return self._prepare_load(ranges, req_context, record_access=False)
 
     def defer_write_release(self, keys: Collection[OffloadKey]) -> list[int]:
         """Fail pending writes like `complete_write(False)`, deferring the release.
@@ -298,17 +302,17 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         """
         chunk_ids: list[int] = []
         for key in keys:
-            chunk = self._chunks.get(key)
+            entry = self._entries.get(key)
             # Every key must still be pending, or a chunk the tier may still
             # write to would go unheld.
-            assert chunk is not None and not chunk.is_ready, (
-                f"defer_write_release: key {key!r} is not a pending write"
+            assert entry is not None and entry.writing and entry.num_chunks == 1, (
+                f"defer_write_release: key {key!r} is not a pending single-chunk write"
             )
             self._policy.remove(key)
-            del self._chunks[key]
-            self._retention.on_chunk_evicted(key)
-            self._deferred_release_chunk_ids.add(chunk.chunk_id)
-            chunk_ids.append(chunk.chunk_id)
+            del self._entries[key]
+            self._retention.on_entry_evicted(key)
+            self._deferred_release_chunk_ids.add(entry.chunks[0].chunk_id)
+            chunk_ids.append(entry.chunks[0].chunk_id)
         if chunk_ids and self.events is not None:
             self.events.append(
                 OffloadingEvent(
@@ -377,7 +381,12 @@ class _SecondaryTierFacingParent(ParentManager):
         keys: Sequence[OffloadKey],
         req_context: ReqContext,
     ) -> Sequence[LookupResult]:
-        return self._m.lookup(keys, req_context, exclude_tier_idx=self._origin_idx)
+        return [
+            entry_result.result
+            for entry_result in self._m.lookup(
+                keys, req_context, exclude_tier_idx=self._origin_idx
+            )
+        ]
 
     def claim_hits(
         self,
@@ -929,7 +938,7 @@ class TieringOffloadingManager(OffloadingManager):
         *,
         exclude_tier_idx: int | None = None,
         record_sync: bool = True,
-    ) -> Sequence[LookupResult]:
+    ) -> Sequence[EntryLookup]:
         """Check which of `keys` are offloaded and ready.
 
         Discovery only: nothing is promoted here; commit_hits() promotes a
@@ -969,7 +978,7 @@ class TieringOffloadingManager(OffloadingManager):
         self._maybe_process_finished_jobs()
         self._record_req_context(req_context)
 
-        results: list[LookupResult | None] = [None] * len(keys)
+        results: list[EntryLookup | None] = [None] * len(keys)
         unresolved: list[int] = []
 
         primary_label = self._metrics.primary_tier_label
@@ -980,17 +989,20 @@ class TieringOffloadingManager(OffloadingManager):
         # One batched probe is amortized across its keys, so the summed
         # per-key delays match per-key probing.
         per_key_duration = primary_duration / max(1, len(keys))
-        for idx, result in enumerate(primary_results):
+        for idx, entry_result in enumerate(primary_results):
             self._metrics.on_lookup(
                 req_context,
                 keys[idx],
                 primary_label,
-                result,
+                entry_result.result,
                 per_key_duration,
                 record_sync=record_sync,
             )
-            if result is LookupResult.HIT or result is LookupResult.HIT_PENDING:
-                results[idx] = result
+            if entry_result.result in (
+                LookupResult.HIT,
+                LookupResult.HIT_PENDING,
+            ):
+                results[idx] = entry_result
             else:
                 unresolved.append(idx)
 
@@ -998,11 +1010,11 @@ class TieringOffloadingManager(OffloadingManager):
         for idx in unresolved:
             key = keys[idx]
             if self._promotion_cannot_hit(key):
-                results[idx] = LookupResult.MISS
+                results[idx] = EntryLookup(LookupResult.MISS)
             elif key in self._inflight_promotion_keys:
-                results[idx] = LookupResult.HIT_PENDING
+                results[idx] = EntryLookup(LookupResult.HIT_PENDING)
             elif self._promotions_held:
-                results[idx] = LookupResult.MISS
+                results[idx] = EntryLookup(LookupResult.MISS)
             else:
                 still_unresolved.append(idx)
         unresolved = still_unresolved
@@ -1035,10 +1047,10 @@ class TieringOffloadingManager(OffloadingManager):
                     record_sync=record_sync,
                 )
                 if result is LookupResult.HIT:
-                    results[idx] = (
-                        LookupResult.MISS
-                        if req_context.req_id in self._promotion_failed_requests
-                        else LookupResult.HIT_PENDING
+                    # A secondary-only entry is readable once promoted.
+                    pending = req_context.req_id not in self._promotion_failed_requests
+                    results[idx] = EntryLookup(
+                        LookupResult.HIT_PENDING if pending else LookupResult.MISS
                     )
                 else:
                     if result is LookupResult.RETRY:
@@ -1047,8 +1059,10 @@ class TieringOffloadingManager(OffloadingManager):
             unresolved = still_unresolved
 
         for idx in unresolved:
-            results[idx] = LookupResult.RETRY if idx in retried else LookupResult.MISS
-        out: list[LookupResult] = []
+            results[idx] = EntryLookup(
+                LookupResult.RETRY if idx in retried else LookupResult.MISS
+            )
+        out: list[EntryLookup] = []
         for value in results:
             assert value is not None, "lookup left a key unresolved"
             out.append(value)
@@ -1057,7 +1071,7 @@ class TieringOffloadingManager(OffloadingManager):
     @override
     def commit_hits(
         self, keys: Collection[OffloadKey], req_context: ReqContext
-    ) -> Mapping[OffloadKey, CacheHitSource] | None:
+    ) -> Mapping[OffloadKey, EntryHit] | None:
         """Record the set a request will read and return its provenance.
 
         Promotes every key held only by a secondary tier, all or nothing: if
@@ -1124,7 +1138,8 @@ class TieringOffloadingManager(OffloadingManager):
             state.plan_sources.setdefault(key, CacheHitSource.HOST)
         if not to_promote:
             self._pin_readable(state, keys)
-        return {key: state.plan_sources[key] for key in keys}
+        # The tiering manager composes single-chunk tiers only.
+        return {key: EntryHit(state.plan_sources[key], 1) for key in keys}
 
     def _pin_readable(self, state: RequestState, keys: Collection[OffloadKey]) -> None:
         """Pin the plan's `keys` that are readable and not pinned yet."""
@@ -1134,10 +1149,10 @@ class TieringOffloadingManager(OffloadingManager):
         ]
         to_pin = [
             key
-            for key, result in zip(
+            for key, entry_result in zip(
                 candidates, self.primary_tier.lookup(candidates, req_context)
             )
-            if result is LookupResult.HIT
+            if entry_result.result is LookupResult.HIT
         ]
         if not to_pin:
             return
@@ -1209,7 +1224,7 @@ class TieringOffloadingManager(OffloadingManager):
         assert isinstance(store_spec, CPULoadStoreSpec)
 
         self._metrics.on_promotion_allocated(tier_idx, len(store_spec.chunk_ids))
-        return primary_write_result.keys_to_store, store_spec.chunk_ids
+        return [r.key for r in primary_write_result.ranges], store_spec.chunk_ids
 
     def _initiate_promotion(
         self,
@@ -1245,7 +1260,7 @@ class TieringOffloadingManager(OffloadingManager):
         primary, so it lands without another claim."""
         return (
             key in self._inflight_promotion_keys
-            or self.primary_tier.lookup([key], req_context)[0]
+            or self.primary_tier.lookup([key], req_context)[0].result
             is LookupResult.HIT_PENDING
         )
 
@@ -1414,7 +1429,7 @@ class TieringOffloadingManager(OffloadingManager):
     ) -> tuple[LookupResult, int | None]:
         """Where `key` is now, and the tier to promote it from if it is not
         resident. HIT_PENDING without a tier is a primary write in flight."""
-        result = self.primary_tier.lookup([key], req_context)[0]
+        result = self.primary_tier.lookup([key], req_context)[0].result
         if result is LookupResult.MISS and key in self._inflight_promotion_keys:
             # A queued promotion claims its primary slot when it materializes.
             return LookupResult.HIT_PENDING, None
@@ -1565,25 +1580,25 @@ class TieringOffloadingManager(OffloadingManager):
 
     @override
     def prepare_load(
-        self, keys: Collection[OffloadKey], req_context: ReqContext
+        self, ranges: Sequence[ChunkRange], req_context: ReqContext
     ) -> LoadStoreSpec:
-        """Prepare chunks to be loaded from primary tier to GPU.
+        """Prepare chunk ranges to be loaded from primary tier to GPU.
 
-        Callers only pass keys already confirmed HIT by lookup() earlier this
+        Callers only pass ranges already confirmed HIT by lookup() earlier this
         step.
 
         This increments ref_cnt on the chunks in the primary tier, protecting
         them from eviction during the transfer.
 
         Args:
-            keys: Chunks to prepare for loading.
+            ranges: Chunk ranges to prepare for loading.
             req_context: Per-request context.
 
         Returns:
             LoadStoreSpec for reading from primary tier.
 
         """
-        spec = self.primary_tier.prepare_load(keys, req_context)
+        spec = self.primary_tier.prepare_load(ranges, req_context)
         self._record_req_context(req_context)
         # The load now pins its own chunks; the plan's pins can go.
         self._release_plan(req_context.req_id)
@@ -1669,20 +1684,19 @@ class TieringOffloadingManager(OffloadingManager):
         if primary_result is None:
             return None
 
-        if primary_result.keys_to_store:
+        stored_keys = [chunk_range.key for chunk_range in primary_result.ranges]
+        if stored_keys:
             state.pending_primary_stores += 1
             # A queued promotion skips a key this store writes, so the store
             # holds that key's slot instead.
-            self._unallocated_promotion_keys.difference_update(
-                primary_result.keys_to_store
-            )
+            self._unallocated_promotion_keys.difference_update(stored_keys)
 
         # Step 3: For request-level tiers, cascade chunks already in primary
         request_level_tiers = state.request_level_tiers
         if request_level_tiers:
             # Keys to store cascade once stored, and keys to retry when offered
             # again.
-            deferred_keys = set(primary_result.keys_to_store)
+            deferred_keys = set(stored_keys)
             deferred_keys.update(primary_result.keys_to_retry)
             keys_already_in_primary = tuple(
                 u.key for u in entries if u.key not in deferred_keys
@@ -1715,7 +1729,8 @@ class TieringOffloadingManager(OffloadingManager):
         """
         state = self._req_state[req_context.req_id]
         ready_keys = []
-        for key, result in zip(keys, self.primary_tier.lookup(keys, req_context)):
+        for key, entry_result in zip(keys, self.primary_tier.lookup(keys, req_context)):
+            result = entry_result.result
             if result is LookupResult.HIT:
                 ready_keys.append(key)
             elif result is LookupResult.HIT_PENDING:
@@ -1816,7 +1831,7 @@ class TieringOffloadingManager(OffloadingManager):
         self, keys: Collection[OffloadKey], req_context: ReqContext
     ) -> None:
         """Hold the primary chunks: a late write may still reach them."""
-        self.primary_tier.quarantine_store(keys)
+        self.primary_tier.quarantine_store(keys, req_context)
         req_id = req_context.req_id
         state = self._get_req_state(req_context)
         assert state.pending_primary_stores > 0

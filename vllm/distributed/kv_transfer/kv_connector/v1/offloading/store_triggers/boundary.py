@@ -15,6 +15,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base import (  # noqa: E501
     StoreJobSink,
+    stored_keys,
 )
 from vllm.utils.math_utils import round_down
 from vllm.v1.kv_offload.base import GPULoadStoreSpec
@@ -139,7 +140,7 @@ def build_aligned_boundary_store_jobs(
                 sink.record_allocation_failure()
                 if store_output is None:
                     continue
-            if not store_output.keys_to_store:
+            if not stored_keys(store_output):
                 continue
 
             group_sizes = [0] * num_groups

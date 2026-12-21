@@ -17,6 +17,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base import (  # noqa: E501
     StoreJobSink,
     StoreTriggerHandler,
+    stored_keys,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
     build_aligned_boundary_store_jobs,
@@ -163,11 +164,12 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
             if store_output.keys_to_retry:
                 # A hand-off is not offered again.
                 sink.record_allocation_failure()
-            if not store_output.keys_to_store:
+            accepted_keys = stored_keys(store_output)
+            if not accepted_keys:
                 continue
 
             for group_config, key in zip(self._config.kv_group_configs, keys):
-                if key in store_output.keys_to_store:
+                if key in accepted_keys:
                     self._events_tracker.record_partial_store(
                         req, group_config, boundary, key
                     )
@@ -175,7 +177,7 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
             group_by_key = {
                 key: config_group_idx for config_group_idx, key in enumerate(keys)
             }
-            accepted_groups = [group_by_key[key] for key in store_output.keys_to_store]
+            accepted_groups = [group_by_key[key] for key in accepted_keys]
             group_sizes = [0] * len(self._config.kv_group_configs)
             block_indices = [0] * len(self._config.kv_group_configs)
             for config_group_idx in accepted_groups:
@@ -187,7 +189,7 @@ class OnHandoffStoreHandler(StoreTriggerHandler):
 
             sink.add_job(
                 req_id,
-                store_output.keys_to_store,
+                accepted_keys,
                 GPULoadStoreSpec(
                     source_blocks,
                     group_sizes=group_sizes,
