@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import bisect
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 
 from typing_extensions import override
@@ -57,6 +57,10 @@ class ARCCachePolicy(CachePolicy):
         - B1 hit: Recent access patterns matter more → increase T1.
         - B2 hit: Frequent access patterns matter more → decrease T1.
     """
+
+    # T1/T2 and the ghost lists are sized in entries, so a multi-chunk entry
+    # would skew the adaptation.
+    supports_multi_chunk = False
 
     def __init__(self, cache_capacity: int):
         super().__init__(cache_capacity)
@@ -279,7 +283,15 @@ class ARCCachePolicy(CachePolicy):
         self._indexes[in_t2][retained].discard(key)
 
     @override
-    def evict(self, n: int, protected: set[OffloadKey]) -> list[OffloadKey] | None:
+    def evict(
+        self,
+        n: int,
+        protected: set[OffloadKey],
+        *,
+        refreshed_before: Collection[OffloadKey] = (),
+    ) -> list[OffloadKey] | None:
+        # Single-chunk entries are never extended, so no refresh bound applies.
+        assert not refreshed_before
         if n <= 0:
             return []
         if n > len(self._evictable):

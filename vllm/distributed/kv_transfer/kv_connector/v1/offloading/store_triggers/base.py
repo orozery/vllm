@@ -26,6 +26,11 @@ from vllm.v1.kv_offload.base import (
 )
 
 
+def stored_keys(output: PrepareStoreOutput) -> list[OffloadKey]:
+    """The entry keys a store was accepted for, in offer order."""
+    return [chunk_range.key for chunk_range in output.ranges]
+
+
 class StoreJobSink(Protocol):
     """The scheduler's store-job intake for one handler, in one step.
 

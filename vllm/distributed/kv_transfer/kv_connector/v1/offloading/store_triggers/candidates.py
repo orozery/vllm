@@ -14,6 +14,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base import (  # noqa: E501
     StoreJobSink,
+    stored_keys,
 )
 from vllm.v1.core.kv_cache_coordinator import replay_boundaries
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -178,7 +179,7 @@ def add_store_job(
     """Build the GPU spec and fencing lists for accepted keys and add the job."""
     req = req_status.req
     blocks_per_chunk = config.blocks_per_chunk
-    ordered_keys = tuple(dict.fromkeys(store_output.keys_to_store))
+    ordered_keys = tuple(dict.fromkeys(stored_keys(store_output)))
     keys_to_store = set(ordered_keys)
 
     store_chunks: list[list[tuple[int, OffloadKey]]] = [

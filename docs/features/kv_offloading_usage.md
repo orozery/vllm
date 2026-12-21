@@ -355,8 +355,12 @@ the CPU tier owns the chunk records and reports each entry's state through
 inserted non-evictable.
 
 Custom policies must implement `insert(self, key, num_chunks, req_context)`,
-`remove(self, key)`, and `evict(self, n, protected)`, which returns the keys of
+`remove(self, key)`, and
+`evict(self, n, protected, *, refreshed_before)`, which returns the keys of
 evictable entries holding at least `n` chunks, or `None` without changing state.
+`insert` is called again when a store extends an entry, to update its size and
+recency, and `evict` must not return an entry refreshed after any key in
+`refreshed_before`.
 The request context provides each key's token position through
 `get_offload_key_position(key)` so a policy can establish prefix ordering during
 insertion. Policies that do not

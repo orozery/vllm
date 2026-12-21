@@ -16,7 +16,7 @@ from tests.v1.kv_connector.unit.utils import (
     create_model_runner_output,
     create_vllm_config,
 )
-from tests.v1.kv_offload.conftest import entry_keys
+from tests.v1.kv_offload.conftest import chunk_ranges, entry_keys
 from vllm import SamplingParams
 from vllm.config import (
     KVEventsConfig,
@@ -924,7 +924,7 @@ def release_worker_region_on_shutdown(scheduler, region: SharedOffloadRegion) ->
 def generate_store_output(keys: Iterable[OffloadKey]):
     keys = list(keys)
     return PrepareStoreOutput(
-        keys_to_store=list(keys),
+        ranges=chunk_ranges(keys),
         store_spec=MockLoadStoreSpec(keys),
         evicted_keys=[],
     )

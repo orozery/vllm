@@ -337,7 +337,7 @@ class TestBackpressure:
 
         assert len(self.tier._held_jobs) == 2
         assert all(
-            self.primary._chunks.get(key).ref_cnt == int(key in self.tier.blocks)  # type: ignore[union-attr]
+            self.primary._entries[key].chunks[0].ref_cnt == int(key in self.tier.blocks)  # type: ignore[union-attr]
             for key in all_keys
         )
 
@@ -353,7 +353,9 @@ class TestBackpressure:
         self.tier.release_jobs()
         self._simulate_on_schedule_end()
         assert not self.manager._jobs
-        assert all(self.primary._chunks.get(key).ref_cnt == 0 for key in all_keys)  # type: ignore[union-attr]
+        assert all(
+            self.primary._entries[key].chunks[0].ref_cnt == 0 for key in all_keys
+        )  # type: ignore[union-attr]
 
     def test_ema_updates_on_store_completion(self, setup):
         bp = _ema_detector(self.tier)
@@ -516,7 +518,7 @@ class TestBackpressure:
 
         # Blocks should be in primary but NOT in secondary.
         for k in keys:
-            assert self.primary.lookup([k], _CTX)[0] is LookupResult.HIT
+            assert self.primary.lookup([k], _CTX)[0].result is LookupResult.HIT
         assert self.tier.get_num_blocks() == initial_blocks
 
     def test_stores_resume_after_pressure_clears(self, setup):
@@ -631,7 +633,7 @@ class TestBackpressure:
         # Lookups still find the blocks and the commit still promotes them.
         self.manager.on_new_request(_CTX)
         for b in blocks:
-            result = self.manager.lookup([b], _CTX)[0]
+            result = self.manager.lookup([b], _CTX)[0].result
             assert result is LookupResult.HIT_PENDING
         assert self.manager.commit_hits(blocks, _CTX) is not None
         assert self.manager._inflight_promotion_keys == set(blocks)
@@ -662,7 +664,7 @@ class TestBackpressure:
         keys = to_keys(range(910, 913))
         self._store_blocks(keys)
         assert self.tier.num_store_submissions == _BP_FAILURE_THRESHOLD
-        statuses = [self.primary._chunks.get(k) for k in keys]
+        statuses = [self.primary._entries[k].chunks[0] for k in keys]
         assert all(s is not None and s.ref_cnt == 0 for s in statuses)
 
 

@@ -36,8 +36,8 @@ class _RecordingCPUManager(CPUOffloadingManager):
         super().__init__(num_chunks=num_chunks)
         self.seen_store_triggers: list[StoreTrigger] = []
 
-    def _get_load_store_spec(self, keys, chunks):
-        return MockLoadStoreSpec(list(keys))
+    def _get_load_store_spec(self, chunks):
+        return MockLoadStoreSpec(list(chunks))
 
     def prepare_store(
         self,

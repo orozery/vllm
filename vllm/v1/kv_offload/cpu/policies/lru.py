@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from itertools import chain
 
 from typing_extensions import override
@@ -88,6 +88,8 @@ class LRUCachePolicy(CachePolicy):
     def insert(self, key: OffloadKey, num_chunks: int, req_context: ReqContext) -> None:
         if num_chunks > 1:
             self._sizes[key] = num_chunks
+        else:
+            self._sizes.pop(key, None)
         position = req_context.get_offload_key_position(key)
         if position is None:
             self._next_rank += 1
@@ -149,14 +151,24 @@ class LRUCachePolicy(CachePolicy):
         self._request_ranks.clear()
 
     @override
-    def evict(self, n: int, protected: set[OffloadKey]) -> list[OffloadKey] | None:
+    def evict(
+        self,
+        n: int,
+        protected: set[OffloadKey],
+        *,
+        refreshed_before: Collection[OffloadKey] = (),
+    ) -> list[OffloadKey] | None:
         if n <= 0:
             return []
 
+        limit = min(
+            (self._ranks[key] for key in refreshed_before if key in self._ranks),
+            default=None,
+        )
         selected: list[OffloadKey] = []
         num_selected_chunks = 0
-        for _, key in self._iter_evictable():
-            if key in protected:
+        for rank, key in self._iter_evictable():
+            if key in protected or (limit is not None and rank >= limit):
                 continue
             selected.append(key)
             num_selected_chunks += self._sizes.get(key, 1)

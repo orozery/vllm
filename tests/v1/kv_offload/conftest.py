@@ -3,11 +3,17 @@
 """Shared helpers for the KV offloading tests."""
 
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from types import SimpleNamespace
 from typing import Any
 
-from vllm.v1.kv_offload.base import CacheEntry, OffloadKey
+from vllm.v1.kv_offload.base import (
+    CacheEntry,
+    ChunkRange,
+    EntryHit,
+    OffloadKey,
+    PrepareStoreOutput,
+)
 from vllm.v1.kv_offload.config import (
     OffloadingCacheConfig,
     OffloadingConfig,
@@ -15,6 +21,7 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 
 def chunk_entries(keys: Iterable[OffloadKey]) -> list[CacheEntry]:
@@ -23,6 +30,23 @@ def chunk_entries(keys: Iterable[OffloadKey]) -> list[CacheEntry]:
 
 def entry_keys(entries: Iterable[CacheEntry]) -> list[OffloadKey]:
     return [entry.key for entry in entries]
+
+
+def chunk_ranges(keys: Iterable[OffloadKey]) -> list[ChunkRange]:
+    """One-chunk ranges of the given entry keys."""
+    return [ChunkRange(key, 0, 1) for key in keys]
+
+
+def stored_keys(output: PrepareStoreOutput) -> list[OffloadKey]:
+    """The entry keys a prepare_store answered a write range for."""
+    return [chunk_range.key for chunk_range in output.ranges]
+
+
+def entry_hits(
+    sources: Mapping[OffloadKey, CacheHitSource],
+) -> dict[OffloadKey, EntryHit]:
+    """A commit_hits answer for whole single-chunk entries."""
+    return {key: EntryHit(source, 1) for key, source in sources.items()}
 
 
 def elapse_p2p_retention_window(monkeypatch):

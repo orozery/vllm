@@ -11,19 +11,33 @@ without retention leases.
 import heapq
 import random
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 
 import pytest
 
 from tests.v1.kv_offload.cpu.helpers import insert_entry
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext, make_offload_key
-from vllm.v1.kv_offload.cpu.policies.base import (
-    CachePolicy,
-    ChunkStatus,
-    order_request_keys,
-)
+from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, order_request_keys
 from vllm.v1.kv_offload.cpu.policies.lru import LRUCachePolicy
 
 _HeapEntry = tuple[bool, tuple[int, int], OffloadKey]
+
+
+@dataclass
+class _EntryState:
+    """Caller-owned entry state, as the CPU manager tracks it."""
+
+    ready: bool
+    ref_cnt: int = 0
+    lease_cnt: int = 0
+
+    @property
+    def retained(self) -> bool:
+        return self.lease_cnt > 0
+
+    @property
+    def evictable(self) -> bool:
+        return self.ready and self.ref_cnt == 0
 
 
 class _HeapLRUReference(CachePolicy):
@@ -251,9 +265,8 @@ def test_lru_eviction_matches_heap_reference(seed: int):
     reference, policy = policies
     keyspace = [_key(i) for i in range(capacity * 3)]
     contexts: list[ReqContext] = []
-    # Chunk records, owned by the caller as in the CPU manager.
-    chunks: dict[OffloadKey, ChunkStatus] = {}
-    next_chunk_id = 0
+    # Entry records, owned by the caller as in the CPU manager.
+    chunks: dict[OffloadKey, _EntryState] = {}
 
     for op in range(800):
         if not contexts or rng.random() < 0.1:
@@ -277,17 +290,18 @@ def test_lru_eviction_matches_heap_reference(seed: int):
             )
             if key in chunks:
                 continue
-            chunk = chunks[key] = ChunkStatus(next_chunk_id)
-            next_chunk_id += 1
-            chunk.ref_cnt = 0 if rng.random() < 0.3 else -1
-            chunk.lease_cnt = rng.choice((0, 0, 0, 1, 2)) if with_retention else 0
+            entry = chunks[key] = _EntryState(ready=rng.random() < 0.3)
+            entry.lease_cnt = rng.choice((0, 0, 0, 1, 2)) if with_retention else 0
             for p in policies:
-                insert_entry(p, key, ctx, ready=chunk.is_ready, retained=chunk.retained)
+                insert_entry(p, key, ctx, ready=entry.ready, retained=entry.retained)
         elif kind < 0.42:
-            pending = sorted(k for k, c in chunks.items() if c.ref_cnt in (-1, 1))
+            pending = sorted(
+                k for k, u in chunks.items() if not u.ready or u.ref_cnt > 0
+            )
             if not pending:
                 continue
             key = rng.choice(pending)
+            chunks[key].ready = True
             chunks[key].ref_cnt = 0
             for p in policies:
                 p.mark_evictable(key)
@@ -326,7 +340,7 @@ def test_lru_eviction_matches_heap_reference(seed: int):
             for key in results[0] or ():
                 del chunks[key]
         elif kind < 0.995:
-            not_ready = sorted(k for k, c in chunks.items() if c.ref_cnt < 0)
+            not_ready = sorted(k for k, u in chunks.items() if not u.ready)
             if not not_ready:
                 continue
             key = rng.choice(not_ready)
@@ -343,9 +357,10 @@ def test_lru_eviction_matches_heap_reference(seed: int):
         _assert_index_invariant(policy)
 
     # Drain both policies completely: the full eviction order must match.
-    for key, chunk in chunks.items():
-        if chunk.ref_cnt != 0:
-            chunk.ref_cnt = 0
+    for key, entry in chunks.items():
+        if not entry.evictable:
+            entry.ready = True
+            entry.ref_cnt = 0
             for p in policies:
                 p.mark_evictable(key)
     n = len(chunks)

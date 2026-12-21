@@ -18,6 +18,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.base import (  # noqa: E501
     StoreJobSink,
     StoreTriggerHandler,
+    stored_keys,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.boundary import (  # noqa: E501
     build_aligned_boundary_store_jobs,
@@ -208,7 +209,7 @@ class OnPreemptionStoreHandler(StoreTriggerHandler):
         if store_output.keys_to_retry:
             # A preemption spill is not offered again.
             sink.record_allocation_failure()
-        if not store_output.keys_to_store:
+        if not stored_keys(store_output):
             return
 
         add_store_job(
