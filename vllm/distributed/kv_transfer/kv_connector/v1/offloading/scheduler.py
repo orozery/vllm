@@ -1777,6 +1777,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 req_status
             ):
                 req_status.add_boundary_tokens(end_tokens)
+        if self.config.supports_entries:
+            # The request's own prompt end ends the open segment: the store
+            # stops there under offload_prompt_only, and every later turn of
+            # the session ends a segment exactly there.
+            req_status.add_boundary_tokens(request.num_prompt_tokens)
         self._req_status[request.request_id] = req_status
         try:
             with self._manager_locked():

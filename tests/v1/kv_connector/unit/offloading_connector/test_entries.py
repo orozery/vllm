@@ -175,6 +175,22 @@ def test_preemption_point_becomes_a_boundary():
     assert list(req_status.entry_spans(0, 8)) == [(0, 3), (3, 6), (6, 8)]
 
 
+@pytest.mark.cpu_test
+def test_a_new_request_ends_its_open_segment_at_its_prompt_end():
+    """The store stops at the prompt end under offload_prompt_only, so the
+    lookup must not ask for a segment that runs past it to the request end."""
+    scheduler = _make_turn_scheduler()
+    request = create_request(num_tokens=128, block_size=16)
+    request.num_prompt_tokens = 96
+    request.kv_transfer_params = None
+    request.block_hashes = [BlockHash(f"h{idx}".encode()) for idx in range(8)]
+    scheduler.on_new_request(request)
+    req_status = scheduler._req_status[request.request_id]
+
+    assert req_status.boundary_chunks(0) == [0, 6]
+    assert list(req_status.entry_spans(0, 8)) == [(0, 6), (6, 8)]
+
+
 def test_local_boundaries_come_from_an_earlier_request_end():
     earlier = _make_turn_status(None, num_tokens=128)
     later = _make_turn_status(None, num_tokens=160)
