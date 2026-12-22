@@ -92,3 +92,9 @@ CachePolicyFactory.register_cache_policy(
 CachePolicyFactory.register_cache_policy(
     "slru", "vllm.v1.kv_offload.cpu.policies.slru", "SegmentedLRUCachePolicy"
 )
+CachePolicyFactory.register_cache_policy(
+    "hit_gated", "vllm.v1.kv_offload.cpu.policies.insertion", "HitGatedCachePolicy"
+)
+CachePolicyFactory.register_cache_policy(
+    "bip", "vllm.v1.kv_offload.cpu.policies.insertion", "BimodalCachePolicy"
+)

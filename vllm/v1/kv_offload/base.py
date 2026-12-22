@@ -113,6 +113,10 @@ class ReqContext:
     # Stable session identity the caller set on the request, if any. Keyword
     # only: a positional field here would shift `load_tier_filter`.
     session_id: str | None = field(default=None, kw_only=True)
+    # Whether the tier already served or reused any of this request's history
+    # before the current store. Insertion policies use it to keep a resident
+    # subset in place under cyclic reuse. Keyword only, like session_id.
+    history_hit: bool = field(default=False, kw_only=True)
     load_tier_filter: TierFilter = TierFilter.ALL
     # Scheduler's computed token count, including in-flight work.
     num_computed_tokens: int | None = None

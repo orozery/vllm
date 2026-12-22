@@ -72,6 +72,10 @@ class _RequestCacheAccess:
     # request finishes.
     stored_entries: dict[OffloadKey, EntryStatus] | None = None
     reused_keys: set[OffloadKey] = field(default_factory=set)
+    # Whether the tier served any of this request's history: commit_hits
+    # returned hits, so the connector loads them. The GPU holds the shared
+    # prefix, so this is history the tier supplied, not store-side reuse.
+    loaded_from_tier: bool = False
     store_miss_keys: set[OffloadKey] = field(default_factory=set)
     # Keys this request has counted toward store_threshold. Each counts once
     # per request: a retry of a failed offer, or a re-offer after preemption,
@@ -407,6 +411,7 @@ class CPUOffloadingManager(OffloadingManager):
         results = self.lookup(list(keys), req_context)
         if any(result.result is LookupResult.MISS for result in results):
             return None
+        self._get_request_cache_access(req_context).loaded_from_tier = True
         return {
             key: EntryHit(CacheHitSource.HOST, result.readable_chunks)
             for key, result in zip(keys, results)
@@ -527,6 +532,8 @@ class CPUOffloadingManager(OffloadingManager):
         # engine has not run on_schedule_end.
         self._retention.sweep_expired()
         state = self._get_request_cache_access(req_context)
+        # Let an insertion policy keep the subset that is already being served.
+        req_context = replace(req_context, history_hit=state.loaded_from_tier)
         keys = [entry.key for entry in entries]
         if self.counts is not None:
             self._record_accesses(keys, state.counted_keys)
