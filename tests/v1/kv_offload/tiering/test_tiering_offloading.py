@@ -1089,6 +1089,28 @@ class TestTieringOffloadingManager:
 
         parent.refresh_request.assert_called_once_with(ctx_b.req_id)
 
+    def test_finalizing_a_request_wakes_the_next_deferred(self, windowed_setup):
+        """A request that finishes gives its plan back, so the oldest waiting
+        request is asked to try again."""
+        parent = MagicMock()
+        self.manager._offloading_parent = parent
+        ctx_a = ReqContext(req_id="a")
+        ctx_b = ReqContext(req_id="b")
+        keys_a, keys_b = to_keys([0, 1]), to_keys([2, 3])
+        for key in (*keys_a, *keys_b):
+            self.secondary_tier1.chunks[key] = True
+        self._start_request(ctx_a)
+        self._start_request(ctx_b)
+        self._promote_and_land(keys_a, ctx_a)
+        assert self.manager.commit_hits(keys_b, ctx_b) is not None
+        assert ctx_b.req_id in self.manager._waiting
+
+        parent.reset_mock()
+        self.manager.on_request_finished(ctx_a)
+        self._simulate_on_schedule_end()
+
+        parent.refresh_request.assert_called_once_with(ctx_b.req_id)
+
     def test_backpressure_skip_sticks_for_the_request_prefix(self, manager_lock):
         """A cascade the tier's detector drops is not retried for later chunks
         of the same request, so the stored prefix keeps no holes."""
