@@ -83,6 +83,24 @@ def test_adaptive_prices_a_recompute_from_the_connector_rate():
     assert policy.recompute_seconds(1024) == 0.5
 
 
+def test_adaptive_prices_a_wait_from_the_measured_read_rate():
+    now = [0.0]
+    policy = AdaptivePacingPolicy(clock=lambda: now[0])
+    flow = FlowId(TransferFlow.LOAD, 0)
+    now[0] = 1.0
+    policy.on_job_finished(
+        JobSample(flow, num_bytes=1_000_000, elapsed_s=0.1, success=True)
+    )
+    policy.on_step(StepSample(step_s=0.05, consumed_bytes=0))
+    candidate = TransferCandidate("r", (TransferPart(flow, 1_000_000),))
+
+    eta = policy.transfer_seconds(candidate, 0)
+
+    # 1 MB at the measured 10 MB/s, plus the lead time.
+    assert eta is not None
+    assert eta >= 0.1
+
+
 def test_adaptive_cap_excludes_store_bytes_in_flight():
     policy = AdaptivePacingPolicy(cpu_capacity_bytes=64)
     book = ReservationBook()
