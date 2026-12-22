@@ -1456,9 +1456,9 @@ class TieringOffloadingManager(OffloadingManager):
                 queued.get(tier_idx, 0) + in_flight.get(tier_idx, 0)
             ) * self._chunk_size_bytes
             if pending > held:
-                # A release path already returned bytes a job still owns.
-                # Keep the invariant without crashing the engine; surfaced
-                # so the accounting gap can be fixed at its source.
+                # TEMP: a release path already returned bytes a job still
+                # owns. Surface it instead of crashing the engine; restore
+                # the assert once the source is fixed.
                 short = pending - held
                 pending = held
                 now = time.monotonic()
