@@ -2457,12 +2457,13 @@ class TieringOffloadingManager(OffloadingManager):
             self._last_wake_log = now
             logger.info(
                 "wake pass: waiting=%d oldest_age=%.2f admits=%d "
-                "window_skips=%d capacity_skips=%d",
+                "window_skips=%d capacity_skips=%d recompute=%.2fs/GB",
                 len(self._waiting),
                 now - min(self._waiting_since.values(), default=now),
                 self._admit_count,
                 self._window_skips,
                 self._capacity_skips,
+                self._admission_policy.recompute_seconds(1 << 30) or -1.0,
             )
             waits = sorted(self._admit_waits)
             self._admit_waits = []
