@@ -8,6 +8,7 @@ from collections.abc import Callable
 
 from typing_extensions import override
 
+from vllm.logger import init_logger
 from vllm.v1.kv_offload.admission.base import (
     Admission,
     Admit,
@@ -34,6 +35,8 @@ _Q_MAX = 0.99
 _Q_STEP = 0.005
 # The lead time before any latency is measured.
 _LEAD_START_S = 0.001
+
+logger = init_logger(__name__)
 
 
 class AdaptivePacingPolicy(TransferAdmissionPolicy):
@@ -69,6 +72,9 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         self._lead_from_above = 0.0
         self._recompute_bytes_per_s = 0.0
         self._window_bytes = 0.0
+        # The largest recent candidate, so the window holds a whole request.
+        self._candidate_bytes = SlidingMax()
+        self._last_window_log = 0.0
         self._demand = ConsumptionWindow()
         self._latency = SlidingQuantile()
         self._steps = SlidingQuantile()
@@ -102,6 +108,8 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
             elif flow is TransferFlow.LOAD:
                 load_bytes += part.num_bytes
         window = self.window_bytes()
+        if load_bytes:
+            self._candidate_bytes.add(self._clock(), float(load_bytes))
         if not load_bytes or window is None:
             return Admit()
         if self._cpu_capacity_bytes is not None:
@@ -142,7 +150,8 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
                 capacity.add(now, sample.num_bytes / sample.elapsed_s)
             return
         if sample.success:
-            self._latency.add(now, sample.elapsed_s)
+            if sample.plan_span:
+                self._latency.add(now, sample.elapsed_s)
             if tier is not None and sample.num_bytes:
                 # The rate a wait is priced at.
                 read = self._read_capacity.setdefault(tier, SlidingMax())
@@ -185,10 +194,31 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         self._lead_s = lead
         # Changes faster than one lead time are noise; keep two leads of history.
         self._demand.dropped(now - 2 * lead)
-        window = self._demand.quantile_bytes(lead, self._q) or 0
+        quantile = self._demand.quantile_bytes(lead, self._q) or 0
+        mean_rate = self._demand.rate_bytes_s(now, 4 * lead) or 0.0
+        # Consumption arrives in whole requests; over a short lead most
+        # intervals are empty, so a quantile alone can read zero. The mean
+        # rate spans the lumps, and one candidate's bytes let the window
+        # pipeline at all.
+        candidate = self._candidate_bytes.max(now, 4 * lead) or 0.0
+        window = max(quantile, mean_rate * lead) + candidate
         if self._cpu_capacity_bytes is not None:
             window = min(window, self._cpu_capacity_bytes)
         self._window_bytes = float(window)
+        if now - self._last_window_log >= 1.0:
+            self._last_window_log = now
+            logger.info(
+                "window: D=%.2fGB/s H=%.3fs L=%.3fs zero=%.2f q=%.2f "
+                "quantile=%.2fGB cand=%.2fGB -> %.2fGB",
+                mean_rate / 1e9,
+                lead,
+                latency,
+                self._demand.zero_fraction(lead),
+                self._q,
+                quantile / 1e9,
+                candidate / 1e9,
+                window / 1e9,
+            )
 
     @override
     def transfer_seconds(

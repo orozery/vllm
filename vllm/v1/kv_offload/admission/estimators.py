@@ -99,5 +99,32 @@ class ConsumptionWindow:
         idx = min(len(totals) - 1, max(0, math.ceil(q * len(totals)) - 1))
         return totals[idx]
 
+    def rate_bytes_s(self, now_s: float, window_s: float) -> float | None:
+        """Mean demand per second over the last `window_s`, as a ratio of sums.
+
+        Unlike a quantile, this spans the lumps a deep queue delivers.
+        """
+        cutoff = now_s - window_s
+        total = 0
+        first: float | None = None
+        last: float | None = None
+        for at_s, consumed, unmet in self._samples:
+            if at_s < cutoff:
+                continue
+            total += consumed + unmet
+            if first is None:
+                first = at_s
+            last = at_s
+        if first is None or last is None or last <= first:
+            return None
+        return total / (last - first)
+
+    def zero_fraction(self, lead_s: float) -> float:
+        """Share of `lead_s`-long intervals that carried no demand."""
+        totals = self._demand_over(lead_s)
+        if not totals:
+            return 0.0
+        return sum(1 for total in totals if total == 0) / len(totals)
+
     def clear(self) -> None:
         self._samples.clear()

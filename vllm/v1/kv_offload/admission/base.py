@@ -83,6 +83,9 @@ class JobSample:
     num_bytes: int
     elapsed_s: float
     success: bool
+    # The sample spans a whole plan's promotion, from its first job starting
+    # to its last landing; the latency that matters to the next request.
+    plan_span: bool = False
 
 
 @dataclass(frozen=True, slots=True)

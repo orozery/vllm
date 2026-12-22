@@ -568,6 +568,9 @@ class TieringOffloadingManager(OffloadingManager):
         # Requests the window or capacity deferred. A candidate is never
         # admitted past an older deferred one on the same flow.
         self._deferred_rank: dict[str, tuple[int, int]] = {}
+        # When each request's first promotion job started, for the plan-span
+        # latency a wait is priced with.
+        self._promotion_started: dict[str, float] = {}
         # When each waiting request first deferred, and why ("window" or
         # "capacity"); together they bound its wait.
         self._waiting_since: dict[str, float] = {}
@@ -818,6 +821,7 @@ class TieringOffloadingManager(OffloadingManager):
             return
 
         self._drop_promotion_keys({tier_idx: requested})
+        self._observe_plan_span(req_id, tier_idx, completed_job.success)
 
         self._admission_policy.on_job_finished(
             JobSample(
@@ -1217,7 +1221,9 @@ class TieringOffloadingManager(OffloadingManager):
                     state.plan_sources[key] = CacheHitSource.HOST
             elif result is LookupResult.HIT_PENDING:
                 unreadable = True
-                if source_tier is not None:
+                # A key already queued or in flight stays reserved; queuing
+                # it again would reserve its bytes twice.
+                if source_tier is not None and key not in self._inflight_promotion_keys:
                     to_promote.append((source_tier, key))
             else:
                 self._release_plan(req_id)
@@ -1303,6 +1309,7 @@ class TieringOffloadingManager(OffloadingManager):
         self._waiting_since.pop(req_id, None)
         self._deferred_rank.pop(req_id, None)
         self._defer_kind.pop(req_id, None)
+        self._promotion_started.pop(req_id, None)
         self._drop_unshared_queued_promotions(req_id)
 
     def _release_landed_promotions(self, req_id: str) -> None:
@@ -1682,6 +1689,34 @@ class TieringOffloadingManager(OffloadingManager):
             if key not in state.commit_pins
         )
 
+    def _observe_plan_span(self, req_id: str, tier_idx: int, success: bool) -> None:
+        """Report a request's whole promotion as one latency sample.
+
+        One job's service time understates a plan whose chunks the tier's
+        threads serialize, and admission wait is excluded because the clock
+        starts at the first job's submission.
+        """
+        if not success:
+            self._promotion_started.pop(req_id, None)
+            return
+        state = self._req_state.get(req_id)
+        if state is not None and any(
+            key in self._inflight_promotion_keys for key in state.plan_sources
+        ):
+            return
+        started = self._promotion_started.pop(req_id, None)
+        if started is None:
+            return
+        self._admission_policy.on_job_finished(
+            JobSample(
+                flow_id=FlowId(TransferFlow.LOAD, tier_idx),
+                num_bytes=0,
+                elapsed_s=time.monotonic() - started,
+                success=True,
+                plan_span=True,
+            )
+        )
+
     def _pin_for_plans(self, keys: Collection[OffloadKey]) -> None:
         """Pin newly readable chunks for every plan that committed them."""
         for state, plan_keys in self._plans_containing(keys):
@@ -1792,6 +1827,9 @@ class TieringOffloadingManager(OffloadingManager):
             self._register_job(job_metadata, tier_idx)
             try:
                 tier.submit_load(job_metadata)
+                self._promotion_started.setdefault(
+                    entry.req_context.req_id, time.monotonic()
+                )
             except Exception:
                 popped = self._pop_job(job_id)
                 if job_metadata.is_materialized():
