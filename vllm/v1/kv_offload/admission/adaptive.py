@@ -80,9 +80,10 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         self._demand = ConsumptionWindow()
         self._latency = SlidingQuantile()
         self._steps = SlidingQuantile()
-        # A tier's capacity is a maximum, not a quantile; measured per tier.
-        self._capacity: dict[int, SlidingMax] = {}
-        self._read_capacity: dict[int, SlidingMax] = {}
+        # Per-transfer bytes and service time per tier; a ratio of sums
+        # makes capacity robust to a small job's misleading rate.
+        self._write_samples: dict[int, deque[tuple[float, int, float]]] = {}
+        self._read_samples: dict[int, deque[tuple[float, int, float]]] = {}
         # Write service time per tier, for the cascade flow's own window.
         self._write_latency: dict[int, SlidingQuantile] = {}
         # Recent bytes read from and written to each tier, for the share floor.
@@ -197,8 +198,9 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         if sample.flow_id.flow is TransferFlow.STORE:
             # A tier's write capacity: the maximum observed while it works.
             if tier is not None and sample.success and sample.num_bytes:
-                capacity = self._capacity.setdefault(tier, SlidingMax())
-                capacity.add(now, sample.num_bytes / sample.elapsed_s)
+                samples = self._write_samples.setdefault(tier, deque())
+                samples.append((now, sample.num_bytes, sample.elapsed_s))
+                self._prune_samples(samples, now)
                 latency = self._write_latency.setdefault(tier, SlidingQuantile())
                 latency.add(now, sample.elapsed_s)
             return
@@ -208,9 +210,9 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
             if sample.plan_span or tier is None:
                 self._latency.add(now, sample.elapsed_s)
             if tier is not None and sample.num_bytes:
-                # The rate a wait is priced at.
-                read = self._read_capacity.setdefault(tier, SlidingMax())
-                read.add(now, sample.num_bytes / sample.elapsed_s)
+                samples = self._read_samples.setdefault(tier, deque())
+                samples.append((now, sample.num_bytes, sample.elapsed_s))
+                self._prune_samples(samples, now)
 
     @override
     def on_step(self, sample: StepSample) -> None:
@@ -307,10 +309,9 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
             if part.flow_id.flow is not TransferFlow.LOAD:
                 continue
             tier = part.flow_id.tier
-            capacity = self._read_capacity.get(tier) if tier is not None else None
             rate = (
-                capacity.max(self._clock(), 4 * max(self._lead_s, _LEAD_START_S), 1)
-                if capacity
+                self._sample_rate(self._read_samples.get(tier))
+                if tier is not None
                 else None
             )
             if not rate:
@@ -318,12 +319,26 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
             rates.append(rate)
         return min(rates) if rates else None
 
+    def _prune_samples(
+        self, samples: deque[tuple[float, int, float]], now: float
+    ) -> None:
+        cutoff = now - 4 * max(self._lead_s, _LEAD_START_S)
+        while len(samples) > _MIN_SAMPLES and samples[0][0] < cutoff:
+            samples.popleft()
+
+    @staticmethod
+    def _sample_rate(
+        samples: deque[tuple[float, int, float]] | None,
+    ) -> float | None:
+        if not samples:
+            return None
+        total_s = sum(elapsed for _, _, elapsed in samples)
+        total_bytes = sum(num for _, num, _ in samples)
+        return total_bytes / total_s if total_s > 0 else None
+
     def tier_capacity_bytes_s(self, tier: int) -> float | None:
         """The tier's measured write capacity in bytes per second, if seen."""
-        capacity = self._capacity.get(tier)
-        if capacity is None:
-            return None
-        return capacity.max(self._clock(), 4 * max(self._lead_s, _LEAD_START_S), 1)
+        return self._sample_rate(self._write_samples.get(tier))
 
     def _rate(self, samples: deque[tuple[float, int]] | None) -> float:
         """Bytes per second over whole steps inside the history window."""
