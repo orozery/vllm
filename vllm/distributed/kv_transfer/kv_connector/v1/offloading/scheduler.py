@@ -325,6 +325,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # Arrival order composes the scheduler rank with priority.
         self._arrival_counter = 0
         self._last_refresh_log = 0.0
+        self._last_walk_log = 0.0
         # Requests answering "not yet" until a refresh makes a walk useful.
         self._deferred_req_ids: set[ReqId] = set()
 
@@ -1158,15 +1159,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 reason = "no_lookup"
             elif req_status.transfer_jobs or req_status.load_failed:
                 reason = "busy"
-        now = time.monotonic()
-        if now - self._last_refresh_log >= 1.0 or reason is None:
-            self._last_refresh_log = now
-            logger.info(
-                "refresh %s: %s",
-                req_id,
-                reason or "walk",
-            )
         if reason is not None:
+            now = time.monotonic()
+            if now - self._last_refresh_log >= 1.0:
+                self._last_refresh_log = now
+                logger.info("refresh %s skipped: %s", req_id, reason)
             return
         assert req_status is not None
         req_status.awaiting_refresh = False
@@ -1177,8 +1174,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             _LookupProbe(scheduling=False),
         )
         now = time.monotonic()
-        if now - self._last_refresh_log >= 1.0:
-            self._last_refresh_log = now
+        if now - self._last_walk_log >= 1.0:
+            self._last_walk_log = now
             logger.info(
                 "refresh %s walk -> %s (waiting again=%s)",
                 req_id,

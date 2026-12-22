@@ -572,6 +572,8 @@ class TieringOffloadingManager(OffloadingManager):
         self._waiting_since: dict[str, float] = {}
         self._last_defer_log = 0.0
         self._last_wake_log = 0.0
+        self._deadline_skips = 0
+        self._admit_count = 0
 
         # set of keys being promoted
         self._inflight_promotion_keys: set[OffloadKey] = set()
@@ -1436,7 +1438,7 @@ class TieringOffloadingManager(OffloadingManager):
             self._deferred_rank.pop(req_id, None)
             self._waiting.pop(req_id, None)
             self._waiting_since.pop(req_id, None)
-            self._log_admission("deadline")
+            self._deadline_skips += 1
             return Skip()
         if any(other < rank for other in self._deferred_rank.values()):
             self._deferred_rank[req_id] = rank
@@ -1483,7 +1485,7 @@ class TieringOffloadingManager(OffloadingManager):
             )
             return Defer()
         self._deferred_rank.pop(req_id, None)
-        self._log_admission(f"admit keys={len(keys)}")
+        self._admit_count += 1
         return Admit()
 
     def _head_deadline_passed(
@@ -2361,10 +2363,11 @@ class TieringOffloadingManager(OffloadingManager):
         if now - self._last_wake_log >= 1.0:
             self._last_wake_log = now
             logger.info(
-                "wake pass: waiting=%d rate=%.1f head_waited=%.2f",
+                "wake pass: waiting=%d oldest_age=%.2f admits=%d skips=%d",
                 len(self._waiting),
-                self._admission_policy.recompute_seconds(1) or 0.0,
                 now - min(self._waiting_since.values(), default=now),
+                self._admit_count,
+                self._deadline_skips,
             )
         for req_id in sorted(self._waiting, key=self._waiting.__getitem__):
             self._offloading_parent.refresh_request(req_id)
