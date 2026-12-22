@@ -21,6 +21,36 @@ def test_demand_tracker_prices_recompute_from_scheduled_tokens():
     assert demand.recompute_bytes_per_s == 200.0
 
 
+def test_demand_tracker_caps_the_rate_at_the_step_token_budget():
+    now = [0.0]
+    tracker = DemandTracker(clock=lambda: now[0])
+
+    now[0] = 1.0
+    _, demand = tracker.take(
+        lead_time_s=0.5,
+        scheduled_tokens=100,
+        kv_bytes_per_token=2.0,
+        max_num_batched_tokens=20,
+    )
+
+    # One 100-token step cannot prefill faster than 20 tokens in that step.
+    assert demand.recompute_bytes_per_s == 40.0
+
+
+def test_demand_tracker_keeps_the_rate_through_an_idle_step():
+    now = [0.0]
+    tracker = DemandTracker(clock=lambda: now[0])
+
+    now[0] = 1.0
+    tracker.take(lead_time_s=0.5, scheduled_tokens=100, kv_bytes_per_token=2.0)
+    now[0] = 2.0
+    _, demand = tracker.take(
+        lead_time_s=0.5, scheduled_tokens=0, kv_bytes_per_token=2.0
+    )
+
+    assert demand.recompute_bytes_per_s == 200.0
+
+
 def test_demand_tracker_splits_unmet_demand_by_cause():
     now = [0.0]
     tracker = DemandTracker(clock=lambda: now[0])

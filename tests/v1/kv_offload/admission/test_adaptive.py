@@ -82,14 +82,6 @@ def test_adaptive_prices_a_recompute_from_the_connector_rate():
 
     assert policy.recompute_seconds(1024) == 0.5
 
-    # A step that schedules nothing must not erase the measured rate.
-    policy.on_demand(
-        DemandSample(
-            consumed_bytes=0, unmet_bytes=0, lead_time_s=0.1, recompute_bytes_per_s=0.0
-        )
-    )
-    assert policy.recompute_seconds(1024) == 0.5
-
 
 def test_adaptive_cap_excludes_store_bytes_in_flight():
     policy = AdaptivePacingPolicy(cpu_capacity_bytes=64)
