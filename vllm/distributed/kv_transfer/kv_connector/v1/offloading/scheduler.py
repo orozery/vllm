@@ -36,9 +36,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     _ConnectorMetricName,
     _TransferMetricName,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.segment_boundaries import (  # noqa: E501
-    SegmentBoundaryIndex,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     GroupOffloadConfig,
     RequestGroupState,
@@ -402,8 +399,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
 
         self._req_status: dict[ReqId, RequestOffloadState] = {}
-        # Earlier requests' segment ends, for requests without router hints.
-        self._segment_boundary_index = SegmentBoundaryIndex()
         # A preemption spill stores the recurrent states itself, so the eager
         # hand-off and finished-decode stores are off in that mode.
         store_handoffs = (
@@ -580,8 +575,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
     def _remove_request(self, req_id: ReqId) -> None:
         """Remove the state of a request, and tell each store handler."""
-        if self.config.supports_entries:
-            self._segment_boundary_index.record(self._req_status[req_id])
         del self._req_status[req_id]
         self._events_tracker.on_request_removed(req_id)
         for handler in self._store_handlers.values():
@@ -1770,17 +1763,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
             req=request,
             offloading_context=RequestOffloadingContext(),
         )
-        if self.config.supports_entries and not req_status.has_hint_boundaries:
-            # No hints: split where an earlier request's ends appear among
-            # this request's keys.
-            for _, end_tokens in self._segment_boundary_index.local_boundaries(
-                req_status
-            ):
-                req_status.add_boundary_tokens(end_tokens)
-        if self.config.supports_entries:
+        if self.config.supports_entries and req_status.has_hint_boundaries:
             # The request's own prompt end ends the open segment: the store
             # stops there under offload_prompt_only, and every later turn of
-            # the session ends a segment exactly there.
+            # the session ends a segment exactly there. A request without
+            # hints takes chunk boundaries instead.
             req_status.add_boundary_tokens(request.num_prompt_tokens)
         self._req_status[request.request_id] = req_status
         try:

@@ -110,6 +110,8 @@ def _is_segment_end(
     allow_open_end: bool,
 ) -> bool:
     """Whether a state at `boundary_tokens` is an entry the lookup can hit."""
+    if req_status.boundaries_by_chunk:
+        return True
     group = req_status.config.kv_group_configs[config_group_idx]
     chunk = boundary_tokens // group.tokens_per_chunk
     if chunk in req_status.boundary_chunks(config_group_idx):

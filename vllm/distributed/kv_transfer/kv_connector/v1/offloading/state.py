@@ -770,6 +770,12 @@ class RequestOffloadState:
         """The request's segment starts, in chunks of the config group."""
         return self._boundary_chunks.get(config_group_idx, [0])
 
+    @property
+    def boundaries_by_chunk(self) -> bool:
+        """Whether every chunk is a segment end: a request without hints takes
+        chunk boundaries, so it stores and looks up exactly as under `chunk`."""
+        return self.config.supports_entries and not self._has_hint_boundaries
+
     def add_boundary_tokens(self, tokens: int) -> None:
         """End the open segment at `tokens`, for example at a preemption."""
         if not self.config.supports_entries:
@@ -842,6 +848,10 @@ class RequestOffloadState:
         finishes, or a preemption adds a boundary.
         """
         group = self.config.kv_group_configs[config_group_idx]
+        if self.boundaries_by_chunk:
+            for chunk in range(num_chunks):
+                yield chunk, chunk + 1
+            return
         starts = self.boundary_chunks(config_group_idx)
         for idx, start in enumerate(starts):
             if start >= num_chunks:

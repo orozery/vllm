@@ -354,7 +354,11 @@ def select_store_entries(
         num_chunks = req_status.storable_chunks(
             group_config, group_state, num_offloadable_tokens
         )
-        boundary_starts = req_status.boundary_chunks(config_group_idx)
+        boundary_starts = (
+            range(num_chunks)
+            if req_status.boundaries_by_chunk
+            else req_status.boundary_chunks(config_group_idx)
+        )
         for idx, entry_start in enumerate(boundary_starts):
             if idx + 1 < len(boundary_starts):
                 entry_stop = boundary_starts[idx + 1]

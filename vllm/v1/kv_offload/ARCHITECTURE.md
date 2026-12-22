@@ -38,7 +38,7 @@ Native offload core
 | `OffloadingConnectorWorker` | Executes scheduler metadata: submits loads/stores, reports completions. Common code lives in `worker.py`; platform code sits behind an abstraction. | Eviction, hit policy, request scheduling. |
 | `OffloadingSpec` | Backend factory: creates one manager and one worker; declares capabilities. | Executing transfers or scheduling. |
 | `OffloadingManager` | Scheduler-side cache index over cache entries: one key to an ordered list of chunks, its stored prefix, refcounts, lookup/commit/prepare lifecycle, and the chunk ranges a load or store touches. | GPU memory, I/O, model layout, what a chunk means. |
-| Connector entry building (`RequestOffloadState`, `SegmentBoundaryIndex`) | Splits a request at boundaries (`segment_boundaries: chunk \| turn`), derives entry keys from the first and last chunk keys, and parses `kv_segment_ends` hints. | Tier internals, byte movement. |
+| Connector entry building (`RequestOffloadState`) | Splits a request at boundaries (`segment_boundaries: chunk \| turn`), derives entry keys from the first and last chunk keys, and parses `kv_segment_ends` hints. | Tier internals, byte movement. |
 | `OffloadingWorker` | Worker-side async transfer for exactly one medium. | Scheduling, eviction, hashes beyond the spec. |
 | CPU primary tier manager | Chunk pool and chunk records, refcounts, prepare/complete, eviction delegated to `CachePolicy`. Stays request-stateless where possible. | Secondary tiers, byte movement. |
 | `CachePolicy` | Eviction order over entry keys, from the evictability and lease state the manager reports. | Chunk records, bytes, requests, I/O. |

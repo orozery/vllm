@@ -21,9 +21,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     OffloadingConnectorScheduler,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.segment_boundaries import (
-    SegmentBoundaryIndex,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     RequestOffloadState,
     SchedulerOffloadConfig,
@@ -162,10 +159,16 @@ def test_turn_entries_follow_hint_boundaries():
     assert single.event_keys is None
 
 
-def test_turn_without_hints_is_one_open_entry():
+def test_turn_without_hints_takes_chunk_boundaries():
+    """A request without hints is stored and looked up exactly as under
+    `chunk`: one entry per chunk, each keyed by its chunk."""
     req_status = _make_turn_status(None)
-    assert req_status.boundary_chunks(0) == [0]
-    assert list(req_status.entry_spans(0, 4)) == [(0, 4)]
+    group_state = req_status.group_states[0]
+    assert req_status.boundaries_by_chunk
+    assert list(req_status.entry_spans(0, 4)) == [(0, 1), (1, 2), (2, 3), (3, 4)]
+    for chunk in range(4):
+        single = req_status.make_entry(0, chunk, chunk + 1, with_event_keys=False)
+        assert single.key == group_state.offload_keys[chunk]
 
 
 def test_preemption_point_becomes_a_boundary():
@@ -176,41 +179,20 @@ def test_preemption_point_becomes_a_boundary():
 
 
 @pytest.mark.cpu_test
-def test_a_new_request_ends_its_open_segment_at_its_prompt_end():
+def test_a_hinted_request_ends_its_open_segment_at_its_prompt_end():
     """The store stops at the prompt end under offload_prompt_only, so the
     lookup must not ask for a segment that runs past it to the request end."""
     scheduler = _make_turn_scheduler()
     request = create_request(num_tokens=128, block_size=16)
     request.num_prompt_tokens = 96
-    request.kv_transfer_params = None
+    request.kv_transfer_params = {"kv_segment_ends": [64]}
     request.block_hashes = [BlockHash(f"h{idx}".encode()) for idx in range(8)]
     scheduler.on_new_request(request)
     req_status = scheduler._req_status[request.request_id]
 
-    assert req_status.boundary_chunks(0) == [0, 6]
-    assert list(req_status.entry_spans(0, 8)) == [(0, 6), (6, 8)]
-
-
-def test_local_boundaries_come_from_an_earlier_request_end():
-    earlier = _make_turn_status(None, num_tokens=128)
-    later = _make_turn_status(None, num_tokens=160)
-    # Both requests share their first eight chunks (h0..h7).
-    index = SegmentBoundaryIndex()
-    index.record(earlier)
-
-    assert index.local_boundaries(later) == [(0, 128)]
-    assert index.local_boundaries(earlier) == [(0, 128)]
-
-
-def test_local_boundary_index_is_bounded():
-    earlier = _make_turn_status(None, num_tokens=128)
-    later = _make_turn_status(None, num_tokens=160)
-    index = SegmentBoundaryIndex(max_keys=1)
-    index.record(earlier)
-    # The prompt and request ends collapse onto one key here; a second
-    # request's end evicts it.
-    index.record(later)
-    assert index.local_boundaries(earlier) == []
+    # The hint at 64 and the request's own prompt end at 96.
+    assert req_status.boundary_chunks(0) == [0, 4, 6]
+    assert list(req_status.entry_spans(0, 8)) == [(0, 4), (4, 6), (6, 8)]
 
 
 def _make_turn_scheduler(num_chunks: int = 8) -> OffloadingConnectorScheduler:
@@ -238,15 +220,16 @@ def test_a_load_reads_the_committed_entry_after_a_preemption_boundary():
     pinned, not the entries the new boundary would build."""
     scheduler = _make_turn_scheduler()
     request = create_request(num_tokens=128, block_size=16)
-    request.kv_transfer_params = None
+    request.kv_transfer_params = {"kv_segment_ends": [64]}
     request.block_hashes = [BlockHash(f"h{idx}".encode()) for idx in range(8)]
     scheduler.on_new_request(request)
     req_status = scheduler._req_status[request.request_id]
-    committed_key = req_status.make_entry(
-        0, 0, req_status.open_end_chunk(0), with_event_keys=False
-    ).key
+    committed_keys = [
+        req_status.make_entry(0, start, stop, with_event_keys=False).key
+        for start, stop in req_status.entry_spans(0, req_status.open_end_chunk(0))
+    ]
 
-    # The GPU holds two chunks; the rest of the one open entry is offloadable.
+    # The GPU holds two chunks; the rest of the first segment is offloadable.
     external, _ = scheduler.get_num_new_matched_tokens(request, 32)
     assert external == 96
 
@@ -257,4 +240,4 @@ def test_a_load_reads_the_committed_entry_after_a_preemption_boundary():
         request, KVCacheBlocks(([KVCacheBlock(idx) for idx in range(8)],)), external
     )
     [load_job] = scheduler._current_batch_load_jobs.values()
-    assert load_job.src_spec.offload_keys == [committed_key]
+    assert load_job.src_spec.offload_keys == committed_keys

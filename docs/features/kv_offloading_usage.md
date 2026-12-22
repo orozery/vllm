@@ -81,11 +81,10 @@ onto one boundary; the last segment runs to the request's last full chunk,
 output included. Hints are advisory and untrusted: a malformed list is ignored
 with a debug log, and correctness never depends on it because a hit is checked by
 hash. The worst case is a boundary at every chunk, which is the `chunk` setting.
-Without hints, the connector takes boundaries from the instance's own history:
-the prompt and request ends of earlier requests whose keys appear among this
-request's, and the ends of its GPU prefix-cache and offload hits. A request with
-no matching history is one segment. Local boundaries are per instance and lost on
-restart.
+A hinted request also ends a segment at its own prompt end, because
+`offload_prompt_only` stops the store there. A request without hints takes
+`chunk` boundaries: one segment per chunk, so it stores and looks up exactly as
+under `segment_boundaries: chunk`.
 
 ## Hybrid attention and recurrent models
 
@@ -220,7 +219,7 @@ Use a separate `root_dir` for each weight version or give each version a distinc
 | `hipfile_max_io_threads` | no | `32` | direct storage | Thread pool size for the `hipfile` backend's hipFile calls. |
 | `block_size` | no | GPU block size | both | Offloaded block size in tokens; must be a multiple of the GPU block size. Mutually exclusive with `blocks_per_chunk`. |
 | `blocks_per_chunk` | no | `1` | both | Offloaded chunk size in GPU blocks; must be > 0. Alternative to `block_size` for models whose KV cache groups have different block sizes. |
-| `segment_boundaries` | no | `chunk` | both | Where the connector splits a request into cache entries: `chunk` puts a boundary after every chunk (one-chunk entries, today's per-block behavior); `turn` puts one after every segment, taken from `kv_segment_ends` hints or else the instance's own request history. See [Cache Entries and Turn Segments](#cache-entries-and-turn-segments). `turn` requires a manager that stores multi-chunk entries (the CPU tier with `eviction_policy="lru"`, or tiering when every secondary tier supports them, currently the filesystem tier), refuses `store_threshold` ≥ 2 and `prefix_cache_retention_interval`, and is refused until ON_OVERWRITE writes entry ranges. |
+| `segment_boundaries` | no | `chunk` | both | Where the connector splits a request into cache entries: `chunk` puts a boundary after every chunk (one-chunk entries, today's per-block behavior); `turn` puts one after every segment, taken from `kv_segment_ends` hints plus the request's own prompt end; a request without hints is stored exactly as under `chunk`. See [Cache Entries and Turn Segments](#cache-entries-and-turn-segments). `turn` requires a manager that stores multi-chunk entries (the CPU tier with `eviction_policy="lru"`, or tiering when every secondary tier supports them, currently the filesystem tier), refuses `store_threshold` ≥ 2 and `prefix_cache_retention_interval`, and is refused until ON_OVERWRITE writes entry ranges. |
 | `eviction_policy` | no | `lru` | both | Primary tier policy: built-in `lru`/`arc`, or a custom `CachePolicy` name (see [Custom Eviction Policies](#custom-eviction-policies)). |
 | `cache_policy_module_path` | no | — | both | Python import path for a custom `CachePolicy` not in the built-in registry. Required only when `eviction_policy` is not built-in and wasn't pre-registered via `CachePolicyFactory` (advanced). |
 | `store_threshold` | no | `0` | single-tier | Min lookups before a block is offloaded. Values ≥ 2 are rejected by `TieringOffloadingSpec`. |
