@@ -18,6 +18,9 @@ from tests.v1.kv_connector.unit.utils import create_request
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+    OffloadingConnectorScheduler,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.segment_boundaries import (
     SegmentBoundaryIndex,
 )
@@ -27,9 +30,16 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     SegmentBoundaries,
     parse_segment_ends,
 )
-from vllm.v1.core.kv_cache_utils import BlockHash
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_utils import BlockHash, KVCacheBlock
 from vllm.v1.kv_cache_interface import KVCacheConfig
-from vllm.v1.kv_offload.base import RequestOffloadingContext
+from vllm.v1.kv_offload.base import (
+    EntryHit,
+    EntryLookup,
+    LookupResult,
+    RequestOffloadingContext,
+)
+from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 
 def _make_config(
@@ -185,3 +195,49 @@ def test_local_boundary_index_is_bounded():
     # request's end evicts it.
     index.record(later)
     assert index.local_boundaries(earlier) == []
+
+
+def _make_turn_scheduler(num_chunks: int = 8) -> OffloadingConnectorScheduler:
+    """A turn-mode scheduler whose manager answers every lookup as readable."""
+    kv_cache_config = _make_kv_cache_config()
+    vllm_config = _make_vllm_config(extra_config={"segment_boundaries": "turn"})
+    spec = MockOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
+    scheduler = OffloadingConnectorScheduler(spec, vllm_config, kv_cache_config)
+
+    def lookup(keys, req_context, **kwargs):
+        return [EntryLookup(LookupResult.HIT, num_chunks) for _ in keys]
+
+    def commit(keys, req_context, **kwargs):
+        return {key: EntryHit(CacheHitSource.HOST, num_chunks) for key in keys}
+
+    scheduler.manager.lookup.side_effect = lookup
+    scheduler.manager.commit_hits.side_effect = commit
+    return scheduler
+
+
+@pytest.mark.cpu_test
+def test_load_reads_the_committed_entries_after_the_hit_adds_boundaries():
+    """The GPU and offload hit ends become boundaries after the commit, which
+    re-keys the entry the load covers. The load must read the committed entry,
+    not the entry the new boundaries would build."""
+    scheduler = _make_turn_scheduler()
+    request = create_request(num_tokens=128, block_size=16)
+    request.kv_transfer_params = None
+    request.block_hashes = [BlockHash(f"h{idx}".encode()) for idx in range(8)]
+    scheduler.on_new_request(request)
+    req_status = scheduler._req_status[request.request_id]
+    committed_key = req_status.make_entry(
+        0, 0, req_status.open_end_chunk(0), with_event_keys=False
+    ).key
+
+    # The GPU holds two chunks; the rest of the one open entry is offloadable.
+    external, _ = scheduler.get_num_new_matched_tokens(request, 32)
+    assert external == 96
+
+    # Both hit ends are boundaries now; the open entry is two entries.
+    assert req_status.boundary_chunks(0)[:2] == [0, 2]
+    scheduler.update_state_after_alloc(
+        request, KVCacheBlocks(([KVCacheBlock(idx) for idx in range(8)],)), external
+    )
+    [load_job] = scheduler._current_batch_load_jobs.values()
+    assert load_job.src_spec.offload_keys == [committed_key]
