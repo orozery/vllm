@@ -227,7 +227,12 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         self._lead_from_above = max(0.0, sample.lead_time_s)
         # The connector keeps its last measured rate through idle steps.
         self._recompute_bytes_per_s = sample.recompute_bytes_per_s
-        self._observe(now, sample.consumed_bytes, sample.unmet_bytes)
+        # A skipped hit was still demanded; compute served it instead.
+        self._observe(
+            now,
+            sample.consumed_bytes + sample.skipped_bytes,
+            sample.unmet_bytes,
+        )
 
     def _observe(self, now: float, consumed_bytes: int, unmet_bytes: int) -> None:
         self._demand.add(now, consumed_bytes, unmet_bytes)
@@ -295,6 +300,13 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
             if part.flow_id.flow is TransferFlow.LOAD
         )
         return (bytes_ahead + own_bytes) / rate + self._lead_s + self._lead_from_above
+
+    @override
+    def tier_bdp_bytes(self, candidate: TransferCandidate) -> float | None:
+        rate = self._read_bytes_s(candidate)
+        if not rate:
+            return None
+        return rate * self._lead_s
 
     @override
     def recompute_seconds(self, num_bytes: int) -> float | None:

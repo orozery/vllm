@@ -1592,6 +1592,12 @@ class TieringOffloadingManager(OffloadingManager):
                 budget_s = floor_s
         if budget_s is None:
             return False
+        # Never idle the tier: skipping is allowed only when admitted
+        # promotions already keep its bandwidth busy.
+        bdp = self._admission_policy.tier_bdp_bytes(candidate)
+        busy = len(self._inflight_promotion_keys) * self._chunk_size_bytes
+        if bdp is None or busy < bdp:
+            return False
         if kind == "capacity":
             since = self._waiting_since.get(req_id)
             expired = since is not None and time.monotonic() - since >= budget_s

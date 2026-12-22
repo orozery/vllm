@@ -32,6 +32,7 @@ class DemandTracker:
         self._consumed = 0
         self._unmet_by_load = 0
         self._unmet_by_secondary = 0
+        self._skipped = 0
         # Steps starved at least once by each cause; the sweep reads them.
         self.starved_by_load = 0
         self.starved_by_secondary = 0
@@ -52,6 +53,10 @@ class DemandTracker:
     def on_secondary_wait(self, num_bytes: int) -> None:
         self._unmet_by_secondary += num_bytes
 
+    def on_load_skipped(self, num_bytes: int) -> None:
+        """A hit served by recompute is still demand on the tier."""
+        self._skipped += num_bytes
+
     def take(
         self,
         lead_time_s: float,
@@ -65,12 +70,13 @@ class DemandTracker:
         self._step_started = now
         step = StepSample(
             step_s=step_s,
-            consumed_bytes=self._consumed,
+            consumed_bytes=self._consumed + self._skipped,
             unmet_bytes=self._unmet_by_load + self._unmet_by_secondary,
         )
         demand = DemandSample(
             consumed_bytes=self._consumed,
             unmet_bytes=self._unmet_by_secondary,
+            skipped_bytes=self._skipped,
             lead_time_s=lead_time_s,
             recompute_bytes_per_s=(
                 self._measure_rate(scheduled_tokens, step_s, max_num_batched_tokens)
@@ -90,6 +96,7 @@ class DemandTracker:
         self._consumed = 0
         self._unmet_by_load = 0
         self._unmet_by_secondary = 0
+        self._skipped = 0
         return step, demand
 
     def _measure_rate(

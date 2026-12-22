@@ -120,6 +120,8 @@ class DemandSample:
     # measured step time. Always defined once a step has run, so the mechanism
     # can bound a wait without any policy measurement.
     recompute_floor_bytes_per_s: float = 0.0
+    # Hit bytes a skip sent to recompute; still demand, served elsewhere.
+    skipped_bytes: int = 0
 
 
 class ReservationView(Protocol):
@@ -144,6 +146,14 @@ class TransferAdmissionPolicy(ABC):
 
         None when the policy has no measured compute rate and so cannot price
         a wait against a recompute.
+        """
+        return None
+
+    def tier_bdp_bytes(self, candidate: TransferCandidate) -> float | None:
+        """The tier's bandwidth-delay product for this candidate, if known.
+
+        In-flight promotion bytes below it mean the tier would sit idle, so a
+        skip must not be taken.
         """
         return None
 

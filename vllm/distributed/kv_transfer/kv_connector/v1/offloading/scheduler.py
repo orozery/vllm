@@ -1332,6 +1332,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 load_bytes,
                 req_status.req.request_id,
             )
+            self._demand.on_load_skipped(load_bytes)
             req_status.partial_tail_boundary = None
             req_status.load_sources = {}
             return 0
@@ -1356,6 +1357,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 len(keys),
                 req_status.req.request_id,
             )
+            self._demand.on_load_skipped(load_bytes)
             if probe.load_tier_filter is not _PRIMARY_ONLY:
                 primary_only = _LookupProbe(
                     scheduling=probe.scheduling, load_tier_filter=_PRIMARY_ONLY
