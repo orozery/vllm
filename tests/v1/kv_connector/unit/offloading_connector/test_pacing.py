@@ -37,6 +37,27 @@ def test_demand_tracker_caps_the_rate_at_the_step_token_budget():
     assert demand.recompute_bytes_per_s == 40.0
 
 
+def test_demand_tracker_floor_uses_the_longest_prefill_step():
+    now = [0.0]
+    tracker = DemandTracker(clock=lambda: now[0])
+
+    now[0] = 1.0
+    tracker.take(
+        0.5, scheduled_tokens=100, kv_bytes_per_token=2.0, max_num_batched_tokens=100
+    )
+    # A short step must not make the floor cheap.
+    now[0] = 1.1
+    tracker.take(
+        0.5, scheduled_tokens=100, kv_bytes_per_token=2.0, max_num_batched_tokens=100
+    )
+    _, demand = tracker.take(
+        0.5, scheduled_tokens=0, kv_bytes_per_token=2.0, max_num_batched_tokens=100
+    )
+
+    # 100 tokens in the longest (1 s) prefill step, x 2 bytes.
+    assert demand.recompute_floor_bytes_per_s == 200.0
+
+
 def test_demand_tracker_keeps_the_rate_through_an_idle_step():
     now = [0.0]
     tracker = DemandTracker(clock=lambda: now[0])
