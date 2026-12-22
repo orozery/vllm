@@ -577,6 +577,8 @@ class TieringOffloadingManager(OffloadingManager):
         self._capacity_skips = 0
         self._window_skips = 0
         self._admit_count = 0
+        # TEMP: wait times from first deferral to admission.
+        self._admit_waits: list[float] = []
 
         # set of keys being promoted
         self._inflight_promotion_keys: set[OffloadKey] = set()
@@ -1489,6 +1491,9 @@ class TieringOffloadingManager(OffloadingManager):
                 f"chunks={self.primary_tier._num_chunks}"
             )
             return Defer()
+        since = self._waiting_since.get(req_id)
+        if since is not None:
+            self._admit_waits.append(time.monotonic() - since)
         self._forget_deferral(req_id)
         self._admit_count += 1
         return Admit()
@@ -2417,6 +2422,19 @@ class TieringOffloadingManager(OffloadingManager):
                 self._window_skips,
                 self._capacity_skips,
             )
+            waits = sorted(self._admit_waits)
+            self._admit_waits = []
+            if waits:
+                logger.info(
+                    "admit waits: n=%d p50=%.2f p90=%.2f max=%.2f "
+                    "held_load=%.2fGB window=%.2fGB",
+                    len(waits),
+                    waits[len(waits) // 2],
+                    waits[min(len(waits) - 1, int(len(waits) * 0.9))],
+                    waits[-1],
+                    self._book.total_bytes(FlowId(TransferFlow.LOAD, 0)) / 1e9,
+                    (self._admission_policy.window_bytes() or 0) / 1e9,
+                )
         for req_id in sorted(self._waiting, key=self._waiting.__getitem__):
             self._offloading_parent.refresh_request(req_id)
             if req_id in self._waiting:
