@@ -5,6 +5,7 @@ from vllm.v1.kv_offload.admission.adaptive import AdaptivePacingPolicy
 from vllm.v1.kv_offload.admission.base import (
     Admit,
     Defer,
+    DemandSample,
     FlowId,
     JobSample,
     Skip,
@@ -64,6 +65,22 @@ def test_adaptive_policy_defers_a_busy_flow_past_its_window():
     assert isinstance(policy.admit(_candidate(1), book), Defer)
     # An idle flow admits whatever it is offered.
     assert isinstance(policy.admit(_candidate(1 << 20), ReservationBook()), Admit)
+
+
+def test_adaptive_prices_a_recompute_from_the_connector_rate():
+    policy = AdaptivePacingPolicy()
+    assert policy.recompute_seconds(1024) is None
+
+    policy.on_demand(
+        DemandSample(
+            consumed_bytes=0,
+            unmet_bytes=0,
+            lead_time_s=0.1,
+            recompute_bytes_per_s=2048.0,
+        )
+    )
+
+    assert policy.recompute_seconds(1024) == 0.5
 
 
 def test_adaptive_cap_excludes_store_bytes_in_flight():

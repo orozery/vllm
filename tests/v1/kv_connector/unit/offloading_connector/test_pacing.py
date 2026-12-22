@@ -8,6 +8,19 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.pacing import (
 )
 
 
+def test_demand_tracker_prices_recompute_from_scheduled_tokens():
+    now = [0.0]
+    tracker = DemandTracker(clock=lambda: now[0])
+
+    now[0] = 1.0
+    _, demand = tracker.take(
+        lead_time_s=0.5, scheduled_tokens=100, kv_bytes_per_token=2.0
+    )
+
+    # 100 tokens x 2 bytes in a 1 s step.
+    assert demand.recompute_bytes_per_s == 200.0
+
+
 def test_demand_tracker_splits_unmet_demand_by_cause():
     now = [0.0]
     tracker = DemandTracker(clock=lambda: now[0])
