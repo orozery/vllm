@@ -569,6 +569,7 @@ class TieringOffloadingManager(OffloadingManager):
         # admitted past an older deferred one on the same flow.
         self._deferred_rank: dict[str, tuple[int, int]] = {}
         self._wake_deferred = False
+        self._last_defer_log = 0.0
 
         # set of keys being promoted
         self._inflight_promotion_keys: set[OffloadKey] = set()
@@ -1430,6 +1431,7 @@ class TieringOffloadingManager(OffloadingManager):
         rank = self._rank_of(state)
         if any(other < rank for other in self._deferred_rank.values()):
             self._deferred_rank[req_id] = rank
+            self._log_admission("rank")
             return Defer()
         candidate = TransferCandidate(
             req_id=req_id,
@@ -1447,6 +1449,7 @@ class TieringOffloadingManager(OffloadingManager):
             if not isinstance(admission, Admit):
                 if isinstance(admission, Defer):
                     self._deferred_rank[req_id] = rank
+                    self._log_admission("window")
                 return admission
         num_evictable = sum(
             bool(self.primary_tier.is_evictable(key)) for key in residents
@@ -1459,9 +1462,27 @@ class TieringOffloadingManager(OffloadingManager):
                 self._deferred_rank.pop(req_id, None)
                 return Skip()
             self._deferred_rank[req_id] = rank
+            self._log_admission(
+                f"capacity needed={num_needed} available="
+                f"{self.primary_tier.get_num_available_chunks()} "
+                f"evictable={num_evictable} unallocated="
+                f"{len(self._unallocated_promotion_keys)} "
+                f"chunks={self.primary_tier._num_chunks}"
+            )
             return Defer()
         self._deferred_rank.pop(req_id, None)
         return Admit()
+
+    def _log_admission(self, detail: str) -> None:
+        """Temporary: one deferral diagnosis per second."""
+        now = time.monotonic()
+        if now - self._last_defer_log >= 1.0:
+            self._last_defer_log = now
+            logger.info(
+                "promotion admission defer: %s (waiting=%d)",
+                detail,
+                len(self._waiting),
+            )
 
     def _queue_promotion(
         self,
