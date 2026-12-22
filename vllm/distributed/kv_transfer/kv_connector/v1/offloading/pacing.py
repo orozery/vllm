@@ -39,9 +39,9 @@ class DemandTracker:
         # Prefill steps, for the compute rate a skipped transfer is priced at.
         self._rate_steps: deque[tuple[float, int]] = deque(maxlen=_RATE_STEPS)
         self._tokens_per_s = 0.0
-        # The last step that scheduled anything, so the token-budget floor is
-        # still priced while admission has stalled the scheduler.
-        self._step_s = 0.0
+        # Recent prefill step times. The floor uses the longest, so a short
+        # decode step never makes a recompute look nearly free.
+        self._prefill_step_s: deque[float] = deque(maxlen=_RATE_STEPS)
 
     def on_load_completed(self, num_bytes: int) -> None:
         self._consumed += num_bytes
@@ -77,8 +77,8 @@ class DemandTracker:
                 * kv_bytes_per_token
             ),
             recompute_floor_bytes_per_s=(
-                max_num_batched_tokens * kv_bytes_per_token / self._step_s
-                if max_num_batched_tokens and self._step_s
+                max_num_batched_tokens * kv_bytes_per_token / max(self._prefill_step_s)
+                if max_num_batched_tokens and self._prefill_step_s
                 else 0.0
             ),
         )
@@ -103,17 +103,17 @@ class DemandTracker:
         overstate.
         """
         if scheduled_tokens and step_s > 0:
-            self._step_s = step_s
+            self._prefill_step_s.append(step_s)
             self._rate_steps.append((step_s, scheduled_tokens))
         if self._rate_steps:
             total_s = sum(sample_s for sample_s, _ in self._rate_steps)
             total_tokens = sum(tokens for _, tokens in self._rate_steps)
             if total_s > 0:
                 self._tokens_per_s = total_tokens / total_s
-        if max_num_batched_tokens and self._step_s > 0:
+        if max_num_batched_tokens and self._prefill_step_s:
             # No burst can prefill faster than the token budget allows, one
             # step at a time; this also prices a recompute during a stall.
-            floor_rate = max_num_batched_tokens / self._step_s
+            floor_rate = max_num_batched_tokens / max(self._prefill_step_s)
             if not self._tokens_per_s or self._tokens_per_s > floor_rate:
                 self._tokens_per_s = floor_rate
         return self._tokens_per_s

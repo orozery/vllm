@@ -1594,6 +1594,11 @@ class TieringOffloadingManager(OffloadingManager):
             expired = since is not None and time.monotonic() - since >= budget_s
             if expired:
                 self._capacity_skips += 1
+                self._log_admission(
+                    f"capacity skip waited={time.monotonic() - (since or 0.0):.2f}"
+                    f"s price={budget_s:.3f}s"
+                    f" floor={self._recompute_floor_bytes_per_s / 1e9:.2f}GB/s"
+                )
             return expired
         eta = self._admission_policy.transfer_seconds(
             candidate, self._bytes_ahead(candidate)
