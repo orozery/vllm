@@ -22,6 +22,7 @@ Key Design Principles:
 import functools
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
@@ -575,6 +576,9 @@ class TieringOffloadingManager(OffloadingManager):
         self._promotion_started: dict[str, float] = {}
         # The mechanism's recompute price, independent of the policy.
         self._recompute_floor_bytes_per_s = 0.0
+        # Completed cascade jobs per tier: (time, bytes, service). The
+        # store window is the tier's bandwidth-delay product plus one batch.
+        self._store_samples: dict[int, deque[tuple[float, int, float]]] = {}
         # When each waiting request first deferred, and why ("window" or
         # "capacity"); together they bound its wait.
         self._waiting_since: dict[str, float] = {}
@@ -977,6 +981,14 @@ class TieringOffloadingManager(OffloadingManager):
                     self.primary_tier.complete_read(
                         transfer_job.keys, transfer_job.req_context
                     )
+                    samples = self._store_samples.setdefault(i, deque(maxlen=64))
+                    samples.append(
+                        (
+                            time.monotonic(),
+                            len(transfer_job.keys) * self._chunk_size_bytes,
+                            self._service_time(transfer_job, completed_job),
+                        )
+                    )
                     self._update_backpressure(tier, job_metadata, completed_job)
             if self._deferred_releases:
                 self._complete_deferred_releases(i)
@@ -1020,6 +1032,10 @@ class TieringOffloadingManager(OffloadingManager):
             refused=refused,
         )
         admission = self._admission_policy.admit(candidate, self._book)
+        if isinstance(admission, Admit) and self._store_window_full(
+            tier_idx, num_blocks
+        ):
+            admission = Defer()
         if isinstance(admission, Skip):
             if detector is not None:
                 # Record the drop only once the policy has had its say, so an
@@ -1027,6 +1043,28 @@ class TieringOffloadingManager(OffloadingManager):
                 detector.policy.on_store_skipped(num_blocks)
             self._mark_cascade_skip(req_context, tier_idx)
         return admission
+
+    def _store_window_full(self, tier_idx: int, num_blocks: int) -> bool:
+        """Whether one more cascade would exceed the tier's store window.
+
+        The window bounds admitted writes to the tier's bandwidth-delay
+        product plus this batch, so chunks awaiting a cascade stay ordinary
+        evictable cache entries instead of pinning the tier.
+        """
+        batch = num_blocks * self._chunk_size_bytes
+        held = self._book.flow_bytes(FlowId(TransferFlow.STORE, tier_idx))
+        samples = self._store_samples.get(tier_idx)
+        if not samples:
+            # Unmeasured: one batch in flight at a time.
+            return held > 0
+        total_service = sum(service for _, _, service in samples)
+        if total_service <= 0:
+            return True
+        rate = sum(bytes_ for _, bytes_, _ in samples) / total_service
+        services = sorted(service for _, _, service in samples)
+        service = services[len(services) // 2]
+        window = rate * service + batch
+        return held + batch > window
 
     def _mark_cascade_skip(self, req_context: ReqContext, tier_idx: int) -> None:
         """A skip sticks for the request's prefix: a hole is worth nothing."""
