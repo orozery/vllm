@@ -1176,6 +1176,15 @@ class OffloadingConnectorScheduler(OffloadingParent):
             req_status.last_max_num_new_tokens,
             _LookupProbe(scheduling=False),
         )
+        now = time.monotonic()
+        if now - self._last_refresh_log >= 1.0:
+            self._last_refresh_log = now
+            logger.info(
+                "refresh %s walk -> %s (waiting again=%s)",
+                req_id,
+                num_hit_tokens,
+                req_status.awaiting_refresh,
+            )
         if num_hit_tokens == 0:
             self._release_plan(req_status)
 

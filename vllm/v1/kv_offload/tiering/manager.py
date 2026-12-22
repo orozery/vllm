@@ -1483,6 +1483,7 @@ class TieringOffloadingManager(OffloadingManager):
             )
             return Defer()
         self._deferred_rank.pop(req_id, None)
+        self._log_admission(f"admit keys={len(keys)}")
         return Admit()
 
     def _head_deadline_passed(
