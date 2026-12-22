@@ -26,6 +26,7 @@ from vllm.v1.kv_offload.admission.estimators import (
     ConsumptionWindow,
     SlidingMax,
     SlidingQuantile,
+    aggregate_rate,
 )
 
 # `q` starts high and is trimmed slowly, inside these bounds.
@@ -305,13 +306,6 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         return (bytes_ahead + own_bytes) / rate + self._lead_s + self._lead_from_above
 
     @override
-    def tier_bdp_bytes(self, candidate: TransferCandidate) -> float | None:
-        rate = self._read_bytes_s(candidate)
-        if not rate:
-            return None
-        return rate * self._lead_s
-
-    @override
     def recompute_seconds(self, num_bytes: int) -> float | None:
         if not self._recompute_bytes_per_s:
             return None
@@ -345,11 +339,7 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
     def _sample_rate(
         samples: deque[tuple[float, int, float]] | None,
     ) -> float | None:
-        if not samples:
-            return None
-        total_s = sum(elapsed for _, _, elapsed in samples)
-        total_bytes = sum(num for _, num, _ in samples)
-        return total_bytes / total_s if total_s > 0 else None
+        return aggregate_rate(samples) if samples is not None else None
 
     def tier_capacity_bytes_s(self, tier: int) -> float | None:
         """The tier's measured write capacity in bytes per second, if seen."""

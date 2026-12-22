@@ -9,9 +9,35 @@ window is cheaper to get right than a bucketed approximation.
 
 import math
 from collections import deque
+from collections.abc import Sequence
 
 # Hard bound on a window's samples; the oldest leave first.
 _MAX_SAMPLES = 4096
+
+
+def aggregate_rate(
+    samples: Sequence[tuple[float, int, float]],
+) -> float | None:
+    """Tier throughput: bytes completed over the wall time it was busy.
+
+    Samples are (completion time, bytes, service time). Overlapping jobs make
+    the completion span shorter than the summed service, which is exactly the
+    parallelism the tier provides; a single per-job ratio would miss it.
+    """
+    if not samples:
+        return None
+    span = samples[-1][0] - samples[0][0]
+    wall = max(span, max(service for _, _, service in samples))
+    if wall <= 0:
+        return None
+    return sum(bytes_ for _, bytes_, _ in samples) / wall
+
+
+def median_service(samples: Sequence[tuple[float, int, float]]) -> float | None:
+    if not samples:
+        return None
+    services = sorted(service for _, _, service in samples)
+    return services[len(services) // 2]
 
 
 class SlidingMax:

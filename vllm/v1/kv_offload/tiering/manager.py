@@ -47,6 +47,10 @@ from vllm.v1.kv_offload.admission.base import (
     TransferPart,
 )
 from vllm.v1.kv_offload.admission.book import ReservationBook
+from vllm.v1.kv_offload.admission.estimators import (
+    aggregate_rate,
+    median_service,
+)
 from vllm.v1.kv_offload.admission.factory import create_policy
 from vllm.v1.kv_offload.base import (
     ConfigInfoMapping,
@@ -579,6 +583,9 @@ class TieringOffloadingManager(OffloadingManager):
         # Completed cascade jobs per tier: (time, bytes, service). The
         # store window is the tier's bandwidth-delay product plus one batch.
         self._store_samples: dict[int, deque[tuple[float, int, float]]] = {}
+        # Completed promotion transfers per tier, same shape: the tier's own
+        # read throughput and latency.
+        self._read_samples: dict[int, deque[tuple[float, int, float]]] = {}
         # When each waiting request first deferred, and why ("window" or
         # "capacity"); together they bound its wait.
         self._waiting_since: dict[str, float] = {}
@@ -1057,12 +1064,10 @@ class TieringOffloadingManager(OffloadingManager):
         if not samples:
             # Unmeasured: one batch in flight at a time.
             return held > 0
-        total_service = sum(service for _, _, service in samples)
-        if total_service <= 0:
+        rate = aggregate_rate(samples)
+        service = median_service(samples)
+        if not rate or not service:
             return True
-        rate = sum(bytes_ for _, bytes_, _ in samples) / total_service
-        services = sorted(service for _, _, service in samples)
-        service = services[len(services) // 2]
         window = rate * service + batch
         return held + batch > window
 
@@ -1631,10 +1636,21 @@ class TieringOffloadingManager(OffloadingManager):
         if budget_s is None:
             return False
         # Never idle the tier: skipping is allowed only when admitted
-        # promotions already keep its bandwidth busy.
-        bdp = self._admission_policy.tier_bdp_bytes(candidate)
+        # promotions already keep its bandwidth busy, using the tier's own
+        # throughput and latency.
+        tier = next(
+            (
+                part.flow_id.tier
+                for part in candidate.parts
+                if part.flow_id.flow is TransferFlow.LOAD
+            ),
+            None,
+        )
+        samples = self._read_samples.get(tier) if tier is not None else None
+        throughput = aggregate_rate(samples) if samples is not None else None
+        latency = median_service(samples) if samples is not None else None
         busy = len(self._inflight_promotion_keys) * self._chunk_size_bytes
-        if bdp is None or busy < bdp:
+        if throughput is None or latency is None or busy < throughput * latency:
             return False
         if kind == "capacity":
             since = self._waiting_since.get(req_id)
@@ -1823,11 +1839,20 @@ class TieringOffloadingManager(OffloadingManager):
         started = self._promotion_started.pop(req_id, None)
         if started is None:
             return
+        span_s = time.monotonic() - started
+        samples = self._read_samples.setdefault(tier_idx, deque(maxlen=64))
+        samples.append(
+            (
+                time.monotonic(),
+                len(state.plan_sources) * self._chunk_size_bytes if state else 0,
+                span_s,
+            )
+        )
         self._admission_policy.on_job_finished(
             JobSample(
                 flow_id=FlowId(TransferFlow.LOAD, tier_idx),
                 num_bytes=0,
-                elapsed_s=time.monotonic() - started,
+                elapsed_s=span_s,
                 success=True,
                 plan_span=True,
             )

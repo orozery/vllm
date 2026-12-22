@@ -149,14 +149,6 @@ class TransferAdmissionPolicy(ABC):
         """
         return None
 
-    def tier_bdp_bytes(self, candidate: TransferCandidate) -> float | None:
-        """The tier's bandwidth-delay product for this candidate, if known.
-
-        In-flight promotion bytes below it mean the tier would sit idle, so a
-        skip must not be taken.
-        """
-        return None
-
     def transfer_seconds(
         self, candidate: TransferCandidate, bytes_ahead: int
     ) -> float | None:
