@@ -1242,7 +1242,9 @@ class TieringOffloadingManager(OffloadingManager):
 
         for key in keys:
             state.plan_sources.setdefault(key, CacheHitSource.HOST)
-        if not to_promote:
+        if not unreadable:
+            # A plan that waits for data holds nothing: its readable chunks
+            # stay a cache entry, and a retry re-locates what survived.
             self._pin_readable(state, keys)
         return {key: state.plan_sources[key] for key in keys}
 
@@ -1636,6 +1638,8 @@ class TieringOffloadingManager(OffloadingManager):
     def _pin_for_plans(self, keys: Collection[OffloadKey]) -> None:
         """Pin newly readable chunks for every plan that committed them."""
         for state, plan_keys in self._plans_containing(keys):
+            if state.req_context.req_id in self._waiting:
+                continue
             self._pin_readable(state, plan_keys)
 
     def _find_secondary_copy(
