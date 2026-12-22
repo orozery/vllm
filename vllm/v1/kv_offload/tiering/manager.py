@@ -2199,6 +2199,8 @@ class TieringOffloadingManager(OffloadingManager):
             tier.on_request_finished(state.req_context)
         self._metrics.on_request_finished(state.req_context)
         del self._req_state[req_id]
+        # The request's pins and plan are gone; the next one in line may fit.
+        self._wake_deferred = True
         self._waiting.pop(req_id, None)
         self._deferred_rank.pop(req_id, None)
         self._promotion_failed_requests.discard(req_id)

@@ -1148,7 +1148,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return
         if req_status.req.is_finished():
             return
-        if req_status.deferred_lookup_start_time is None:
+        if req_status.deferred_lookup_start_time is None and not (
+            req_status.awaiting_refresh
+        ):
+            # A lookup in progress, or a poll that answered not yet.
             return
         if req_status.transfer_jobs or req_status.load_failed:
             return
