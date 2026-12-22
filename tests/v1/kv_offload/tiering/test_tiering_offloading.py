@@ -1105,6 +1105,8 @@ class TestTieringOffloadingManager:
         # Queued, then submitted: both retries must not reserve again.
         again = self.manager.commit_hits(keys, _CTX)
         assert again is not None and len(again) == len(keys)
+        # Still reported as the tier's pending hits, not as host hits.
+        assert set(again.values()) == {self.secondary_tier1.cache_hit_source}
         self._simulate_on_schedule_end()
         third = self.manager.commit_hits(keys, _CTX)
         assert third is not None and len(third) == len(keys)
