@@ -1203,6 +1203,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         # A recorded key can be evicted while the plan waits; check every key.
         to_promote: list[tuple[int, OffloadKey]] = []
+        unreadable = False
         for key in keys:
             result, source_tier = self._locate(key, req_context)
             if result is LookupResult.HIT:
@@ -1210,6 +1211,7 @@ class TieringOffloadingManager(OffloadingManager):
                     # The CPU copy became ready before the promotion finished.
                     state.plan_sources[key] = CacheHitSource.HOST
             elif result is LookupResult.HIT_PENDING:
+                unreadable = True
                 if source_tier is not None:
                     to_promote.append((source_tier, key))
             else:
@@ -1222,22 +1224,19 @@ class TieringOffloadingManager(OffloadingManager):
                 keys_by_tier.setdefault(tier_idx, []).append(key)
             admission = self._admit_promotions(state, keys_by_tier, residents=keys)
             if isinstance(admission, Skip):
-                self._waiting.pop(req_id, None)
-                self._waiting_since.pop(req_id, None)
-                self._deferred_rank.pop(req_id, None)
                 self._release_plan(req_id)
                 return None
             if isinstance(admission, Admit):
-                self._waiting.pop(req_id, None)
-                self._waiting_since.pop(req_id, None)
                 for tier_idx, key in to_promote:
                     self._queue_promotion(tier_idx, key, req_context)
-            else:
-                # A Defer keeps the plan unqueued: the tier sources returned
-                # below hold the keys pending, so the caller waits and commits
-                # again; the head is retried every step.
-                self._waiting[req_id] = self._rank_of(state)
-                self._waiting_since.setdefault(req_id, time.monotonic())
+        # An unreadable key, whichever tier owes it, leaves the plan waiting
+        # for a retry even when there is no promotion to queue.
+        if unreadable:
+            self._waiting[req_id] = self._rank_of(state)
+            self._waiting_since.setdefault(req_id, time.monotonic())
+        else:
+            self._waiting.pop(req_id, None)
+            self._waiting_since.pop(req_id, None)
         for tier_idx, key in to_promote:
             state.plan_sources[key] = self.secondary_tiers[tier_idx].cache_hit_source
 
