@@ -1351,6 +1351,15 @@ class TieringOffloadingManager(OffloadingManager):
         if unreadable:
             self._waiting[req_id] = self._rank_of(state)
             self._waiting_since.setdefault(req_id, time.monotonic())
+            if req_id not in self._deferred_rank:
+                # Waiting on a primary store is a deferral kind like any
+                # other; it gets the same deadline.
+                self._defer_kind[req_id] = "store"
+            if self._wait_deadline_expired(req_id, len(keys)):
+                # Load the readable prefix and prefill the rest instead of
+                # waiting for a store that may never allocate.
+                self._release_plan(req_id)
+                return None
         else:
             self._waiting.pop(req_id, None)
             self._waiting_since.pop(req_id, None)
@@ -1627,15 +1636,7 @@ class TieringOffloadingManager(OffloadingManager):
         recompute, and a cheaper transfer waits.
         """
         hit_bytes = len(residents) * self._chunk_size_bytes
-        budget_s = (
-            self._admission_policy.recompute_seconds(hit_bytes) if hit_bytes else None
-        )
-        if hit_bytes and self._recompute_floor_bytes_per_s:
-            # The floor guards liveness; a measured rate adds accuracy. The
-            # deadline is the longer of the two.
-            floor_s = hit_bytes / self._recompute_floor_bytes_per_s
-            if budget_s is None or floor_s > budget_s:
-                budget_s = floor_s
+        budget_s = self._wait_budget_s(hit_bytes)
         if budget_s is None:
             return False
         # Never idle the tier: skipping is allowed only when admitted
@@ -1683,6 +1684,28 @@ class TieringOffloadingManager(OffloadingManager):
         if skip:
             self._window_skips += 1
         return skip
+
+    def _wait_budget_s(self, hit_bytes: int) -> float | None:
+        """How long a head may wait before recomputing is cheaper.
+
+        A measured policy rate adds accuracy; the token-budget floor guards
+        liveness, so the deadline is the longer of the two.
+        """
+        budget_s = (
+            self._admission_policy.recompute_seconds(hit_bytes) if hit_bytes else None
+        )
+        if hit_bytes and self._recompute_floor_bytes_per_s:
+            floor_s = hit_bytes / self._recompute_floor_bytes_per_s
+            if budget_s is None or floor_s > budget_s:
+                budget_s = floor_s
+        return budget_s
+
+    def _wait_deadline_expired(self, req_id: str, num_keys: int) -> bool:
+        since = self._waiting_since.get(req_id)
+        if since is None:
+            return False
+        budget_s = self._wait_budget_s(num_keys * self._chunk_size_bytes)
+        return budget_s is not None and time.monotonic() - since >= budget_s
 
     def _bytes_ahead(self, candidate: TransferCandidate) -> int:
         """Bytes other requests hold on the candidate's flows."""
