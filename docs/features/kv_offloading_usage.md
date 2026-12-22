@@ -220,7 +220,7 @@ Use a separate `root_dir` for each weight version or give each version a distinc
 | `block_size` | no | GPU block size | both | Offloaded block size in tokens; must be a multiple of the GPU block size. Mutually exclusive with `blocks_per_chunk`. |
 | `blocks_per_chunk` | no | `1` | both | Offloaded chunk size in GPU blocks; must be > 0. Alternative to `block_size` for models whose KV cache groups have different block sizes. |
 | `segment_boundaries` | no | `chunk` | both | Where the connector splits a request into cache entries: `chunk` puts a boundary after every chunk (one-chunk entries, today's per-block behavior); `turn` puts one after every segment, taken from `kv_segment_ends` hints plus the request's own prompt end; a request without hints is stored exactly as under `chunk`. See [Cache Entries and Turn Segments](#cache-entries-and-turn-segments). `turn` requires a manager that stores multi-chunk entries (the CPU tier with `eviction_policy="lru"`, or tiering when every secondary tier supports them, currently the filesystem tier), refuses `store_threshold` ≥ 2 and `prefix_cache_retention_interval`, and is refused until ON_OVERWRITE writes entry ranges. |
-| `eviction_policy` | no | `lru` | both | Primary tier policy: built-in `lru`/`arc`, or a custom `CachePolicy` name (see [Custom Eviction Policies](#custom-eviction-policies)). |
+| `eviction_policy` | no | `lru` | both | Primary tier policy: built-in `lru`/`arc`/`slru`, or a custom `CachePolicy` name (see [Custom Eviction Policies](#custom-eviction-policies)). |
 | `cache_policy_module_path` | no | — | both | Python import path for a custom `CachePolicy` not in the built-in registry. Required only when `eviction_policy` is not built-in and wasn't pre-registered via `CachePolicyFactory` (advanced). |
 | `store_threshold` | no | `0` | single-tier | Min lookups before a block is offloaded. Values ≥ 2 are rejected by `TieringOffloadingSpec`. |
 | `max_tracker_size` | no | `64000` | single-tier | Max entries in the lookup tracker. |
@@ -364,7 +364,7 @@ A failed or partial store and a cache reset record nothing. All times use the mo
 
 ## Custom Eviction Policies
 
-`eviction_policy` resolves through `CachePolicyFactory` (`vllm/v1/kv_offload/cpu/policies/factory.py`), which pre-registers the built-in `lru` and `arc` policies.
+`eviction_policy` resolves through `CachePolicyFactory` (`vllm/v1/kv_offload/cpu/policies/factory.py`), which pre-registers the built-in `lru`, `arc` and `slru` policies. `slru` keeps a probation segment and a protected one (80% of the tier) and evicts probation first, so entries that are hit at least once survive a cyclic access pattern larger than the tier; unlike `arc` it accepts multi-chunk entries, so it can serve `segment_boundaries: turn`.
 
 ### Out-of-tree (recommended)
 
