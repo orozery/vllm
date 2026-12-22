@@ -961,6 +961,8 @@ class TieringOffloadingManager(OffloadingManager):
                     self.primary_tier.complete_read(
                         transfer_job.keys, transfer_job.req_context
                     )
+                    # The chunks are evictable again; the head may fit now.
+                    self._wake_deferred = True
                     self._update_backpressure(tier, job_metadata, completed_job)
             if self._deferred_releases:
                 self._complete_deferred_releases(i)
