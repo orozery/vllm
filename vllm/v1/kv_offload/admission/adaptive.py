@@ -35,10 +35,8 @@ _Q_MAX = 0.99
 _Q_STEP = 0.005
 # The lead time before any latency is measured.
 _LEAD_START_S = 0.001
-# Service and capacity measurements keep this much history regardless of the
-# lead time: a collapsed lead would otherwise empty every estimator window and
-# no latency could ever bootstrap the lead back up.
-_HISTORY_S = 30.0
+# Quantiles keep at least this many samples regardless of the lead time.
+_MIN_SAMPLES = 20
 
 logger = init_logger(__name__)
 
@@ -95,7 +93,9 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         """The current window, or the hard cap before any measurement."""
         if self._window_bytes:
             return int(self._window_bytes)
-        return self._cpu_capacity_bytes
+        # No measurement yet: hold one candidate, never the whole tier.
+        candidate = self._candidate_bytes.max(self._clock(), 4 * self._lead_s, 1)
+        return int(candidate) if candidate else None
 
     @override
     def lead_time_s(self) -> float:
@@ -154,16 +154,24 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         capacity = self.tier_capacity_bytes_s(tier)
         latency = self._write_latency.get(tier)
         service = (
-            latency.quantile(self._clock(), _HISTORY_S, self._q) if latency else None
+            latency.quantile(
+                self._clock(),
+                4 * max(self._lead_s, _LEAD_START_S),
+                self._q,
+                _MIN_SAMPLES,
+            )
+            if latency
+            else None
         )
-        if not capacity or not service:
-            return Admit()
-        read_rate = self._rate(self._reads.get(tier))
-        share = max((self._cascade_share or 0.0) * capacity, capacity - read_rate)
-        window = share * service + store_bytes
         held = book.flow_bytes(flow_id) - book.request_flow_bytes(
             candidate.req_id, flow_id
         )
+        if not capacity or not service:
+            # No measurement: one job in flight per tier, never unbounded.
+            return Defer() if held else Admit()
+        read_rate = self._rate(self._reads.get(tier))
+        share = max((self._cascade_share or 0.0) * capacity, capacity - read_rate)
+        window = share * service + store_bytes
         if held and held + store_bytes > window:
             return Defer()
         return Admit()
@@ -182,7 +190,9 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
             )
             recent = samples.setdefault(tier, deque())
             recent.append((now, sample.num_bytes))
-            while recent and recent[0][0] < now - _HISTORY_S:
+            while len(recent) > _MIN_SAMPLES and recent[0][0] < now - 4 * max(
+                self._lead_s, _LEAD_START_S
+            ):
                 recent.popleft()
         if sample.flow_id.flow is TransferFlow.STORE:
             # A tier's write capacity: the maximum observed while it works.
@@ -193,7 +203,9 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
                 latency.add(now, sample.elapsed_s)
             return
         if sample.success:
-            if sample.plan_span:
+            # The manager reports one span per plan; the connector has no
+            # plans, so its per-job transfers are the latency it sees.
+            if sample.plan_span or tier is None:
                 self._latency.add(now, sample.elapsed_s)
             if tier is not None and sample.num_bytes:
                 # The rate a wait is priced at.
@@ -228,22 +240,26 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
 
     def _resize(self, now: float) -> None:
         lead = self._lead_s
-        latency = self._latency.quantile(now, _HISTORY_S, self._q) or 0.0
-        step = self._steps.quantile(now, _HISTORY_S, self._q) or 0.0
+        # A window covers at least the newest samples the quantiles need.
+        window = 4 * max(self._lead_s, _LEAD_START_S)
+        latency = self._latency.quantile(now, window, self._q, _MIN_SAMPLES) or 0.0
+        step = self._steps.quantile(now, window, self._q, _MIN_SAMPLES) or 0.0
         lead = max(
             latency + step * (2 if self._extra_step else 1) + self._lead_from_above,
+            # The lead spans at least one step.
+            step * (2 if self._extra_step else 1),
             _LEAD_START_S,
         )
         self._lead_s = lead
         # Changes faster than one lead time are noise; keep two leads of history.
-        self._demand.dropped(now - max(2 * lead, _HISTORY_S))
+        self._demand.dropped(now - 4 * lead)
         quantile = self._demand.quantile_bytes(lead, self._q) or 0
-        mean_rate = self._demand.rate_bytes_s(now, max(4 * lead, _HISTORY_S)) or 0.0
+        mean_rate = self._demand.rate_bytes_s(now, 4 * lead, _MIN_SAMPLES) or 0.0
         # Consumption arrives in whole requests; over a short lead most
         # intervals are empty, so a quantile alone can read zero. The mean
         # rate spans the lumps, and one candidate's bytes let the window
         # pipeline at all.
-        candidate = self._candidate_bytes.max(now, 4 * lead) or 0.0
+        candidate = self._candidate_bytes.max(now, 4 * lead, 1) or 0.0
         window = max(quantile, mean_rate * lead) + candidate
         if self._cpu_capacity_bytes is not None:
             window = min(window, self._cpu_capacity_bytes)
@@ -251,10 +267,11 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         if now - self._last_window_log >= 1.0:
             self._last_window_log = now
             logger.info(
-                "window: D=%.2fGB/s H=%.3fs L=%.3fs zero=%.2f q=%.2f "
+                "window: D=%.2fGB/s H=%.3fs H2=%.3fs L=%.3fs zero=%.2f q=%.2f "
                 "quantile=%.2fGB cand=%.2fGB -> %.2fGB",
                 mean_rate / 1e9,
                 lead,
+                self._lead_from_above,
                 latency,
                 self._demand.zero_fraction(lead),
                 self._q,
@@ -291,7 +308,11 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
                 continue
             tier = part.flow_id.tier
             capacity = self._read_capacity.get(tier) if tier is not None else None
-            rate = capacity.max(self._clock(), _HISTORY_S) if capacity else None
+            rate = (
+                capacity.max(self._clock(), 4 * max(self._lead_s, _LEAD_START_S), 1)
+                if capacity
+                else None
+            )
             if not rate:
                 return None
             rates.append(rate)
@@ -302,15 +323,26 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         capacity = self._capacity.get(tier)
         if capacity is None:
             return None
-        return capacity.max(self._clock(), _HISTORY_S)
+        return capacity.max(self._clock(), 4 * max(self._lead_s, _LEAD_START_S), 1)
 
     def _rate(self, samples: deque[tuple[float, int]] | None) -> float:
-        """Bytes per second of the samples inside the history window."""
+        """Bytes per second over whole steps inside the history window."""
         if not samples:
             return 0.0
         now = self._clock()
-        total = sum(num for at, num in samples if at >= now - _HISTORY_S)
-        return total / _HISTORY_S
+        cutoff = now - 4 * max(self._lead_s, _LEAD_START_S)
+        keep = max(0, len(samples) - _MIN_SAMPLES)
+        items = [
+            (at, num)
+            for idx, (at, num) in enumerate(samples)
+            if at >= cutoff or idx >= keep
+        ]
+        if len(items) < 2:
+            return 0.0
+        span = items[-1][0] - items[0][0]
+        if span <= 0:
+            return 0.0
+        return sum(num for _, num in items) / span
 
     def _cascade_below_share(self, tier: int | None) -> bool:
         """Whether the floor admits a cascade on `tier` without its detector.

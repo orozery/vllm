@@ -27,9 +27,9 @@ class SlidingMax:
         if len(self._samples) > _MAX_SAMPLES:
             self._samples.popleft()
 
-    def max(self, now_s: float, window_s: float) -> float | None:
+    def max(self, now_s: float, window_s: float, min_samples: int = 0) -> float | None:
         cutoff = now_s - window_s
-        while self._samples and self._samples[0][0] < cutoff:
+        while len(self._samples) > min_samples and self._samples[0][0] < cutoff:
             self._samples.popleft()
         return self._samples[0][1] if self._samples else None
 
@@ -48,9 +48,11 @@ class SlidingQuantile:
         if len(self._samples) > _MAX_SAMPLES:
             self._samples.popleft()
 
-    def quantile(self, now_s: float, window_s: float, q: float) -> float | None:
+    def quantile(
+        self, now_s: float, window_s: float, q: float, min_samples: int = 0
+    ) -> float | None:
         cutoff = now_s - window_s
-        while self._samples and self._samples[0][0] < cutoff:
+        while len(self._samples) > min_samples and self._samples[0][0] < cutoff:
             self._samples.popleft()
         if not self._samples:
             return None
@@ -99,17 +101,22 @@ class ConsumptionWindow:
         idx = min(len(totals) - 1, max(0, math.ceil(q * len(totals)) - 1))
         return totals[idx]
 
-    def rate_bytes_s(self, now_s: float, window_s: float) -> float | None:
+    def rate_bytes_s(
+        self, now_s: float, window_s: float, min_samples: int = 0
+    ) -> float | None:
         """Mean demand per second over the last `window_s`, as a ratio of sums.
 
-        Unlike a quantile, this spans the lumps a deep queue delivers.
+        Unlike a quantile, this spans the lumps a deep queue delivers; the
+        newest `min_samples` are always included so the window spans whole
+        steps even when the lead time is short.
         """
         cutoff = now_s - window_s
+        keep_from = max(0, len(self._samples) - min_samples)
         total = 0
         first: float | None = None
         last: float | None = None
-        for at_s, consumed, unmet in self._samples:
-            if at_s < cutoff:
+        for idx, (at_s, consumed, unmet) in enumerate(self._samples):
+            if at_s < cutoff and idx < keep_from:
                 continue
             total += consumed + unmet
             if first is None:

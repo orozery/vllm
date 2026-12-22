@@ -1584,9 +1584,12 @@ class TieringOffloadingManager(OffloadingManager):
         budget_s = (
             self._admission_policy.recompute_seconds(hit_bytes) if hit_bytes else None
         )
-        if budget_s is None and hit_bytes and self._recompute_floor_bytes_per_s:
-            # No policy measurement needed: the token budget bounds it.
-            budget_s = hit_bytes / self._recompute_floor_bytes_per_s
+        if hit_bytes and self._recompute_floor_bytes_per_s:
+            # The floor guards liveness; a measured rate adds accuracy. The
+            # deadline is the longer of the two.
+            floor_s = hit_bytes / self._recompute_floor_bytes_per_s
+            if budget_s is None or floor_s > budget_s:
+                budget_s = floor_s
         if budget_s is None:
             return False
         if kind == "capacity":
