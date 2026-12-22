@@ -164,9 +164,9 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
             if latency
             else None
         )
-        held = book.flow_bytes(flow_id) - book.request_flow_bytes(
-            candidate.req_id, flow_id
-        )
+        # A cascade request gains nothing from excluding its own bytes: one
+        # request's batches would fill the tier by themselves.
+        held = book.flow_bytes(flow_id)
         if not capacity or not service:
             # No measurement: one job in flight per tier, never unbounded.
             return Defer() if held else Admit()
