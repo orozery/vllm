@@ -837,6 +837,7 @@ class TieringOffloadingManager(OffloadingManager):
             return
 
         self._drop_promotion_keys({tier_idx: requested})
+        self._observe_promotion_job(tier_idx, completed_job)
         self._observe_plan_span(req_id, tier_idx, completed_job.success)
 
         self._admission_policy.on_job_finished(
@@ -1654,21 +1655,31 @@ class TieringOffloadingManager(OffloadingManager):
         busy = len(self._inflight_promotion_keys) * self._chunk_size_bytes
         if throughput is None or latency is None or busy < throughput * latency:
             return False
-        if kind == "capacity":
+        eta = (
+            self._admission_policy.transfer_seconds(
+                candidate, self._bytes_ahead(candidate)
+            )
+            if kind != "capacity"
+            else None
+        )
+        if eta is None:
+            # Unpriced (a capacity shortage, or no measurement yet): the
+            # floor deadline still bounds the head's wait, whatever the kind.
             since = self._waiting_since.get(req_id)
             expired = since is not None and time.monotonic() - since >= budget_s
             if expired:
-                self._capacity_skips += 1
+                if kind == "capacity":
+                    self._capacity_skips += 1
+                else:
+                    self._window_skips += 1
                 self._log_admission(
-                    f"capacity skip waited={time.monotonic() - (since or 0.0):.2f}"
-                    f"s price={budget_s:.3f}s"
+                    f"{kind} deadline waited="
+                    f"{time.monotonic() - (since or 0.0):.2f}s"
+                    f" price={budget_s:.3f}s"
                     f" floor={self._recompute_floor_bytes_per_s / 1e9:.2f}GB/s"
                 )
             return expired
-        eta = self._admission_policy.transfer_seconds(
-            candidate, self._bytes_ahead(candidate)
-        )
-        skip = eta is not None and eta > budget_s
+        skip = eta > budget_s
         if skip:
             self._window_skips += 1
         return skip
@@ -1824,6 +1835,23 @@ class TieringOffloadingManager(OffloadingManager):
             if key not in state.commit_pins
         )
 
+    def _observe_promotion_job(self, tier_idx: int, completed_job: JobResult) -> None:
+        """Record a completed transfer for the tier's throughput estimate.
+
+        Jobs complete long before a whole plan, so this is what makes the
+        throughput known during bootstrap.
+        """
+        service = (
+            completed_job.transfer_time
+            if completed_job.transfer_time is not None
+            else 0.0
+        )
+        num_bytes = completed_job.transfer_bytes or 0
+        if not completed_job.success or num_bytes <= 0 or service <= 0:
+            return
+        samples = self._read_samples.setdefault(tier_idx, deque(maxlen=64))
+        samples.append((time.monotonic(), num_bytes, service))
+
     def _observe_plan_span(self, req_id: str, tier_idx: int, success: bool) -> None:
         """Report a request's whole promotion as one latency sample.
 
@@ -1843,14 +1871,6 @@ class TieringOffloadingManager(OffloadingManager):
         if started is None:
             return
         span_s = time.monotonic() - started
-        samples = self._read_samples.setdefault(tier_idx, deque(maxlen=64))
-        samples.append(
-            (
-                time.monotonic(),
-                len(state.plan_sources) * self._chunk_size_bytes if state else 0,
-                span_s,
-            )
-        )
         self._admission_policy.on_job_finished(
             JobSample(
                 flow_id=FlowId(TransferFlow.LOAD, tier_idx),
