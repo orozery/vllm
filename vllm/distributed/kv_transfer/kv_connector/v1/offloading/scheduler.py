@@ -9,6 +9,7 @@ from collections.abc import (
     Generator,
     Iterable,
     Iterator,
+    Mapping,
     Sequence,
 )
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -65,6 +66,7 @@ from vllm.v1.kv_offload.base import (
     CacheEntry,
     ChunkRange,
     CompletedTransfer,
+    EntryHit,
     EntryLookup,
     GPULoadStoreSpec,
     LoadStoreSpec,
@@ -1177,21 +1179,59 @@ class OffloadingConnectorScheduler(OffloadingParent):
         assert end_chunk_idx <= open_end, (
             f"request {req_status.req.request_id} loads chunks past its keyed tokens"
         )
-        spans = list(req_status.entry_spans(config_group_idx, open_end))
+        spans = [
+            (
+                entry_start,
+                entry_stop,
+                req_status.entry_key(
+                    config_group_idx, entry_start, entry_stop, group_state
+                ),
+            )
+            for entry_start, entry_stop in req_status.entry_spans(
+                config_group_idx, open_end
+            )
+        ]
         if group_config.is_recurrent:
             # Only the state at the loaded segment end is read.
             spans = [span for span in spans if span[1] <= end_chunk_idx][-1:]
+        return self._entry_ranges_in_spans(
+            config_group_idx, spans, start_chunk_idx, end_chunk_idx
+        )
+
+    def _committed_load_ranges(
+        self,
+        req_status: RequestOffloadState,
+        config_group_idx: int,
+        start_chunk_idx: int,
+        end_chunk_idx: int,
+    ) -> list[_EntryLoadRange]:
+        """The committed entry chunk ranges a load of chunks [start, end) reads."""
+        spans = [
+            (entry_start, entry_stop, key)
+            for group_idx, entry_start, entry_stop, key in req_status.load_entry_spans
+            if group_idx == config_group_idx
+        ]
+        return self._entry_ranges_in_spans(
+            config_group_idx, spans, start_chunk_idx, end_chunk_idx
+        )
+
+    def _entry_ranges_in_spans(
+        self,
+        config_group_idx: int,
+        spans: list[tuple[int, int, OffloadKey]],
+        start_chunk_idx: int,
+        end_chunk_idx: int,
+    ) -> list[_EntryLoadRange]:
+        """The chunk ranges of `(start, stop, key)` spans that a load of chunks
+        [start, end) reads."""
         ranges: list[_EntryLoadRange] = []
-        for entry_start, entry_stop in spans:
+        for entry_start, entry_stop, key in spans:
             if entry_start >= end_chunk_idx:
                 break
             lo = max(entry_start, start_chunk_idx)
             hi = min(entry_stop, end_chunk_idx)
             if hi <= lo:
                 continue
-            key = req_status.entry_key(
-                config_group_idx, entry_start, entry_stop, group_state
-            )
             ranges.append(
                 _EntryLoadRange(
                     ChunkRange(key, lo - entry_start, hi - entry_start),
@@ -1868,7 +1908,28 @@ class OffloadingConnectorScheduler(OffloadingParent):
             self.manager.commit_hits((), req_status.make_req_context())
             req_status.load_sources = {}
             req_status.load_entry_hits = {}
+        req_status.load_entry_spans = []
         req_status.partial_tail_boundary = None
+
+    def _set_load_plan(
+        self,
+        req_status: RequestOffloadState,
+        num_cached_tokens: int,
+        sources: Mapping[OffloadKey, EntryHit],
+    ) -> None:
+        """Record the committed plan a load to `num_cached_tokens` reads."""
+        req_status.load_sources = {key: hit.source for key, hit in sources.items()}
+        req_status.load_entry_hits = dict(sources)
+        req_status.load_entry_spans = (
+            [
+                (r.config_group_idx, r.entry_start, r.entry_stop, r.range.key)
+                for r in self._entry_load_ranges_for_tokens(
+                    req_status, num_cached_tokens
+                )
+            ]
+            if self.config.supports_entries
+            else []
+        )
 
     def _plan_load(
         self,
@@ -1928,12 +1989,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
             req_status.partial_tail_boundary = None
             req_status.load_sources = {}
             req_status.load_entry_hits = {}
+            req_status.load_entry_spans = []
             if probe.scheduling:
                 self._pin_junction_for_recompute(req_status)
             return 0
 
-        req_status.load_sources = {key: hit.source for key, hit in sources.items()}
-        req_status.load_entry_hits = dict(sources)
+        self._set_load_plan(req_status, num_cached_tokens, sources)
         # The walk just looked up every committed key; one it saw pending is
         # still pending, so wait and walk again next step.
         unreadable = [key for key in keys if key not in probe.readable_keys]
@@ -2007,11 +2068,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 req_status.partial_tail_boundary = None
                 req_status.load_sources = {}
                 req_status.load_entry_hits = {}
+                req_status.load_entry_spans = []
                 return 0
-        req_status.load_sources = {
-            key: hit.source for key, hit in (sources or {}).items()
-        }
-        req_status.load_entry_hits = dict(sources or {})
+        self._set_load_plan(req_status, num_cached_tokens, sources or {})
         if lo == floor_idx:
             return floor
         if not self._confirm_readable(req_status, num_cached_tokens, probe):
@@ -2367,7 +2426,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 )
                 if self.config.supports_entries:
                     end_chunk_idx = cdiv(num_cached_tokens, tokens_per_chunk)
-                    for load_range in self._entry_load_ranges(
+                    for load_range in self._committed_load_ranges(
                         req_status,
                         config_group_idx,
                         start_chunk_idx,

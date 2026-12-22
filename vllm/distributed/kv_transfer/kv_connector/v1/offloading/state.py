@@ -602,6 +602,12 @@ class RequestOffloadState:
     load_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
     # Committed readable chunk counts, by entry key, for loading entry ranges.
     load_entry_hits: dict[OffloadKey, EntryHit] = field(default_factory=dict)
+    # The entry spans the commit covers, as (group index, start chunk, stop
+    # chunk, key). Recorded at commit: boundaries added afterwards re-key the
+    # entries, and the load must read what was committed, not the new keys.
+    load_entry_spans: list[tuple[int, int, int, OffloadKey]] = field(
+        default_factory=list
+    )
     # Context captured at request_finished() and reused by post-finish calls.
     finished_context: ReqContext | None = None
     key_index: _RequestKeyIndex = field(init=False)
