@@ -1813,6 +1813,8 @@ class TieringOffloadingManager(OffloadingManager):
         """
         self.primary_tier.complete_load(keys, req_context)
         self._record_req_context(req_context)
+        # Loaded chunks are evictable again; the head may fit now.
+        self._wake_deferred = True
 
     @override
     def prepare_store(
