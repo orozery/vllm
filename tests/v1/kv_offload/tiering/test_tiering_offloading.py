@@ -1089,6 +1089,28 @@ class TestTieringOffloadingManager:
 
         parent.refresh_request.assert_called_once_with(ctx_b.req_id)
 
+    def test_recommit_does_not_reserve_an_inflight_promotion_twice(self, manager_setup):
+        """A retry while a promotion is queued or in flight reuses the same
+        reservation and still reports every key as a pending hit."""
+        keys = to_keys([1, 2])
+        for key in keys:
+            self.secondary_tier1.chunks[key] = True
+        self._start_request()
+
+        first = self.manager.commit_hits(keys, _CTX)
+        assert first is not None
+        reserved = self._held(TransferFlow.LOAD)
+        assert reserved == 2 * self.manager._chunk_size_bytes
+
+        # Queued, then submitted: both retries must not reserve again.
+        again = self.manager.commit_hits(keys, _CTX)
+        assert again is not None and len(again) == len(keys)
+        self._simulate_on_schedule_end()
+        third = self.manager.commit_hits(keys, _CTX)
+        assert third is not None and len(third) == len(keys)
+
+        assert self._held(TransferFlow.LOAD) == reserved
+
     def test_finalizing_a_request_wakes_the_next_deferred(self, windowed_setup):
         """A request that finishes gives its plan back, so the oldest waiting
         request is asked to try again."""
