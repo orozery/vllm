@@ -235,7 +235,10 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         )
 
     def _observe(self, now: float, consumed_bytes: int, unmet_bytes: int) -> None:
-        self._demand.add(now, consumed_bytes, unmet_bytes)
+        # Unmet bytes repeat every step a request waits; summing them would
+        # count the same demand again and again. Only served demand sizes the
+        # window; unmet still trims the quantile.
+        self._demand.add(now, consumed_bytes, 0)
         # Feedback trims the quantile level, never the window directly: the
         # model sets the window and the trim only learns how much variance the
         # lead time carries.
