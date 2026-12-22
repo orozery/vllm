@@ -1907,8 +1907,7 @@ class TieringOffloadingManager(OffloadingManager):
         """Offer multi-chunk entries to a secondary tier that stores them
         whole, writing only the range both sides can hold."""
         ranges = tier.prepare_store(entries, req_context)
-        to_write = []
-        event_keys: list[OffloadKey] = []
+        offered: list[tuple[CacheEntry, ChunkRange]] = []
         for entry in entries:
             chunk_range = ranges.get(entry.key)
             if chunk_range is None:
@@ -1916,13 +1915,43 @@ class TieringOffloadingManager(OffloadingManager):
             stop = min(chunk_range.stop, primary_stored.get(entry.key, 0))
             if stop <= chunk_range.start:
                 continue
-            to_write.append(ChunkRange(entry.key, chunk_range.start, stop))
-            if entry.event_keys is None:
-                event_keys.extend([entry.key] * (stop - chunk_range.start))
-            else:
-                event_keys.extend(entry.event_keys[chunk_range.start : stop])
-        if not to_write:
+            offered.append((entry, ChunkRange(entry.key, chunk_range.start, stop)))
+        if not offered:
             return
+        # The primary may have evicted an entry since its store completed; a
+        # cascade reads only what is still readable there.
+        held = self.primary_tier.lookup(
+            [chunk_range.key for _, chunk_range in offered], req_context
+        )
+        offered = [
+            (entry, chunk_range)
+            for (entry, chunk_range), result in zip(offered, held)
+            if result.result is LookupResult.HIT
+            and result.readable_chunks >= chunk_range.stop
+        ]
+        if not offered:
+            logger.warning(
+                "Cascade skipped %d entries the primary no longer holds",
+                len(ranges),
+            )
+            return
+        event_keys: list[OffloadKey] = [
+            key
+            for entry, chunk_range in offered
+            for key in (
+                [entry.key] * (chunk_range.stop - chunk_range.start)
+                if entry.event_keys is None
+                else entry.event_keys[chunk_range.start : chunk_range.stop]
+            )
+        ]
+        to_write = [chunk_range for _, chunk_range in offered]
+        logger.info(
+            "CASCADE tier=%d keys=%s stored=%s ranges=%s",
+            tier_idx,
+            [chunk_range.key[:4].hex() for chunk_range in to_write],
+            {key[:4].hex(): chunks for key, chunks in primary_stored.items()},
+            [(chunk_range.start, chunk_range.stop) for chunk_range in to_write],
+        )
         spec = self.primary_tier.prepare_read(to_write, req_context)
         assert isinstance(spec, CPULoadStoreSpec)
         job = TieringTransferJob(
