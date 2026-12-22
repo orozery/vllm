@@ -47,18 +47,20 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
 
     def __init__(
         self,
-        cap_bytes: int | None = None,
+        cpu_capacity_bytes: int | None = None,
         extra_step: bool = False,
         cascade_share: float | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        if cap_bytes is not None and cap_bytes <= 0:
-            raise ValueError(f"cap_bytes must be positive, got {cap_bytes}")
+        if cpu_capacity_bytes is not None and cpu_capacity_bytes <= 0:
+            raise ValueError(
+                f"cpu_capacity_bytes must be positive, got {cpu_capacity_bytes}"
+            )
         if cascade_share is not None and not 0.0 <= cascade_share <= 1.0:
             raise ValueError(
                 f"cascade_share must be a fraction between 0 and 1, got {cascade_share}"
             )
-        self._cap_bytes = cap_bytes
+        self._cpu_capacity_bytes = cpu_capacity_bytes
         self._extra_step = extra_step
         self._cascade_share = cascade_share
         self._clock = clock
@@ -79,7 +81,7 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         """The current window, or the hard cap before any measurement."""
         if self._window_bytes:
             return int(self._window_bytes)
-        return self._cap_bytes
+        return self._cpu_capacity_bytes
 
     @override
     def lead_time_s(self) -> float:
@@ -100,6 +102,12 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         window = self.window_bytes()
         if not load_bytes or window is None:
             return Admit()
+        if self._cpu_capacity_bytes is not None:
+            # The hard cap is CPU capacity less the store bytes in flight.
+            window = min(
+                window,
+                self._cpu_capacity_bytes - book.flow_bytes(TransferFlow.STORE),
+            )
         # A request's own held bytes must not block its remaining promotions:
         # its landed data is only consumed once the whole hit is in.
         held = book.flow_bytes(TransferFlow.LOAD) - book.request_flow_bytes(
@@ -170,8 +178,8 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         # Changes faster than one lead time are noise; keep two leads of history.
         self._demand.dropped(now - 2 * lead)
         window = self._demand.quantile_bytes(lead, self._q) or 0
-        if self._cap_bytes is not None:
-            window = min(window, self._cap_bytes)
+        if self._cpu_capacity_bytes is not None:
+            window = min(window, self._cpu_capacity_bytes)
         self._window_bytes = float(window)
 
     def tier_capacity_bytes_s(self, tier: int) -> float | None:

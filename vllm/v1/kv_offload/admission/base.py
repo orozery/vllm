@@ -3,7 +3,7 @@
 """Contracts for deciding which offload transfers are admitted."""
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Protocol
 
@@ -52,6 +52,8 @@ class TransferCandidate:
     # Flows whose own gate (a tier's backpressure) already refused them. Only
     # a policy may override the verdict.
     refused: frozenset[FlowId] = frozenset()
+    # The scheduler's queue key, so a policy can order or age the candidate.
+    rank: tuple[int, int] | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)

@@ -556,6 +556,11 @@ class RequestOffloadState:
     # The last poll deferred; answer "not yet" in constant time until a
     # refresh makes the walk worthwhile again.
     awaiting_refresh: bool = False
+    # Why the last poll deferred: "load" or "secondary". It routes the not-yet
+    # answer's bytes to the right unmet-demand cause.
+    deferred_cause: str | None = None
+    # Scheduler queue key: (priority, arrival).
+    rank: tuple[int, int] | None = None
     # Fine-grained token boundary selected beyond the last complete offload
     # chunk. It is consumed when the corresponding load is scheduled.
     partial_tail_boundary: int | None = None
@@ -640,6 +645,7 @@ class RequestOffloadState:
             load_tier_filter = self.load_tier_filter
         return _VllmReqContext(
             req_id=self.req.request_id,
+            rank=self.rank,
             kv_transfer_params=self.req.kv_transfer_params,
             kv_hints=self.req.kv_hints,
             session_id=self.req.session_id,

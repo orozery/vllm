@@ -21,14 +21,14 @@ def _candidate(num_bytes: int) -> TransferCandidate:
 
 
 def test_adaptive_window_uses_the_cap_before_any_measurement():
-    policy = AdaptivePacingPolicy(cap_bytes=64)
+    policy = AdaptivePacingPolicy(cpu_capacity_bytes=64)
 
     assert policy.window_bytes() == 64
 
 
 def test_adaptive_window_tracks_demand_inside_the_cap():
     now = [0.0]
-    policy = AdaptivePacingPolicy(cap_bytes=10_000, clock=lambda: now[0])
+    policy = AdaptivePacingPolicy(cpu_capacity_bytes=10_000, clock=lambda: now[0])
     for _ in range(20):
         now[0] += 1.0
         policy.on_step(StepSample(step_s=1.0, consumed_bytes=1000))
@@ -57,13 +57,23 @@ def test_adaptive_window_grows_when_demand_is_starved():
 
 
 def test_adaptive_policy_defers_a_busy_flow_past_its_window():
-    policy = AdaptivePacingPolicy(cap_bytes=64)
+    policy = AdaptivePacingPolicy(cpu_capacity_bytes=64)
     book = ReservationBook()
     book.reserve("held", FlowId(TransferFlow.LOAD), 64)
 
     assert isinstance(policy.admit(_candidate(1), book), Defer)
     # An idle flow admits whatever it is offered.
     assert isinstance(policy.admit(_candidate(1 << 20), ReservationBook()), Admit)
+
+
+def test_adaptive_cap_excludes_store_bytes_in_flight():
+    policy = AdaptivePacingPolicy(cpu_capacity_bytes=64)
+    book = ReservationBook()
+    book.reserve("other", FlowId(TransferFlow.LOAD), 5)
+    book.reserve("writer", FlowId(TransferFlow.STORE), 60)
+
+    # 64 - 60 bytes of stores in flight leaves room for fewer than 5 + 1.
+    assert isinstance(policy.admit(_candidate(1), book), Defer)
 
 
 def test_adaptive_floor_overrides_a_refused_cascade():

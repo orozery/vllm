@@ -557,11 +557,17 @@ class TieringOffloadingManager(OffloadingManager):
             self._chunk_size_bytes = primary_view.strides[0]
         self._book = ReservationBook()
         self._admission_policy: TransferAdmissionPolicy = create_policy(
-            admission_policy, promotion_window_bytes, cascade_share=cascade_share
+            admission_policy,
+            promotion_window_bytes,
+            cascade_share=cascade_share,
+            cpu_capacity_bytes=(self.primary_tier._num_chunks * self._chunk_size_bytes),
         )
-        # Requests whose commit the window deferred, and whether this step
-        # freed room that is worth waking them for.
-        self._window_deferred: set[str] = set()
+        # Requests whose commit left data pending, keyed with the scheduler
+        # rank that orders them; and whether a release freed room worth a wake.
+        self._waiting: dict[str, tuple[int, int]] = {}
+        # Requests the window or capacity deferred. A candidate is never
+        # admitted past an older deferred one on the same flow.
+        self._deferred_rank: dict[str, tuple[int, int]] = {}
         self._wake_deferred = False
 
         # set of keys being promoted
@@ -1213,16 +1219,19 @@ class TieringOffloadingManager(OffloadingManager):
                 keys_by_tier.setdefault(tier_idx, []).append(key)
             admission = self._admit_promotions(state, keys_by_tier, residents=keys)
             if isinstance(admission, Skip):
+                self._waiting.pop(req_id, None)
+                self._deferred_rank.pop(req_id, None)
                 self._release_plan(req_id)
                 return None
             if isinstance(admission, Admit):
+                self._waiting.pop(req_id, None)
                 for tier_idx, key in to_promote:
                     self._queue_promotion(tier_idx, key, req_context)
-            # A Defer keeps the plan unqueued: the tier sources returned below
-            # hold the keys pending, so the caller waits and commits again.
-            # Either way the caller has to re-commit once these land, so wake
-            # it when a promotion ends.
-            self._window_deferred.add(req_id)
+            else:
+                # A Defer keeps the plan unqueued: the tier sources returned
+                # below hold the keys pending, so the caller waits and commits
+                # again. Wake it first once a promotion ends.
+                self._waiting[req_id] = self._rank_of(state)
         for tier_idx, key in to_promote:
             state.plan_sources[key] = self.secondary_tiers[tier_idx].cache_hit_source
 
@@ -1277,6 +1286,9 @@ class TieringOffloadingManager(OffloadingManager):
             self._unpin(state, list(state.commit_pins))
             self._release_landed_promotions(req_id)
             state.plan_sources.clear()
+        # A released plan is no longer waiting for its data.
+        self._waiting.pop(req_id, None)
+        self._deferred_rank.pop(req_id, None)
         self._drop_unshared_queued_promotions(req_id)
 
     def _release_landed_promotions(self, req_id: str) -> None:
@@ -1389,6 +1401,10 @@ class TieringOffloadingManager(OffloadingManager):
         """
         return self.primary_tier.is_invalidated(key)
 
+    @staticmethod
+    def _rank_of(state: RequestState) -> tuple[int, int]:
+        return state.req_context.rank or (0, 0)
+
     def _admit_promotions(
         self,
         state: RequestState,
@@ -1397,18 +1413,24 @@ class TieringOffloadingManager(OffloadingManager):
     ) -> Admission:
         """Decide whether the request may promote every one of its keys now.
 
-        The policy bounds the window, and the primary tier must fit the keys
-        besides the promotions yet to claim a slot; evictable `residents`
-        count too, because the claim pins them before it allocates. A shortage
-        waits, because only the policy may choose recompute.
+        Admission is strictly in rank order: a candidate never takes room an
+        older deferred candidate could use. The oldest deferred candidate is
+        the head, and only the head is exempt from the window; hard capacity
+        still applies to it. A shortage waits, because only the policy may
+        choose recompute.
         """
-        if state.req_context.req_id in self._promotion_failed_requests:
+        req_id = state.req_context.req_id
+        if req_id in self._promotion_failed_requests:
             return Skip()
         keys = [key for tier_keys in keys_by_tier.values() for key in tier_keys]
         if any(self._promotion_cannot_hit(key) for key in keys):
             return Skip()
+        rank = self._rank_of(state)
+        if any(other < rank for other in self._deferred_rank.values()):
+            self._deferred_rank[req_id] = rank
+            return Defer()
         candidate = TransferCandidate(
-            req_id=state.req_context.req_id,
+            req_id=req_id,
             parts=tuple(
                 TransferPart(
                     FlowId(TransferFlow.LOAD, tier_idx),
@@ -1416,10 +1438,14 @@ class TieringOffloadingManager(OffloadingManager):
                 )
                 for tier_idx, tier_keys in keys_by_tier.items()
             ),
+            rank=state.req_context.rank,
         )
-        admission = self._admission_policy.admit(candidate, self._book)
-        if not isinstance(admission, Admit):
-            return admission
+        if req_id not in self._deferred_rank:
+            admission = self._admission_policy.admit(candidate, self._book)
+            if not isinstance(admission, Admit):
+                if isinstance(admission, Defer):
+                    self._deferred_rank[req_id] = rank
+                return admission
         num_evictable = sum(
             bool(self.primary_tier.is_evictable(key)) for key in residents
         )
@@ -1428,8 +1454,11 @@ class TieringOffloadingManager(OffloadingManager):
             # A set larger than the whole primary tier can never be promoted
             # whole, however long it waits.
             if len(keys) > self.primary_tier._num_chunks:
+                self._deferred_rank.pop(req_id, None)
                 return Skip()
+            self._deferred_rank[req_id] = rank
             return Defer()
+        self._deferred_rank.pop(req_id, None)
         return Admit()
 
     def _queue_promotion(
@@ -2170,6 +2199,8 @@ class TieringOffloadingManager(OffloadingManager):
             tier.on_request_finished(state.req_context)
         self._metrics.on_request_finished(state.req_context)
         del self._req_state[req_id]
+        self._waiting.pop(req_id, None)
+        self._deferred_rank.pop(req_id, None)
         self._promotion_failed_requests.discard(req_id)
         self._ready_lookups.discard(req_id)
         self._issued_lookups.discard(req_id)
@@ -2267,20 +2298,19 @@ class TieringOffloadingManager(OffloadingManager):
         return self.has_pending_work()
 
     def _wake_window_deferred(self) -> None:
-        """Ask the connector to refresh requests the window deferred.
+        """Refresh the oldest waiting request after room frees.
 
-        Runs once per step, and only after this level freed promotion bytes,
-        so lookup work follows admissions rather than queue depth.
+        Strict order makes this one request per release: if it still does not
+        fit it defers again, and the next release wakes it first. Lookup work
+        then follows admissions rather than queue depth.
         """
-        if not (self._wake_deferred and self._window_deferred):
+        if not (self._wake_deferred and self._waiting):
             return
         self._wake_deferred = False
-        deferred = list(self._window_deferred)
-        self._window_deferred.clear()
         if self._offloading_parent is None:
             return
-        for req_id in deferred:
-            self._offloading_parent.refresh_request(req_id)
+        oldest = min(self._waiting, key=self._waiting.__getitem__)
+        self._offloading_parent.refresh_request(oldest)
 
     def has_pending_work(self) -> bool:
         """Report whether outstanding work needs an engine step to finish.

@@ -322,6 +322,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             self.config.async_scheduling,
         )
         self._demand = DemandTracker()
+        # Arrival order composes the scheduler rank with priority.
+        self._arrival_counter = 0
         # Requests answering "not yet" until a refresh makes a walk useful.
         self._deferred_req_ids: set[ReqId] = set()
 
@@ -531,10 +533,27 @@ class OffloadingConnectorScheduler(OffloadingParent):
             for key in keys
         )
 
-    def _mark_window_deferred(self, req_status: RequestOffloadState) -> None:
+    def _mark_window_deferred(
+        self, req_status: RequestOffloadState, cause: str
+    ) -> None:
         """A window deferral waits for a refresh, not for another poll."""
         req_status.awaiting_refresh = True
+        req_status.deferred_cause = cause
         self._deferred_req_ids.add(req_status.req.request_id)
+
+    def _account_deferred(self, req_status: RequestOffloadState) -> None:
+        """A request answering not yet still contributes its hit to demand.
+
+        The fast path skips the lookup, not the accounting: without this the
+        window never grows while requests starve.
+        """
+        num_bytes = self._keys_bytes(req_status.load_sources)
+        if not num_bytes:
+            return
+        if req_status.deferred_cause == "load":
+            self._demand.on_load_deferred(num_bytes)
+        else:
+            self._demand.on_secondary_wait(num_bytes)
 
     def _remove_pending_job(self, job_id: int, block_ids: list[int] | None) -> None:
         for bid in block_ids or ():
@@ -1099,6 +1118,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             req=request,
             offloading_context=RequestOffloadingContext(),
         )
+        req_status.rank = (request.priority, self._arrival_counter)
+        self._arrival_counter += 1
         self._req_status[request.request_id] = req_status
         try:
             with self._manager_locked():
@@ -1180,6 +1201,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if req_status.awaiting_refresh:
             # A deferred request answers "not yet" without a new lookup; a
             # refresh clears the flag when the window or lookup changes.
+            self._account_deferred(req_status)
             return None, False
 
         if req_status.transfer_jobs:
@@ -1296,7 +1318,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 req_status.req.request_id,
             )
             self._demand.on_load_deferred(load_bytes)
-            self._mark_window_deferred(req_status)
+            self._mark_window_deferred(req_status, "load")
             return None
 
         # Commit to the keys this load reads; None means they cannot all be served.
@@ -1339,7 +1361,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 len(unreadable),
             )
             self._demand.on_secondary_wait(self._keys_bytes(unreadable))
-            self._mark_window_deferred(req_status)
+            self._mark_window_deferred(req_status, "secondary")
             return None
         return num_hit_tokens
 
