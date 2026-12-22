@@ -1212,6 +1212,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         # A recorded key can be evicted while the plan waits; check every key.
         to_promote: list[tuple[int, OffloadKey]] = []
+        pending: list[tuple[int, OffloadKey]] = []
         unreadable = False
         for key in keys:
             result, source_tier = self._locate(key, req_context)
@@ -1221,10 +1222,13 @@ class TieringOffloadingManager(OffloadingManager):
                     state.plan_sources[key] = CacheHitSource.HOST
             elif result is LookupResult.HIT_PENDING:
                 unreadable = True
-                # A key already queued or in flight stays reserved; queuing
-                # it again would reserve its bytes twice.
-                if source_tier is not None and key not in self._inflight_promotion_keys:
-                    to_promote.append((source_tier, key))
+                if source_tier is not None:
+                    pending.append((source_tier, key))
+                    # A key already queued or in flight stays reserved and is
+                    # still reported as a pending hit from its tier; queuing
+                    # it again would reserve its bytes twice.
+                    if key not in self._inflight_promotion_keys:
+                        to_promote.append((source_tier, key))
             else:
                 self._release_plan(req_id)
                 return None
@@ -1248,7 +1252,7 @@ class TieringOffloadingManager(OffloadingManager):
         else:
             self._waiting.pop(req_id, None)
             self._waiting_since.pop(req_id, None)
-        for tier_idx, key in to_promote:
+        for tier_idx, key in pending:
             state.plan_sources[key] = self.secondary_tiers[tier_idx].cache_hit_source
 
         for key in keys:
