@@ -76,6 +76,11 @@ class DemandTracker:
                 self._measure_rate(scheduled_tokens, step_s, max_num_batched_tokens)
                 * kv_bytes_per_token
             ),
+            recompute_floor_bytes_per_s=(
+                max_num_batched_tokens * kv_bytes_per_token / self._step_s
+                if max_num_batched_tokens and self._step_s
+                else 0.0
+            ),
         )
         if self._unmet_by_load:
             self.starved_by_load += 1

@@ -116,6 +116,10 @@ class DemandSample:
     # KV bytes a recompute produces per second, so the manager can bound a
     # wait by what computing the data instead would cost.
     recompute_bytes_per_s: float = 0.0
+    # The slowest a recompute can go: the per-step token budget at the last
+    # measured step time. Always defined once a step has run, so the mechanism
+    # can bound a wait without any policy measurement.
+    recompute_floor_bytes_per_s: float = 0.0
 
 
 class ReservationView(Protocol):

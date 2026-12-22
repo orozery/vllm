@@ -573,6 +573,8 @@ class TieringOffloadingManager(OffloadingManager):
         # When each request's first promotion job started, for the plan-span
         # latency a wait is priced with.
         self._promotion_started: dict[str, float] = {}
+        # The mechanism's recompute price, independent of the policy.
+        self._recompute_floor_bytes_per_s = 0.0
         # When each waiting request first deferred, and why ("window" or
         # "capacity"); together they bound its wait.
         self._waiting_since: dict[str, float] = {}
@@ -1582,6 +1584,9 @@ class TieringOffloadingManager(OffloadingManager):
         budget_s = (
             self._admission_policy.recompute_seconds(hit_bytes) if hit_bytes else None
         )
+        if budget_s is None and hit_bytes and self._recompute_floor_bytes_per_s:
+            # No policy measurement needed: the token budget bounds it.
+            budget_s = hit_bytes / self._recompute_floor_bytes_per_s
         if budget_s is None:
             return False
         if kind == "capacity":
@@ -2442,6 +2447,9 @@ class TieringOffloadingManager(OffloadingManager):
         # scheduled but a tier still has_pending_work()).
         self._maybe_process_finished_jobs()
         if context.demand is not None:
+            self._recompute_floor_bytes_per_s = (
+                context.demand.recompute_floor_bytes_per_s
+            )
             self._admission_policy.on_demand(context.demand)
         # Completions freed window room; admit deferred cascades oldest first.
         self._retry_deferred_cascades()
