@@ -154,7 +154,11 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
     def on_demand(self, sample: DemandSample) -> None:
         now = self._clock()
         self._lead_from_above = max(0.0, sample.lead_time_s)
-        self._recompute_bytes_per_s = sample.recompute_bytes_per_s
+        # A peak, not a level: once admission stalls the scheduler, the
+        # workload schedules nothing and a per-step rate would read zero.
+        self._recompute_bytes_per_s = max(
+            self._recompute_bytes_per_s, sample.recompute_bytes_per_s
+        )
         self._observe(now, sample.consumed_bytes, sample.unmet_bytes)
 
     def _observe(self, now: float, consumed_bytes: int, unmet_bytes: int) -> None:
