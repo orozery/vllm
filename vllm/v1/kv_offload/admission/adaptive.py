@@ -74,6 +74,7 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         self._steps = SlidingQuantile()
         # A tier's capacity is a maximum, not a quantile; measured per tier.
         self._capacity: dict[int, SlidingMax] = {}
+        self._read_capacity: dict[int, SlidingMax] = {}
         # Recent bytes read from and written to each tier, for the share floor.
         self._reads: dict[int, deque[tuple[float, int]]] = {}
         self._writes: dict[int, deque[tuple[float, int]]] = {}
@@ -142,6 +143,10 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
             return
         if sample.success:
             self._latency.add(now, sample.elapsed_s)
+            if tier is not None and sample.num_bytes:
+                # The rate a wait is priced at.
+                read = self._read_capacity.setdefault(tier, SlidingMax())
+                read.add(now, sample.num_bytes / sample.elapsed_s)
 
     @override
     def on_step(self, sample: StepSample) -> None:
@@ -204,6 +209,20 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         if not self._recompute_bytes_per_s:
             return None
         return num_bytes / self._recompute_bytes_per_s
+
+    def _read_bytes_s(self, candidate: TransferCandidate) -> float | None:
+        """The slowest measured read rate among the candidate's load tiers."""
+        rates = []
+        for part in candidate.parts:
+            if part.flow_id.flow is not TransferFlow.LOAD:
+                continue
+            tier = part.flow_id.tier
+            capacity = self._read_capacity.get(tier) if tier is not None else None
+            rate = capacity.max(self._clock(), self._lead_s) if capacity else None
+            if not rate:
+                return None
+            rates.append(rate)
+        return min(rates) if rates else None
 
     def tier_capacity_bytes_s(self, tier: int) -> float | None:
         """The tier's measured write capacity in bytes per second, if seen."""
