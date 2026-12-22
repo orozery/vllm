@@ -81,6 +81,8 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         # A tier's capacity is a maximum, not a quantile; measured per tier.
         self._capacity: dict[int, SlidingMax] = {}
         self._read_capacity: dict[int, SlidingMax] = {}
+        # Write service time per tier, for the cascade flow's own window.
+        self._write_latency: dict[int, SlidingQuantile] = {}
         # Recent bytes read from and written to each tier, for the share floor.
         self._reads: dict[int, deque[tuple[float, int]]] = {}
         self._writes: dict[int, deque[tuple[float, int]]] = {}
@@ -98,6 +100,7 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
     @override
     def admit(self, candidate: TransferCandidate, book: ReservationView) -> Admission:
         load_bytes = 0
+        store_bytes = 0
         for part in candidate.parts:
             flow = part.flow_id.flow
             if flow is TransferFlow.STORE and part.flow_id in candidate.refused:
@@ -107,6 +110,10 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
                     return Skip()
             elif flow is TransferFlow.LOAD:
                 load_bytes += part.num_bytes
+            elif flow is TransferFlow.STORE:
+                store_bytes += part.num_bytes
+        if store_bytes and not load_bytes:
+            return self._admit_store(candidate, book, store_bytes)
         window = self.window_bytes()
         if load_bytes:
             self._candidate_bytes.add(self._clock(), float(load_bytes))
@@ -124,6 +131,36 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
             candidate.req_id, TransferFlow.LOAD
         )
         if held and held + load_bytes > window:
+            return Defer()
+        return Admit()
+
+    def _admit_store(
+        self, candidate: TransferCandidate, book: ReservationView, store_bytes: int
+    ) -> Admission:
+        """Bound a cascade flow by its own bandwidth-delay window.
+
+        Background writes beyond the window stay ordinary cache entries:
+        unqueued, unpinned, and evictable. One job's bytes are added so a
+        whole cascade can pass the window it exceeds.
+        """
+        flow_id = candidate.parts[0].flow_id
+        tier = flow_id.tier
+        if tier is None:
+            return Admit()
+        capacity = self.tier_capacity_bytes_s(tier)
+        latency = self._write_latency.get(tier)
+        service = (
+            latency.quantile(self._clock(), self._lead_s, self._q) if latency else None
+        )
+        if not capacity or not service:
+            return Admit()
+        read_rate = self._rate(self._reads.get(tier))
+        share = max((self._cascade_share or 0.0) * capacity, capacity - read_rate)
+        window = share * service + store_bytes
+        held = book.flow_bytes(flow_id) - book.request_flow_bytes(
+            candidate.req_id, flow_id
+        )
+        if held and held + store_bytes > window:
             return Defer()
         return Admit()
 
@@ -148,6 +185,8 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
             if tier is not None and sample.success and sample.num_bytes:
                 capacity = self._capacity.setdefault(tier, SlidingMax())
                 capacity.add(now, sample.num_bytes / sample.elapsed_s)
+                latency = self._write_latency.setdefault(tier, SlidingQuantile())
+                latency.add(now, sample.elapsed_s)
             return
         if sample.success:
             if sample.plan_span:

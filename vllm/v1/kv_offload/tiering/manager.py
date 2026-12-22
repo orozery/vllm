@@ -123,6 +123,8 @@ class RequestState:
     is_finished: bool = False
     request_level_tiers: set[int] | None = None
     skip_cascade_tiers: set[int] | None = None
+    # Cascades the store window deferred, oldest first, in prefix order.
+    deferred_cascades: list[tuple[int, list[OffloadKey]]] = field(default_factory=list)
     pending_cascade_keys: list[OffloadKey] = field(default_factory=list)
     # Committed plan's key -> source map, populated only by commit_hits().
     plan_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
@@ -993,13 +995,14 @@ class TieringOffloadingManager(OffloadingManager):
 
     def _should_store_to_tier(
         self, req_context: ReqContext, tier_idx: int, num_blocks: int
-    ) -> bool:
+    ) -> Admission:
+        """Ask the policy about a cascade. Skip sticks, Defer is retried."""
         tier = self.secondary_tiers[tier_idx]
         # A read-only tier never accepts stores; skipping the job here (rather
         # than in the tier) avoids pinning primary chunks for a job that would
         # never complete.
         if not tier.access_mode.can_write:
-            return False
+            return Skip()
         detector = tier.bp_detector
         refused: frozenset[FlowId] = frozenset()
         if detector is not None and not detector.policy.should_store(detector):
@@ -1014,21 +1017,73 @@ class TieringOffloadingManager(OffloadingManager):
             ),
             refused=refused,
         )
-        admitted = isinstance(
-            self._admission_policy.admit(candidate, self._book), Admit
-        )
-        if not admitted and detector is not None:
-            # Record the drop only once the policy has had its say, so an
-            # overriding floor is not counted as a drop.
-            detector.policy.on_store_skipped(num_blocks)
-        if not admitted:
-            # A skip sticks for the rest of the request's prefix: a stored
-            # prefix with a hole in it is worth nothing.
-            state = self._get_req_state(req_context)
-            if state.skip_cascade_tiers is None:
-                state.skip_cascade_tiers = set()
-            state.skip_cascade_tiers.add(tier_idx)
-        return admitted
+        admission = self._admission_policy.admit(candidate, self._book)
+        if isinstance(admission, Skip):
+            if detector is not None:
+                # Record the drop only once the policy has had its say, so an
+                # overriding floor is not counted as a drop.
+                detector.policy.on_store_skipped(num_blocks)
+            self._mark_cascade_skip(req_context, tier_idx)
+        return admission
+
+    def _mark_cascade_skip(self, req_context: ReqContext, tier_idx: int) -> None:
+        """A skip sticks for the request's prefix: a hole is worth nothing."""
+        state = self._get_req_state(req_context)
+        if state.skip_cascade_tiers is None:
+            state.skip_cascade_tiers = set()
+        state.skip_cascade_tiers.add(tier_idx)
+
+    def _submit_cascade(
+        self, keys: Collection[OffloadKey], req_context: ReqContext, tier_idx: int
+    ) -> None:
+        claim = self._claim(keys, req_context, tier_idx, promote=False)
+        assert not claim.pending_keys and not claim.missing_keys
+        if claim.job is not None:
+            self.secondary_tiers[tier_idx].submit_store(claim.job)
+
+    def _defer_cascade(
+        self,
+        req_context: ReqContext,
+        tier_idx: int,
+        keys: Collection[OffloadKey],
+    ) -> None:
+        state = self._get_req_state(req_context)
+        for entry_tier, entry_keys in state.deferred_cascades:
+            if entry_tier == tier_idx:
+                entry_keys.extend(key for key in keys if key not in entry_keys)
+                return
+        state.deferred_cascades.append((tier_idx, list(keys)))
+
+    def _retry_deferred_cascades(self) -> None:
+        """Admit deferred cascades oldest first while their window has room.
+
+        A candidate whose chunks were evicted meanwhile is a sticky skip: a
+        stored prefix with a hole in it is worth nothing.
+        """
+        for req_id in sorted(
+            self._req_state, key=lambda r: self._rank_of(self._req_state[r])
+        ):
+            state = self._req_state.get(req_id)
+            if state is None:
+                continue
+            for entry in list(state.deferred_cascades):
+                tier_idx, keys = entry
+                resident = all(
+                    self.primary_tier.lookup(key, state.req_context) is LookupResult.HIT
+                    for key in keys
+                )
+                if not resident:
+                    self._mark_cascade_skip(state.req_context, tier_idx)
+                    state.deferred_cascades.remove(entry)
+                    continue
+                admission = self._should_store_to_tier(
+                    state.req_context, tier_idx, len(keys)
+                )
+                if isinstance(admission, Defer):
+                    return
+                state.deferred_cascades.remove(entry)
+                if isinstance(admission, Admit):
+                    self._submit_cascade(keys, state.req_context, tier_idx)
 
     def _update_backpressure(
         self,
@@ -2081,13 +2136,14 @@ class TieringOffloadingManager(OffloadingManager):
             return
 
         for tier_idx in request_level_tiers:
-            tier = self.secondary_tiers[tier_idx]
-            if not self._should_store_to_tier(req_context, tier_idx, len(ready_keys)):
+            admission = self._should_store_to_tier(
+                req_context, tier_idx, len(ready_keys)
+            )
+            if isinstance(admission, Defer):
+                self._defer_cascade(req_context, tier_idx, ready_keys)
                 continue
-            claim = self._claim(ready_keys, req_context, tier_idx, promote=False)
-            assert not claim.pending_keys and not claim.missing_keys
-            if claim.job is not None:
-                tier.submit_store(claim.job)
+            if isinstance(admission, Admit):
+                self._submit_cascade(ready_keys, req_context, tier_idx)
 
     def _flush_pending_cascades(self) -> None:
         """Retry request-level cascades parked on an in-flight primary write.
@@ -2149,15 +2205,15 @@ class TieringOffloadingManager(OffloadingManager):
         if success and keys:
             # Each participating tier gets its own pin for the async transfer.
             skip_tiers = state.skip_cascade_tiers
-            for tier_idx, tier in enumerate(self.secondary_tiers):
+            for tier_idx in range(len(self.secondary_tiers)):
                 if skip_tiers is not None and tier_idx in skip_tiers:
                     continue
-                if not self._should_store_to_tier(req_context, tier_idx, len(keys)):
+                admission = self._should_store_to_tier(req_context, tier_idx, len(keys))
+                if isinstance(admission, Defer):
+                    self._defer_cascade(req_context, tier_idx, keys)
                     continue
-                claim = self._claim(keys, req_context, tier_idx, promote=False)
-                assert not claim.pending_keys and not claim.missing_keys
-                if claim.job is not None:
-                    tier.submit_store(claim.job)
+                if isinstance(admission, Admit):
+                    self._submit_cascade(keys, req_context, tier_idx)
 
         # Note: The async transfers are now in flight. Their completion is
         # tracked via get_finished_jobs() / _maybe_process_finished_jobs().
@@ -2387,6 +2443,8 @@ class TieringOffloadingManager(OffloadingManager):
         self._maybe_process_finished_jobs()
         if context.demand is not None:
             self._admission_policy.on_demand(context.demand)
+        # Completions freed window room; admit deferred cascades oldest first.
+        self._retry_deferred_cascades()
 
         for tier in self.secondary_tiers:
             tier.serve_external_requests(self._tier_parents[tier])

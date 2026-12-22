@@ -39,6 +39,9 @@ class DemandTracker:
         # Prefill steps, for the compute rate a skipped transfer is priced at.
         self._rate_steps: deque[tuple[float, int]] = deque(maxlen=_RATE_STEPS)
         self._tokens_per_s = 0.0
+        # The last step that scheduled anything, so the token-budget floor is
+        # still priced while admission has stalled the scheduler.
+        self._step_s = 0.0
 
     def on_load_completed(self, num_bytes: int) -> None:
         self._consumed += num_bytes
@@ -95,15 +98,19 @@ class DemandTracker:
         overstate.
         """
         if scheduled_tokens and step_s > 0:
+            self._step_s = step_s
             self._rate_steps.append((step_s, scheduled_tokens))
+        if self._rate_steps:
             total_s = sum(sample_s for sample_s, _ in self._rate_steps)
             total_tokens = sum(tokens for _, tokens in self._rate_steps)
             if total_s > 0:
-                measured = total_tokens / total_s
-                if max_num_batched_tokens:
-                    step_s_mean = total_s / len(self._rate_steps)
-                    measured = min(measured, max_num_batched_tokens / step_s_mean)
-                self._tokens_per_s = measured
+                self._tokens_per_s = total_tokens / total_s
+        if max_num_batched_tokens and self._step_s > 0:
+            # No burst can prefill faster than the token budget allows, one
+            # step at a time; this also prices a recompute during a stall.
+            floor_rate = max_num_batched_tokens / self._step_s
+            if not self._tokens_per_s or self._tokens_per_s > floor_rate:
+                self._tokens_per_s = floor_rate
         return self._tokens_per_s
 
     def report(self) -> None:
