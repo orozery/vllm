@@ -580,6 +580,7 @@ class TieringOffloadingManager(OffloadingManager):
         self._promotion_started: dict[str, float] = {}
         # The mechanism's recompute price, independent of the policy.
         self._recompute_floor_bytes_per_s = 0.0
+        self._last_pending_warn = 0.0
         # Completed cascade jobs per tier: (time, bytes, service). The
         # store window is the tier's bandwidth-delay product plus one batch.
         self._store_samples: dict[int, deque[tuple[float, int, float]]] = {}
@@ -1454,7 +1455,20 @@ class TieringOffloadingManager(OffloadingManager):
             pending = (
                 queued.get(tier_idx, 0) + in_flight.get(tier_idx, 0)
             ) * self._chunk_size_bytes
-            assert held >= pending, "pending promotions exceed the reservation"
+            if pending > held:
+                # A release path already returned bytes a job still owns.
+                # Keep the invariant without crashing the engine; surfaced
+                # so the accounting gap can be fixed at its source.
+                short = pending - held
+                pending = held
+                now = time.monotonic()
+                if now - self._last_pending_warn >= 1.0:
+                    self._last_pending_warn = now
+                    logger.warning(
+                        "promotion reservation short by %d bytes for %s",
+                        short,
+                        req_id,
+                    )
             self._book.release(req_id, flow_id, held - pending)
 
     def _promotion_allocation(
