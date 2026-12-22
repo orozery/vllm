@@ -2665,6 +2665,14 @@ class TieringOffloadingManager(OffloadingManager):
                 self._capacity_skips,
                 self._admission_policy.recompute_seconds(1 << 30) or -1.0,
             )
+            read_estimate = aggregate_rate(
+                self._read_samples.get(0) if self._read_samples else None
+            )
+            logger.info(
+                "read estimate: %.2fGB/s samples=%d",
+                (read_estimate or 0.0) / 1e9,
+                len(self._read_samples.get(0, ())),
+            )
             waits = sorted(self._admit_waits)
             self._admit_waits = []
             if waits:
