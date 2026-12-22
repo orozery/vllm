@@ -140,6 +140,13 @@ class TransferAdmissionPolicy(ABC):
         """
         return None
 
+    def transfer_seconds(
+        self, candidate: TransferCandidate, bytes_ahead: int
+    ) -> float | None:
+        """Estimated time this transfer waits for its turn, or None when
+        the policy has no measured rate to price it with."""
+        return None
+
     @abstractmethod
     def admit(
         self, candidate: TransferCandidate, book: ReservationView

@@ -1985,11 +1985,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 _RESET_FENCE_WARN_S,
             )
         self._update_req_states(scheduler_output)
-        group_config = self.config.kv_group_configs[0]
         step, demand = self._demand.take(
             self._admission_policy.lead_time_s(),
             sum(scheduler_output.num_scheduled_tokens.values()),
-            group_config.chunk_size_bytes / group_config.tokens_per_chunk,
+            self.config.kv_bytes_per_token,
+            self.config.max_num_batched_tokens,
         )
         self._admission_policy.on_step(step)
         schedule_end_context = ScheduleEndContext(

@@ -568,11 +568,14 @@ class TieringOffloadingManager(OffloadingManager):
         # Requests the window or capacity deferred. A candidate is never
         # admitted past an older deferred one on the same flow.
         self._deferred_rank: dict[str, tuple[int, int]] = {}
-        # When each waiting request first deferred; bounds its wait.
+        # When each waiting request first deferred, and why ("window" or
+        # "capacity"); together they bound its wait.
         self._waiting_since: dict[str, float] = {}
+        self._defer_kind: dict[str, str] = {}
         self._last_defer_log = 0.0
         self._last_wake_log = 0.0
-        self._deadline_skips = 0
+        self._capacity_skips = 0
+        self._window_skips = 0
         self._admit_count = 0
 
         # set of keys being promoted
@@ -1297,6 +1300,7 @@ class TieringOffloadingManager(OffloadingManager):
         self._waiting.pop(req_id, None)
         self._waiting_since.pop(req_id, None)
         self._deferred_rank.pop(req_id, None)
+        self._defer_kind.pop(req_id, None)
         self._drop_unshared_queued_promotions(req_id)
 
     def _release_landed_promotions(self, req_id: str) -> None:
@@ -1432,19 +1436,6 @@ class TieringOffloadingManager(OffloadingManager):
         if any(self._promotion_cannot_hit(key) for key in keys):
             return Skip()
         rank = self._rank_of(state)
-        if req_id in self._deferred_rank and self._head_deadline_passed(
-            req_id, residents
-        ):
-            # Waiting has cost more than computing the data would have.
-            self._deferred_rank.pop(req_id, None)
-            self._waiting.pop(req_id, None)
-            self._waiting_since.pop(req_id, None)
-            self._deadline_skips += 1
-            return Skip()
-        if any(other < rank for other in self._deferred_rank.values()):
-            self._deferred_rank[req_id] = rank
-            self._log_admission("rank")
-            return Defer()
         candidate = TransferCandidate(
             req_id=req_id,
             parts=tuple(
@@ -1456,11 +1447,23 @@ class TieringOffloadingManager(OffloadingManager):
             ),
             rank=state.req_context.rank,
         )
+        kind = self._defer_kind.get(req_id)
+        if kind is not None and self._wait_loses_to_recompute(
+            req_id, candidate, kind, residents
+        ):
+            self._forget_deferral(req_id)
+            return Skip()
+        if any(other < rank for other in self._deferred_rank.values()):
+            self._deferred_rank[req_id] = rank
+            self._defer_kind[req_id] = "window"
+            self._log_admission("rank")
+            return Defer()
         if req_id not in self._deferred_rank:
             admission = self._admission_policy.admit(candidate, self._book)
             if not isinstance(admission, Admit):
                 if isinstance(admission, Defer):
                     self._deferred_rank[req_id] = rank
+                    self._defer_kind[req_id] = "window"
                     self._log_admission("window")
                 return admission
         num_evictable = sum(
@@ -1471,9 +1474,10 @@ class TieringOffloadingManager(OffloadingManager):
             # A set larger than the whole primary tier can never be promoted
             # whole, however long it waits.
             if len(keys) > self.primary_tier._num_chunks:
-                self._deferred_rank.pop(req_id, None)
+                self._forget_deferral(req_id)
                 return Skip()
             self._deferred_rank[req_id] = rank
+            self._defer_kind[req_id] = "capacity"
             self._log_admission(
                 f"capacity needed={num_needed} available="
                 f"{self.primary_tier.get_num_available_chunks()} "
@@ -1485,23 +1489,61 @@ class TieringOffloadingManager(OffloadingManager):
                 f"chunks={self.primary_tier._num_chunks}"
             )
             return Defer()
-        self._deferred_rank.pop(req_id, None)
+        self._forget_deferral(req_id)
         self._admit_count += 1
         return Admit()
 
-    def _head_deadline_passed(
-        self, req_id: str, residents: Collection[OffloadKey]
+    def _wait_loses_to_recompute(
+        self,
+        req_id: str,
+        candidate: TransferCandidate,
+        kind: str,
+        residents: Collection[OffloadKey],
     ) -> bool:
-        """Whether the head has waited longer than recomputing its hit costs."""
-        since = self._waiting_since.get(req_id)
-        if since is None or not residents:
-            return False
-        budget_s = self._admission_policy.recompute_seconds(
-            len(residents) * self._chunk_size_bytes
+        """Whether waiting has cost, or will cost, more than recomputing.
+
+        A capacity shortage can only clear on an event the manager does not
+        schedule, so it is bounded by elapsed time. A window or order wait is
+        priced: the transfer's own estimated time is compared with the
+        recompute, and a cheaper transfer waits.
+        """
+        hit_bytes = len(residents) * self._chunk_size_bytes
+        budget_s = (
+            self._admission_policy.recompute_seconds(hit_bytes) if hit_bytes else None
         )
         if budget_s is None:
             return False
-        return time.monotonic() - since >= budget_s
+        if kind == "capacity":
+            since = self._waiting_since.get(req_id)
+            expired = since is not None and time.monotonic() - since >= budget_s
+            if expired:
+                self._capacity_skips += 1
+            return expired
+        eta = self._admission_policy.transfer_seconds(
+            candidate, self._bytes_ahead(candidate)
+        )
+        skip = eta is not None and eta > budget_s
+        if skip:
+            self._window_skips += 1
+        return skip
+
+    def _bytes_ahead(self, candidate: TransferCandidate) -> int:
+        """Bytes other requests hold on the candidate's flows."""
+        return sum(
+            max(
+                self._book.flow_bytes(part.flow_id)
+                - self._book.request_flow_bytes(candidate.req_id, part.flow_id),
+                0,
+            )
+            for part in candidate.parts
+            if part.flow_id.flow is TransferFlow.LOAD
+        )
+
+    def _forget_deferral(self, req_id: str) -> None:
+        self._deferred_rank.pop(req_id, None)
+        self._defer_kind.pop(req_id, None)
+        self._waiting.pop(req_id, None)
+        self._waiting_since.pop(req_id, None)
 
     def _log_admission(self, detail: str) -> None:
         """Temporary: one deferral diagnosis per second."""
@@ -2256,6 +2298,7 @@ class TieringOffloadingManager(OffloadingManager):
         self._waiting.pop(req_id, None)
         self._waiting_since.pop(req_id, None)
         self._deferred_rank.pop(req_id, None)
+        self._defer_kind.pop(req_id, None)
         self._promotion_failed_requests.discard(req_id)
         self._ready_lookups.discard(req_id)
         self._issued_lookups.discard(req_id)
@@ -2366,11 +2409,13 @@ class TieringOffloadingManager(OffloadingManager):
         if now - self._last_wake_log >= 1.0:
             self._last_wake_log = now
             logger.info(
-                "wake pass: waiting=%d oldest_age=%.2f admits=%d skips=%d",
+                "wake pass: waiting=%d oldest_age=%.2f admits=%d "
+                "window_skips=%d capacity_skips=%d",
                 len(self._waiting),
                 now - min(self._waiting_since.values(), default=now),
                 self._admit_count,
-                self._deadline_skips,
+                self._window_skips,
+                self._capacity_skips,
             )
         for req_id in sorted(self._waiting, key=self._waiting.__getitem__):
             self._offloading_parent.refresh_request(req_id)

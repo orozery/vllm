@@ -189,6 +189,20 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         self._window_bytes = float(window)
 
     @override
+    def transfer_seconds(
+        self, candidate: TransferCandidate, bytes_ahead: int
+    ) -> float | None:
+        rate = self._read_bytes_s(candidate)
+        if not rate:
+            return None
+        own_bytes = sum(
+            part.num_bytes
+            for part in candidate.parts
+            if part.flow_id.flow is TransferFlow.LOAD
+        )
+        return (bytes_ahead + own_bytes) / rate + self._lead_s + self._lead_from_above
+
+    @override
     def recompute_seconds(self, num_bytes: int) -> float | None:
         if not self._recompute_bytes_per_s:
             return None

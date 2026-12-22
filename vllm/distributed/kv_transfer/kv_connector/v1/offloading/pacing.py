@@ -3,12 +3,17 @@
 """Connector-side accounting that builds the demand samples for pacing."""
 
 import time
+from collections import deque
 from collections.abc import Callable
 
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.admission.base import DemandSample, StepSample
 
 logger = init_logger(__name__)
+
+
+# Steps a recompute rate is measured over; long enough to average a burst.
+_RATE_STEPS = 16
 
 
 class DemandTracker:
@@ -31,6 +36,9 @@ class DemandTracker:
         self.starved_by_load = 0
         self.starved_by_secondary = 0
         self.steps = 0
+        # Prefill steps, for the compute rate a skipped transfer is priced at.
+        self._rate_steps: deque[tuple[float, int]] = deque(maxlen=_RATE_STEPS)
+        self._tokens_per_s = 0.0
 
     def on_load_completed(self, num_bytes: int) -> None:
         self._consumed += num_bytes
@@ -46,6 +54,7 @@ class DemandTracker:
         lead_time_s: float,
         scheduled_tokens: int = 0,
         kv_bytes_per_token: float = 0.0,
+        max_num_batched_tokens: int = 0,
     ) -> tuple[StepSample, DemandSample]:
         """Close the step and return both views of it."""
         now = self._clock()
@@ -61,7 +70,8 @@ class DemandTracker:
             unmet_bytes=self._unmet_by_secondary,
             lead_time_s=lead_time_s,
             recompute_bytes_per_s=(
-                scheduled_tokens * kv_bytes_per_token / step_s if step_s else 0.0
+                self._measure_rate(scheduled_tokens, step_s, max_num_batched_tokens)
+                * kv_bytes_per_token
             ),
         )
         if self._unmet_by_load:
@@ -73,6 +83,28 @@ class DemandTracker:
         self._unmet_by_load = 0
         self._unmet_by_secondary = 0
         return step, demand
+
+    def _measure_rate(
+        self, scheduled_tokens: int, step_s: float, max_num_batched_tokens: int
+    ) -> float:
+        """Prefill tokens per second, as a ratio of sums over prefill steps.
+
+        Steps that scheduled nothing (a stall) are not samples, and the last
+        measured rate is kept through them. The rate is capped by the engine's
+        per-step token budget, which a burst's shortest step would otherwise
+        overstate.
+        """
+        if scheduled_tokens and step_s > 0:
+            self._rate_steps.append((step_s, scheduled_tokens))
+            total_s = sum(sample_s for sample_s, _ in self._rate_steps)
+            total_tokens = sum(tokens for _, tokens in self._rate_steps)
+            if total_s > 0:
+                measured = total_tokens / total_s
+                if max_num_batched_tokens:
+                    step_s_mean = total_s / len(self._rate_steps)
+                    measured = min(measured, max_num_batched_tokens / step_s_mean)
+                self._tokens_per_s = measured
+        return self._tokens_per_s
 
     def report(self) -> None:
         """Log and reset the totals of the workload that just ended.
