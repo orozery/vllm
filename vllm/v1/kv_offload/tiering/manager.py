@@ -1060,7 +1060,7 @@ class TieringOffloadingManager(OffloadingManager):
         evictable cache entries instead of pinning the tier.
         """
         batch = num_blocks * self._chunk_size_bytes
-        held = self._book.flow_bytes(FlowId(TransferFlow.STORE, tier_idx))
+        held = self._book.total_bytes(FlowId(TransferFlow.STORE, tier_idx))
         samples = self._store_samples.get(tier_idx)
         if not samples:
             # Unmeasured: one batch in flight at a time.
