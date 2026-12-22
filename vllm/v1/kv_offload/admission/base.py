@@ -110,6 +110,9 @@ class DemandSample:
     consumed_bytes: int
     unmet_bytes: int
     lead_time_s: float
+    # KV bytes a recompute produces per second, so the manager can bound a
+    # wait by what computing the data instead would cost.
+    recompute_bytes_per_s: float = 0.0
 
 
 class ReservationView(Protocol):
@@ -128,6 +131,14 @@ class TransferAdmissionPolicy(ABC):
     enforces a decision; the policy only decides. A policy that cannot wait
     for a flow treats `Defer` as `Skip`.
     """
+
+    def recompute_seconds(self, num_bytes: int) -> float | None:
+        """Time to compute `num_bytes` of KV instead of transferring it.
+
+        None when the policy has no measured compute rate and so cannot price
+        a wait against a recompute.
+        """
+        return None
 
     @abstractmethod
     def admit(

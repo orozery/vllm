@@ -41,7 +41,12 @@ class DemandTracker:
     def on_secondary_wait(self, num_bytes: int) -> None:
         self._unmet_by_secondary += num_bytes
 
-    def take(self, lead_time_s: float) -> tuple[StepSample, DemandSample]:
+    def take(
+        self,
+        lead_time_s: float,
+        scheduled_tokens: int = 0,
+        kv_bytes_per_token: float = 0.0,
+    ) -> tuple[StepSample, DemandSample]:
         """Close the step and return both views of it."""
         now = self._clock()
         step_s = max(now - self._step_started, 0.0)
@@ -55,6 +60,9 @@ class DemandTracker:
             consumed_bytes=self._consumed,
             unmet_bytes=self._unmet_by_secondary,
             lead_time_s=lead_time_s,
+            recompute_bytes_per_s=(
+                scheduled_tokens * kv_bytes_per_token / step_s if step_s else 0.0
+            ),
         )
         if self._unmet_by_load:
             self.starved_by_load += 1

@@ -67,6 +67,7 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         self._q = _Q_START
         self._lead_s = _LEAD_START_S
         self._lead_from_above = 0.0
+        self._recompute_bytes_per_s = 0.0
         self._window_bytes = 0.0
         self._demand = ConsumptionWindow()
         self._latency = SlidingQuantile()
@@ -153,6 +154,7 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
     def on_demand(self, sample: DemandSample) -> None:
         now = self._clock()
         self._lead_from_above = max(0.0, sample.lead_time_s)
+        self._recompute_bytes_per_s = sample.recompute_bytes_per_s
         self._observe(now, sample.consumed_bytes, sample.unmet_bytes)
 
     def _observe(self, now: float, consumed_bytes: int, unmet_bytes: int) -> None:
@@ -181,6 +183,12 @@ class AdaptivePacingPolicy(TransferAdmissionPolicy):
         if self._cpu_capacity_bytes is not None:
             window = min(window, self._cpu_capacity_bytes)
         self._window_bytes = float(window)
+
+    @override
+    def recompute_seconds(self, num_bytes: int) -> float | None:
+        if not self._recompute_bytes_per_s:
+            return None
+        return num_bytes / self._recompute_bytes_per_s
 
     def tier_capacity_bytes_s(self, tier: int) -> float | None:
         """The tier's measured write capacity in bytes per second, if seen."""

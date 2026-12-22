@@ -568,7 +568,8 @@ class TieringOffloadingManager(OffloadingManager):
         # Requests the window or capacity deferred. A candidate is never
         # admitted past an older deferred one on the same flow.
         self._deferred_rank: dict[str, tuple[int, int]] = {}
-        self._wake_deferred = False
+        # When each waiting request first deferred; bounds its wait.
+        self._waiting_since: dict[str, float] = {}
         self._last_defer_log = 0.0
 
         # set of keys being promoted
@@ -809,8 +810,6 @@ class TieringOffloadingManager(OffloadingManager):
             return
 
         self._drop_promotion_keys({tier_idx: requested})
-        # Data may have landed for a plan waiting on it.
-        self._wake_deferred = True
 
         self._admission_policy.on_job_finished(
             JobSample(
@@ -962,8 +961,6 @@ class TieringOffloadingManager(OffloadingManager):
                     self.primary_tier.complete_read(
                         transfer_job.keys, transfer_job.req_context
                     )
-                    # The chunks are evictable again; the head may fit now.
-                    self._wake_deferred = True
                     self._update_backpressure(tier, job_metadata, completed_job)
             if self._deferred_releases:
                 self._complete_deferred_releases(i)
@@ -1223,18 +1220,21 @@ class TieringOffloadingManager(OffloadingManager):
             admission = self._admit_promotions(state, keys_by_tier, residents=keys)
             if isinstance(admission, Skip):
                 self._waiting.pop(req_id, None)
+                self._waiting_since.pop(req_id, None)
                 self._deferred_rank.pop(req_id, None)
                 self._release_plan(req_id)
                 return None
             if isinstance(admission, Admit):
                 self._waiting.pop(req_id, None)
+                self._waiting_since.pop(req_id, None)
                 for tier_idx, key in to_promote:
                     self._queue_promotion(tier_idx, key, req_context)
             else:
                 # A Defer keeps the plan unqueued: the tier sources returned
                 # below hold the keys pending, so the caller waits and commits
-                # again. Wake it first once a promotion ends.
+                # again; the head is retried every step.
                 self._waiting[req_id] = self._rank_of(state)
+                self._waiting_since.setdefault(req_id, time.monotonic())
         for tier_idx, key in to_promote:
             state.plan_sources[key] = self.secondary_tiers[tier_idx].cache_hit_source
 
@@ -1291,6 +1291,7 @@ class TieringOffloadingManager(OffloadingManager):
             state.plan_sources.clear()
         # A released plan is no longer waiting for its data.
         self._waiting.pop(req_id, None)
+        self._waiting_since.pop(req_id, None)
         self._deferred_rank.pop(req_id, None)
         self._drop_unshared_queued_promotions(req_id)
 
@@ -1322,8 +1323,6 @@ class TieringOffloadingManager(OffloadingManager):
             ) * self._chunk_size_bytes
             assert held >= pending, "pending promotions exceed the reservation"
             self._book.release(req_id, flow_id, held - pending)
-            if held > pending:
-                self._wake_deferred = True
 
     def _promotion_allocation(
         self,
@@ -1429,6 +1428,15 @@ class TieringOffloadingManager(OffloadingManager):
         if any(self._promotion_cannot_hit(key) for key in keys):
             return Skip()
         rank = self._rank_of(state)
+        if req_id in self._deferred_rank and self._head_deadline_passed(
+            req_id, residents
+        ):
+            # Waiting has cost more than computing the data would have.
+            self._deferred_rank.pop(req_id, None)
+            self._waiting.pop(req_id, None)
+            self._waiting_since.pop(req_id, None)
+            self._log_admission("deadline")
+            return Skip()
         if any(other < rank for other in self._deferred_rank.values()):
             self._deferred_rank[req_id] = rank
             self._log_admission("rank")
@@ -1465,13 +1473,30 @@ class TieringOffloadingManager(OffloadingManager):
             self._log_admission(
                 f"capacity needed={num_needed} available="
                 f"{self.primary_tier.get_num_available_chunks()} "
-                f"evictable={num_evictable} unallocated="
+                f"free={self.primary_tier._get_num_free_chunks()} "
+                f"tier_evictable={self.primary_tier._num_evictable_cache_chunks} "
+                f"plan_evictable={num_evictable} unallocated="
                 f"{len(self._unallocated_promotion_keys)} "
+                f"store_bytes={self._book.flow_bytes(TransferFlow.STORE)} "
                 f"chunks={self.primary_tier._num_chunks}"
             )
             return Defer()
         self._deferred_rank.pop(req_id, None)
         return Admit()
+
+    def _head_deadline_passed(
+        self, req_id: str, residents: Collection[OffloadKey]
+    ) -> bool:
+        """Whether the head has waited longer than recomputing its hit costs."""
+        since = self._waiting_since.get(req_id)
+        if since is None or not residents:
+            return False
+        budget_s = self._admission_policy.recompute_seconds(
+            len(residents) * self._chunk_size_bytes
+        )
+        if budget_s is None:
+            return False
+        return time.monotonic() - since >= budget_s
 
     def _log_admission(self, detail: str) -> None:
         """Temporary: one deferral diagnosis per second."""
@@ -1575,7 +1600,6 @@ class TieringOffloadingManager(OffloadingManager):
                 FlowId(TransferFlow.LOAD, tier_idx),
                 len(keys) * self._chunk_size_bytes,
             )
-        self._wake_deferred = True
 
     def _plans_containing(
         self, keys: Collection[OffloadKey]
@@ -1836,8 +1860,6 @@ class TieringOffloadingManager(OffloadingManager):
         """
         self.primary_tier.complete_load(keys, req_context)
         self._record_req_context(req_context)
-        # Loaded chunks are evictable again; the head may fit now.
-        self._wake_deferred = True
 
     @override
     def prepare_store(
@@ -2224,9 +2246,8 @@ class TieringOffloadingManager(OffloadingManager):
             tier.on_request_finished(state.req_context)
         self._metrics.on_request_finished(state.req_context)
         del self._req_state[req_id]
-        # The request's pins and plan are gone; the next one in line may fit.
-        self._wake_deferred = True
         self._waiting.pop(req_id, None)
+        self._waiting_since.pop(req_id, None)
         self._deferred_rank.pop(req_id, None)
         self._promotion_failed_requests.discard(req_id)
         self._ready_lookups.discard(req_id)
@@ -2325,19 +2346,20 @@ class TieringOffloadingManager(OffloadingManager):
         return self.has_pending_work()
 
     def _wake_window_deferred(self) -> None:
-        """Refresh the oldest waiting request after room frees.
+        """Walk the waiting requests from the head until one does not fit.
 
-        Strict order makes this one request per release: if it still does not
-        fit it defers again, and the next release wakes it first. Lookup work
-        then follows admissions rather than queue depth.
+        A pass happens every step, because the head's deadline is time-based
+        and capacity frees through events the manager never sees. Refresh is
+        chained: admitting the head makes the next request the head, so it is
+        tried in the same pass, and the chain stops at the first deferral.
         """
-        if not (self._wake_deferred and self._waiting):
+        if not self._waiting or self._offloading_parent is None:
             return
-        self._wake_deferred = False
-        if self._offloading_parent is None:
-            return
-        oldest = min(self._waiting, key=self._waiting.__getitem__)
-        self._offloading_parent.refresh_request(oldest)
+        for req_id in sorted(self._waiting, key=self._waiting.__getitem__):
+            self._offloading_parent.refresh_request(req_id)
+            if req_id in self._waiting:
+                # It still does not fit, and nothing may overtake it.
+                break
 
     def has_pending_work(self) -> bool:
         """Report whether outstanding work needs an engine step to finish.
