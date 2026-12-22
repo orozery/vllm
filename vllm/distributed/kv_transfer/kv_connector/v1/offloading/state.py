@@ -559,6 +559,8 @@ class RequestOffloadState:
     # Why the last poll deferred: "load" or "secondary". It routes the not-yet
     # answer's bytes to the right unmet-demand cause.
     deferred_cause: str | None = None
+    # The hit bytes that wait, so the not-yet answer still counts as demand.
+    deferred_bytes: int = 0
     # Scheduler queue key: (priority, arrival).
     rank: tuple[int, int] | None = None
     # Fine-grained token boundary selected beyond the last complete offload

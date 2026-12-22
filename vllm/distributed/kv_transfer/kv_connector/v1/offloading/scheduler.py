@@ -534,11 +534,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
 
     def _mark_window_deferred(
-        self, req_status: RequestOffloadState, cause: str
+        self, req_status: RequestOffloadState, cause: str, num_bytes: int
     ) -> None:
         """A window deferral waits for a refresh, not for another poll."""
         req_status.awaiting_refresh = True
         req_status.deferred_cause = cause
+        req_status.deferred_bytes = num_bytes
         self._deferred_req_ids.add(req_status.req.request_id)
 
     def _account_deferred(self, req_status: RequestOffloadState) -> None:
@@ -547,7 +548,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         The fast path skips the lookup, not the accounting: without this the
         window never grows while requests starve.
         """
-        num_bytes = self._keys_bytes(req_status.load_sources)
+        num_bytes = req_status.deferred_bytes
         if not num_bytes:
             return
         if req_status.deferred_cause == "load":
@@ -1318,7 +1319,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 req_status.req.request_id,
             )
             self._demand.on_load_deferred(load_bytes)
-            self._mark_window_deferred(req_status, "load")
+            self._mark_window_deferred(req_status, "load", load_bytes)
             return None
 
         # Commit to the keys this load reads; None means they cannot all be served.
@@ -1360,8 +1361,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 req_status.req.request_id,
                 len(unreadable),
             )
-            self._demand.on_secondary_wait(self._keys_bytes(unreadable))
-            self._mark_window_deferred(req_status, "secondary")
+            unreadable_bytes = self._keys_bytes(unreadable)
+            self._demand.on_secondary_wait(unreadable_bytes)
+            self._mark_window_deferred(req_status, "secondary", unreadable_bytes)
             return None
         return num_hit_tokens
 
