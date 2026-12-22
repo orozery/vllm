@@ -1895,11 +1895,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 self._maybe_observe_lookup_async_delay(req_status)
         if num_hit_tokens == 0:
             self._release_plan(req_status)
-        elif self.config.supports_entries and not req_status.has_hint_boundaries:
-            # Divergence points: where the GPU prefix hit ends and where the
-            # offload hit ends.
-            req_status.add_boundary_tokens(num_computed_tokens)
-            req_status.add_boundary_tokens(num_computed_tokens + num_hit_tokens)
         req_status.update_num_hit_chunks(num_computed_tokens + (num_hit_tokens or 0))
 
         sync_load = self._reserve_sync_load(

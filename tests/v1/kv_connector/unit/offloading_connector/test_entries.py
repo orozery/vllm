@@ -232,10 +232,10 @@ def _make_turn_scheduler(num_chunks: int = 8) -> OffloadingConnectorScheduler:
 
 
 @pytest.mark.cpu_test
-def test_load_reads_the_committed_entries_after_the_hit_adds_boundaries():
-    """The GPU and offload hit ends become boundaries after the commit, which
-    re-keys the entry the load covers. The load must read the committed entry,
-    not the entry the new boundaries would build."""
+def test_a_load_reads_the_committed_entry_after_a_preemption_boundary():
+    """A boundary added between the commit and the load (a preemption point)
+    re-keys the entries the load covers. The load must read what the commit
+    pinned, not the entries the new boundary would build."""
     scheduler = _make_turn_scheduler()
     request = create_request(num_tokens=128, block_size=16)
     request.kv_transfer_params = None
@@ -250,7 +250,8 @@ def test_load_reads_the_committed_entries_after_the_hit_adds_boundaries():
     external, _ = scheduler.get_num_new_matched_tokens(request, 32)
     assert external == 96
 
-    # Both hit ends are boundaries now; the open entry is two entries.
+    # A preemption point closes the open entry at the GPU boundary.
+    req_status.add_boundary_tokens(32)
     assert req_status.boundary_chunks(0)[:2] == [0, 2]
     scheduler.update_state_after_alloc(
         request, KVCacheBlocks(([KVCacheBlock(idx) for idx in range(8)],)), external
