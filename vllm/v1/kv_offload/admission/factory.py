@@ -2,9 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Policy selection from the offload extra config."""
 
+from vllm.logger import init_logger
 from vllm.v1.kv_offload.admission.adaptive import AdaptivePacingPolicy
 from vllm.v1.kv_offload.admission.base import TransferAdmissionPolicy
 from vllm.v1.kv_offload.admission.static import StaticAdmissionPolicy
+
+logger = init_logger(__name__)
 
 STATIC = "static"
 ADAPTIVE = "adaptive"
@@ -21,6 +24,12 @@ def create_policy(
     """Build the policy `name`. `cap_bytes` is a static window; an adaptive
     policy instead caps at `cpu_capacity_bytes` less the store bytes in
     flight."""
+    logger.info(
+        "kv_offload admission policy: name=%s cap=%s cpu_capacity=%s",
+        name,
+        cap_bytes,
+        cpu_capacity_bytes,
+    )
     if name == STATIC:
         return StaticAdmissionPolicy(cap_bytes)
     if name == ADAPTIVE:
