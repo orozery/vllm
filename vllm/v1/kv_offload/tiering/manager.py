@@ -594,6 +594,7 @@ class TieringOffloadingManager(OffloadingManager):
         self._last_wake_log = 0.0
         self._capacity_skips = 0
         self._window_skips = 0
+        self._slow_warned: set[str] = set()
         self._admit_count = 0
         # TEMP: wait times from first deferral to admission.
         self._admit_waits: list[float] = []
@@ -1414,6 +1415,7 @@ class TieringOffloadingManager(OffloadingManager):
         self._deferred_rank.pop(req_id, None)
         self._defer_kind.pop(req_id, None)
         self._promotion_started.pop(req_id, None)
+        self._slow_warned.discard(req_id)
         self._drop_unshared_queued_promotions(req_id)
 
     def _release_landed_promotions(self, req_id: str) -> None:
@@ -1684,6 +1686,7 @@ class TieringOffloadingManager(OffloadingManager):
         )
 
     def _forget_deferral(self, req_id: str) -> None:
+        self._slow_warned.discard(req_id)
         self._deferred_rank.pop(req_id, None)
         self._defer_kind.pop(req_id, None)
         self._waiting.pop(req_id, None)
@@ -2596,6 +2599,17 @@ class TieringOffloadingManager(OffloadingManager):
         if not self._waiting or self._offloading_parent is None:
             return
         now = time.monotonic()
+        for req_id, since in self._waiting_since.items():
+            if req_id in self._slow_warned or now - since < 60.0:
+                continue
+            self._slow_warned.add(req_id)
+            logger.info(
+                "slow wait req=%s kind=%s age=%.1fs in_waiting=%s",
+                req_id,
+                self._defer_kind.get(req_id),
+                now - since,
+                req_id in self._waiting,
+            )
         if now - self._last_wake_log >= 1.0:
             self._last_wake_log = now
             logger.info(

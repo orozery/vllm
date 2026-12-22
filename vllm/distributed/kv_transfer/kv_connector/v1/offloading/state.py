@@ -566,6 +566,10 @@ class RequestOffloadState:
     deferred_cause: str | None = None
     # The hit bytes that wait, so the not-yet answer still counts as demand.
     deferred_bytes: int = 0
+    # When this request first answered not yet, and whether a slow wait was
+    # already reported.
+    deferred_since: float | None = None
+    slow_warned: bool = False
     # Scheduler queue key: (priority, arrival).
     rank: tuple[int, int] | None = None
     # Fine-grained token boundary selected beyond the last complete offload

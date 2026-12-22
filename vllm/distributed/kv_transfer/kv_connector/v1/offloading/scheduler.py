@@ -542,6 +542,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
         req_status.awaiting_refresh = True
         req_status.deferred_cause = cause
         req_status.deferred_bytes = num_bytes
+        if req_status.deferred_since is None:
+            req_status.deferred_since = time.monotonic()
         self._deferred_req_ids.add(req_status.req.request_id)
 
     def _account_deferred(self, req_status: RequestOffloadState) -> None:
@@ -1167,6 +1169,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             return
         assert req_status is not None
         req_status.awaiting_refresh = False
+        req_status.deferred_since = None
+        req_status.slow_warned = False
         self._deferred_req_ids.discard(req_id)
         num_hit_tokens = self._plan_load(
             req_status,
@@ -1226,6 +1230,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
             # A deferred request answers "not yet" without a new lookup; a
             # refresh clears the flag when the window or lookup changes.
             self._account_deferred(req_status)
+            since = req_status.deferred_since
+            if since is not None and not req_status.slow_warned:
+                age = time.monotonic() - since
+                if age >= 60.0:
+                    req_status.slow_warned = True
+                    logger.info(
+                        "slow refresh req=%s cause=%s age=%.1fs",
+                        req_status.req.request_id,
+                        req_status.deferred_cause,
+                        age,
+                    )
             return None, False
 
         if req_status.transfer_jobs:
@@ -2235,6 +2250,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
                     deferred_status = self._req_status.get(deferred_id)
                     if deferred_status is not None:
                         deferred_status.awaiting_refresh = False
+                        deferred_status.deferred_since = None
+                        deferred_status.slow_warned = False
                 self._deferred_req_ids.clear()
             self._book.release(job_status.req_id, flow_id, job_bytes)
             req_status = self._req_status[job_status.req_id]

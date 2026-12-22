@@ -18,19 +18,28 @@ _MAX_SAMPLES = 4096
 def aggregate_rate(
     samples: Sequence[tuple[float, int, float]],
 ) -> float | None:
-    """Tier throughput: bytes completed over the wall time it was busy.
+    """Tier throughput: bytes completed over the time it had work in flight.
 
-    Samples are (completion time, bytes, service time). Overlapping jobs make
-    the completion span shorter than the summed service, which is exactly the
-    parallelism the tier provides; a single per-job ratio would miss it.
+    Samples are (completion time, bytes, service time). The denominator is
+    the union of the transfers' [completion - service, completion] intervals,
+    never the completion span: idle gaps between transfers are not capacity,
+    and counting them would make an underfed tier look slower and slower.
     """
     if not samples:
         return None
-    span = samples[-1][0] - samples[0][0]
-    wall = max(span, max(service for _, _, service in samples))
-    if wall <= 0:
+    intervals = sorted((end - service, end) for end, _, service in samples)
+    busy = 0.0
+    cur_start, cur_end = intervals[0]
+    for start, end in intervals[1:]:
+        if start <= cur_end:
+            cur_end = max(cur_end, end)
+        else:
+            busy += cur_end - cur_start
+            cur_start, cur_end = start, end
+    busy += cur_end - cur_start
+    if busy <= 0:
         return None
-    return sum(bytes_ for _, bytes_, _ in samples) / wall
+    return sum(bytes_ for _, bytes_, _ in samples) / busy
 
 
 def median_service(samples: Sequence[tuple[float, int, float]]) -> float | None:
