@@ -2600,7 +2600,7 @@ class TieringOffloadingManager(OffloadingManager):
             return
         now = time.monotonic()
         for req_id, since in self._waiting_since.items():
-            if req_id in self._slow_warned or now - since < 60.0:
+            if req_id in self._slow_warned or now - since < 20.0:
                 continue
             self._slow_warned.add(req_id)
             logger.info(

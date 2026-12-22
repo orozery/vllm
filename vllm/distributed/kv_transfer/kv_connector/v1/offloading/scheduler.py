@@ -1233,7 +1233,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             since = req_status.deferred_since
             if since is not None and not req_status.slow_warned:
                 age = time.monotonic() - since
-                if age >= 60.0:
+                if age >= 20.0:
                     req_status.slow_warned = True
                     logger.info(
                         "slow refresh req=%s cause=%s age=%.1fs",
