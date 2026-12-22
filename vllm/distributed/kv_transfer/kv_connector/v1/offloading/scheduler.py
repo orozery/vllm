@@ -324,6 +324,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._demand = DemandTracker()
         # Arrival order composes the scheduler rank with priority.
         self._arrival_counter = 0
+        self._last_refresh_log = 0.0
         # Requests answering "not yet" until a refresh makes a walk useful.
         self._deferred_req_ids: set[ReqId] = set()
 
@@ -1139,22 +1140,35 @@ class OffloadingConnectorScheduler(OffloadingParent):
         commit_hits() queue the promotions; the manager flushes them
         afterwards.
         """
+        reason = None
         if not self._offloading_enabled or not self.access_mode.can_read:
+            reason = "disabled"
+        req_status = self._req_status.get(req_id) if reason is None else None
+        if reason is None:
+            if req_status is None or req_status.finished_signaled:
+                reason = "gone"
+            elif req_status.finished_context is not None:
+                reason = "finished_context"
+            elif req_status.req.is_finished():
+                reason = "finished"
+            elif (
+                req_status.deferred_lookup_start_time is None
+                and not req_status.awaiting_refresh
+            ):
+                reason = "no_lookup"
+            elif req_status.transfer_jobs or req_status.load_failed:
+                reason = "busy"
+        now = time.monotonic()
+        if now - self._last_refresh_log >= 1.0 or reason is None:
+            self._last_refresh_log = now
+            logger.info(
+                "refresh %s: %s",
+                req_id,
+                reason or "walk",
+            )
+        if reason is not None:
             return
-        req_status = self._req_status.get(req_id)
-        if req_status is None or req_status.finished_signaled:
-            return
-        if req_status.finished_context is not None:
-            return
-        if req_status.req.is_finished():
-            return
-        if req_status.deferred_lookup_start_time is None and not (
-            req_status.awaiting_refresh
-        ):
-            # A lookup in progress, or a poll that answered not yet.
-            return
-        if req_status.transfer_jobs or req_status.load_failed:
-            return
+        assert req_status is not None
         req_status.awaiting_refresh = False
         self._deferred_req_ids.discard(req_id)
         num_hit_tokens = self._plan_load(

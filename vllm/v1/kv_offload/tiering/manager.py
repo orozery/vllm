@@ -571,6 +571,7 @@ class TieringOffloadingManager(OffloadingManager):
         # When each waiting request first deferred; bounds its wait.
         self._waiting_since: dict[str, float] = {}
         self._last_defer_log = 0.0
+        self._last_wake_log = 0.0
 
         # set of keys being promoted
         self._inflight_promotion_keys: set[OffloadKey] = set()
@@ -2355,6 +2356,15 @@ class TieringOffloadingManager(OffloadingManager):
         """
         if not self._waiting or self._offloading_parent is None:
             return
+        now = time.monotonic()
+        if now - self._last_wake_log >= 1.0:
+            self._last_wake_log = now
+            logger.info(
+                "wake pass: waiting=%d rate=%.1f head_waited=%.2f",
+                len(self._waiting),
+                self._admission_policy.recompute_seconds(1) or 0.0,
+                now - min(self._waiting_since.values(), default=now),
+            )
         for req_id in sorted(self._waiting, key=self._waiting.__getitem__):
             self._offloading_parent.refresh_request(req_id)
             if req_id in self._waiting:
