@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from vllm.utils.gc_utils import gc_untrack
 from vllm.v1.kv_offload.base import (
     OffloadKey,
     ReqContext,
@@ -23,11 +24,14 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+from vllm.v1.kv_offload.cpu.policies.base import ChunkStatus
 
 SMOKE = os.environ.get("S0_SMOKE") == "1"
 POLICIES = ("lru", "arc")
 SIZES = (1_000, 5_000) if SMOKE else (1_000, 100_000, 1_000_000)
 STEPS = 50 if SMOKE else 2000
+UNTRACK_SIZES = (5_000,) if SMOKE else (100_000, 1_000_000)
+UNTRACK_STEPS = 50 if SMOKE else 2000
 TRIGGER = StoreTrigger.ON_COMPUTE
 CHUNK_TOKENS = 256
 HIT_SET = 256
@@ -39,6 +43,7 @@ SCHEDULE_EMPTY = ScheduleEndContext(
 STEP_EMPTY = StepEndContext()
 # Small sizes first, so the N=1_000_000 cases run last.
 SIZE_PARAMS = [(policy, n) for n in SIZES for policy in POLICIES]
+UNTRACK_PARAMS = [(policy, n) for n in UNTRACK_SIZES for policy in POLICIES]
 
 
 def emit(line: str) -> None:
@@ -89,6 +94,64 @@ def full_collect_ms() -> float:
         gc.collect()
         times.append(time.perf_counter_ns() - start)
     return min(times) / 1e6
+
+
+def drain_step(
+    manager: CPUOffloadingManager, label: str, cache_policy: str, num_chunks: int
+) -> None:
+    """Run one empty schedule/step end so per-batch state is drained."""
+    manager.on_schedule_end(SCHEDULE_EMPTY)
+    manager.on_step_end(STEP_EMPTY)
+    emit(
+        f"{label} policy={cache_policy} N={num_chunks} variant=drained "
+        f"pending_alloc_sizes={len(manager.allocation_sizes_in_current_batch)}"
+    )
+
+
+def policy_dicts(policy: object) -> dict[str, dict]:
+    """Top-level dict/OrderedDict attributes of the policy, by name."""
+    return {
+        name: value for name, value in vars(policy).items() if isinstance(value, dict)
+    }
+
+
+def policy_chunks(policy: object) -> list[ChunkStatus]:
+    """Every ChunkStatus held as a value in one of the policy's dicts."""
+    return [
+        value
+        for container in policy_dicts(policy).values()
+        for value in container.values()
+        if isinstance(value, ChunkStatus)
+    ]
+
+
+def untrack_container(
+    cache_policy: str, num_chunks: int, attr: str, container: dict
+) -> None:
+    """Untrack one index container, emitting its shape and tracking states."""
+    before = gc.is_tracked(container)
+    try:
+        gc_untrack(container)
+        tracked_after = gc.is_tracked(container)
+    except Exception as exc:
+        emit(
+            f"gc_untrack policy={cache_policy} N={num_chunks} "
+            f"variant=containers_untracked attr={attr} "
+            f"type={type(container).__name__} len={len(container)} "
+            f"error={type(exc).__name__}: {exc}"
+        )
+        return
+    sample_key = next(iter(container))
+    sample_value = container[sample_key]
+    emit(
+        f"gc_untrack policy={cache_policy} N={num_chunks} "
+        f"variant=containers_untracked attr={attr} "
+        f"type={type(container).__name__} len={len(container)} "
+        f"sample_key_type={type(sample_key).__name__} "
+        f"sample_value_type={type(sample_value).__name__} "
+        f"sample_value_tracked={gc.is_tracked(sample_value)} "
+        f"tracked_before={before} tracked_after={tracked_after}"
+    )
 
 
 def type_counts() -> Counter[str]:
@@ -209,6 +272,11 @@ def emit_load(
 
 @pytest.mark.parametrize(("cache_policy", "num_chunks"), SIZE_PARAMS)
 def test_gc_index_cost(cache_policy: str, num_chunks: int) -> None:
+    # Benchmark-owned inputs, built before the baseline so they are not counted
+    # as manager growth.
+    keys = make_keys(num_chunks)
+    positions = make_positions(num_chunks)
+
     # 1. Baseline collector state.
     gc.collect()
     base_objs = len(gc.get_objects())
@@ -217,9 +285,8 @@ def test_gc_index_cost(cache_policy: str, num_chunks: int) -> None:
 
     # 2. Fill the cache completely and measure the delta.
     manager = CPUOffloadingManager(num_chunks=num_chunks, cache_policy=cache_policy)
-    keys = make_keys(num_chunks)
-    positions = make_positions(num_chunks)
     populate(manager, keys, positions)
+    drain_step(manager, "gc_index", cache_policy, num_chunks)
 
     objs = len(gc.get_objects())
     ms = full_collect_ms()
@@ -310,3 +377,98 @@ def test_gc_index_cost(cache_policy: str, num_chunks: int) -> None:
     # 7. Drop the manager.
     del manager
     gc.collect()
+
+
+@pytest.mark.parametrize(("cache_policy", "num_chunks"), UNTRACK_PARAMS)
+def test_gc_untrack_variants(cache_policy: str, num_chunks: int) -> None:
+    # Everything this test allocates is dropped again before teardown, so the
+    # block baseline isolates what the manager does not return.
+    blocks_before = sys.getallocatedblocks()
+    keys = make_keys(num_chunks)
+    positions = make_positions(num_chunks)
+
+    gc.collect()
+    base_ms = full_collect_ms()
+
+    manager = CPUOffloadingManager(num_chunks=num_chunks, cache_policy=cache_policy)
+    populate(manager, keys, positions)
+    drain_step(manager, "gc_untrack", cache_policy, num_chunks)
+
+    # 1. Full index, nothing untracked.
+    ms = full_collect_ms()
+    emit(
+        f"gc_untrack policy={cache_policy} N={num_chunks} "
+        f"variant=baseline_tracked full_collect_ms={ms:.3f} "
+        f"base_ms={base_ms:.3f} delta_ms={ms - base_ms:.3f}"
+    )
+
+    # 2. Untrack every ChunkStatus held by the policy's containers.
+    chunks = policy_chunks(manager._policy)
+    was_tracked = sum(1 for chunk in chunks if gc.is_tracked(chunk))
+    for chunk in chunks:
+        gc_untrack(chunk)
+    ms = full_collect_ms()
+    emit(
+        f"gc_untrack policy={cache_policy} N={num_chunks} "
+        f"variant=chunks_untracked full_collect_ms={ms:.3f} "
+        f"base_ms={base_ms:.3f} delta_ms={ms - base_ms:.3f} "
+        f"count={len(chunks)} was_tracked={was_tracked}"
+    )
+
+    # 3. Also untrack the top-level index dicts.
+    attr = container = None
+    containers = {
+        name: value
+        for name, value in policy_dicts(manager._policy).items()
+        if len(value) >= num_chunks // 2
+    }
+    for attr, container in containers.items():
+        untrack_container(cache_policy, num_chunks, attr, container)
+    ms = full_collect_ms()
+    emit(
+        f"gc_untrack policy={cache_policy} N={num_chunks} "
+        f"variant=containers_untracked full_collect_ms={ms:.3f} "
+        f"base_ms={base_ms:.3f} delta_ms={ms - base_ms:.3f} "
+        f"containers={len(containers)}"
+    )
+
+    # 4. Churn: hit path plus stores that evict.
+    hit_size = min(HIT_SET, num_chunks // 4)
+    hit_keys = keys[:hit_size]
+    hit_positions = make_positions(hit_size)
+    churn_keys, churn_positions = build_store_batches(num_chunks, UNTRACK_STEPS)
+    churn = run_load(
+        manager,
+        f"{cache_policy}-{num_chunks}-untrack",
+        hit_keys,
+        hit_positions,
+        churn_keys,
+        churn_positions,
+        UNTRACK_STEPS,
+    )
+    del churn
+    ms = full_collect_ms()
+    tracked_chunks = sum(1 for obj in gc.get_objects() if isinstance(obj, ChunkStatus))
+    emit(
+        f"gc_untrack policy={cache_policy} N={num_chunks} "
+        f"variant=after_churn full_collect_ms={ms:.3f} "
+        f"base_ms={base_ms:.3f} delta_ms={ms - base_ms:.3f} "
+        f"churn_steps={UNTRACK_STEPS} tracked_chunks={tracked_chunks}"
+    )
+    for attr, container in containers.items():
+        emit(
+            f"gc_untrack policy={cache_policy} N={num_chunks} "
+            f"variant=after_churn attr={attr} type={type(container).__name__} "
+            f"len={len(container)} tracked_now={gc.is_tracked(container)}"
+        )
+
+    # 5. Teardown: drop everything and see whether the blocks come back.
+    del manager, keys, positions, chunks, containers, container, attr
+    del hit_keys, hit_positions, churn_keys, churn_positions
+    gc.collect()
+    blocks_after = sys.getallocatedblocks()
+    emit(
+        f"gc_untrack policy={cache_policy} N={num_chunks} variant=teardown "
+        f"blocks_before={blocks_before} blocks_after={blocks_after} "
+        f"delta_blocks={blocks_after - blocks_before}"
+    )
