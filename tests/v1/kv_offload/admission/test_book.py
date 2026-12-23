@@ -25,6 +25,15 @@ def test_book_tracks_each_flow_and_request_separately():
     assert book.total_bytes(FlowId(TransferFlow.STORE)) == 16
 
 
+def test_book_flow_bytes_rejects_a_flow_id():
+    """A FlowId here used to match nothing and read zero; fail loudly now."""
+    book = ReservationBook()
+    with pytest.raises(AssertionError):
+        book.flow_bytes(FlowId(TransferFlow.LOAD, 0))
+    with pytest.raises(AssertionError):
+        book.request_flow_bytes("r", FlowId(TransferFlow.LOAD, 0))
+
+
 def test_book_rejects_release_of_unheld_bytes():
     book = ReservationBook()
     book.reserve("r", FlowId(TransferFlow.LOAD), 16)

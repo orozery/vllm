@@ -120,6 +120,22 @@ def test_adaptive_cap_excludes_store_bytes_in_flight():
     assert isinstance(policy.admit(_candidate(1), book), Defer)
 
 
+def test_adaptive_cascade_window_counts_held_store_bytes():
+    now = [0.0]
+    policy = AdaptivePacingPolicy(clock=lambda: now[0])
+    flow = FlowId(TransferFlow.STORE, 0)
+    now[0] = 1.0
+    policy.on_job_finished(JobSample(flow, num_bytes=100, elapsed_s=1.0, success=True))
+    policy.on_step(StepSample(step_s=0.1, consumed_bytes=0))
+    book = ReservationBook()
+    book.reserve("writer", flow, 500)
+
+    candidate = TransferCandidate("r", (TransferPart(flow, 100),))
+
+    # Window is 100 B/s x 1 s + 100 B; 500 B already held exceeds it.
+    assert isinstance(policy.admit(candidate, book), Defer)
+
+
 def test_adaptive_floor_overrides_a_refused_cascade():
     now = [0.0]
     policy = AdaptivePacingPolicy(cascade_share=0.5, clock=lambda: now[0])

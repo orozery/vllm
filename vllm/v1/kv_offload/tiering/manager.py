@@ -1785,8 +1785,8 @@ class TieringOffloadingManager(OffloadingManager):
         """
         held = sum(
             max(
-                self._book.flow_bytes(part.flow_id)
-                - self._book.request_flow_bytes(candidate.req_id, part.flow_id),
+                self._book.total_bytes(part.flow_id)
+                - self._book.bytes_for(candidate.req_id, part.flow_id),
                 0,
             )
             for part in candidate.parts

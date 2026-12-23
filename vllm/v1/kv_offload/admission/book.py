@@ -44,6 +44,9 @@ class ReservationBook:
 
     def flow_bytes(self, flow: TransferFlow) -> int:
         """Bytes held across every tier of `flow`."""
+        assert isinstance(flow, TransferFlow), (
+            "flow_bytes takes a TransferFlow; use total_bytes(FlowId) for one tier"
+        )
         return sum(
             held for flow_id, held in self._total.items() if flow_id.flow is flow
         )
@@ -54,6 +57,10 @@ class ReservationBook:
 
     def request_flow_bytes(self, req_id: str, flow: TransferFlow) -> int:
         """Bytes one request holds across every tier of `flow`."""
+        assert isinstance(flow, TransferFlow), (
+            "request_flow_bytes takes a TransferFlow; use bytes_for(req, "
+            "FlowId) for one tier"
+        )
         held = self._by_request.get(req_id)
         if held is None:
             return 0

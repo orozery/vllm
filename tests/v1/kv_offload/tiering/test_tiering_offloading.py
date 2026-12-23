@@ -1167,6 +1167,16 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
         assert self._held(TransferFlow.LOAD) == 0
 
+    def test_bytes_ahead_counts_admitted_bytes(self, manager_setup):
+        """Bytes another request holds on the flow are ahead of a candidate,
+        and its own reservation is not."""
+        flow_id = FlowId(TransferFlow.LOAD, 0)
+        candidate = TransferCandidate("me", (TransferPart(flow_id, 10),))
+        self.manager._book.reserve("other", flow_id, 64)
+        self.manager._book.reserve("me", flow_id, 5)
+
+        assert self.manager._bytes_ahead(candidate) == 64
+
     def test_eta_skip_requires_a_busy_tier(self, manager_setup):
         """A skip is refused while the tier is idle or unmeasured, and the
         mechanism deadline still bounds that admission's wait."""
