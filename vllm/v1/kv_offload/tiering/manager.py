@@ -22,6 +22,7 @@ Key Design Principles:
 import functools
 import threading
 import time
+from bisect import bisect_left
 from collections import deque
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -593,6 +594,11 @@ class TieringOffloadingManager(OffloadingManager):
         self._read_samples: dict[int, deque[tuple[float, int, float]]] = {}
         # Why each waiting request deferred ("window", "capacity", "store").
         # The wait clock itself lives on the request state.
+        # Prefix sums of waiting hit bytes in rank order, so a candidate's
+        # "bytes ahead" includes deferred requests, not only admitted ones.
+        self._ahead_dirty = True
+        self._ahead_ranks: list[tuple[int, int]] = []
+        self._ahead_prefix: list[int] = [0]
         self._defer_kind: dict[str, str] = {}
         self._last_defer_log = 0.0
         self._last_wake_log = 0.0
@@ -1378,6 +1384,7 @@ class TieringOffloadingManager(OffloadingManager):
         # for a retry even when there is no promotion to queue.
         if unreadable:
             self._waiting[req_id] = self._rank_of(state)
+            self._ahead_dirty = True
             if state.wait_since is None:
                 state.wait_since = time.monotonic()
             if req_id not in self._deferred_rank:
@@ -1393,6 +1400,7 @@ class TieringOffloadingManager(OffloadingManager):
                 return None
         else:
             self._waiting.pop(req_id, None)
+            self._ahead_dirty = True
         for tier_idx, key in pending:
             state.plan_sources[key] = self.secondary_tiers[tier_idx].cache_hit_source
 
@@ -1451,6 +1459,7 @@ class TieringOffloadingManager(OffloadingManager):
             state.plan_sources.clear()
         # A released plan is no longer waiting for its data.
         self._waiting.pop(req_id, None)
+        self._ahead_dirty = True
         self._deferred_rank.pop(req_id, None)
         self._defer_kind.pop(req_id, None)
         self._promotion_started.pop(req_id, None)
@@ -1732,8 +1741,13 @@ class TieringOffloadingManager(OffloadingManager):
         return budget_s is not None and time.monotonic() - since >= budget_s
 
     def _bytes_ahead(self, candidate: TransferCandidate) -> int:
-        """Bytes other requests hold on the candidate's flows."""
-        return sum(
+        """Bytes ahead of the candidate on its flows.
+
+        Admitted and in-flight bytes are held in the book; deferred requests
+        hold nothing, so their hit bytes come from the rank-ordered prefix
+        sums. A candidate 100 deep must see the 99 plans queued ahead.
+        """
+        held = sum(
             max(
                 self._book.flow_bytes(part.flow_id)
                 - self._book.request_flow_bytes(candidate.req_id, part.flow_id),
@@ -1742,12 +1756,35 @@ class TieringOffloadingManager(OffloadingManager):
             for part in candidate.parts
             if part.flow_id.flow is TransferFlow.LOAD
         )
+        return held + self._waiting_bytes_before(candidate.rank)
+
+    def _waiting_bytes_before(self, rank: tuple[int, int] | None) -> int:
+        if self._ahead_dirty:
+            items = sorted(
+                (self._waiting[req_id], req_id)
+                for req_id in self._waiting
+                if req_id in self._req_state
+            )
+            self._ahead_ranks = [item_rank for item_rank, _ in items]
+            prefix = [0]
+            total = 0
+            for _, req_id in items:
+                total += (
+                    len(self._req_state[req_id].plan_sources) * self._chunk_size_bytes
+                )
+                prefix.append(total)
+            self._ahead_prefix = prefix
+            self._ahead_dirty = False
+        if rank is None:
+            return self._ahead_prefix[-1]
+        return self._ahead_prefix[bisect_left(self._ahead_ranks, rank)]
 
     def _forget_deferral(self, req_id: str) -> None:
         self._slow_warned.discard(req_id)
         self._deferred_rank.pop(req_id, None)
         self._defer_kind.pop(req_id, None)
         self._waiting.pop(req_id, None)
+        self._ahead_dirty = True
 
     def _log_admission(self, detail: str) -> None:
         """Temporary: one deferral diagnosis per second."""
@@ -2556,6 +2593,7 @@ class TieringOffloadingManager(OffloadingManager):
         self._metrics.on_request_finished(state.req_context)
         del self._req_state[req_id]
         self._waiting.pop(req_id, None)
+        self._ahead_dirty = True
         self._deferred_rank.pop(req_id, None)
         self._defer_kind.pop(req_id, None)
         self._promotion_failed_requests.discard(req_id)
