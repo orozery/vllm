@@ -123,6 +123,7 @@ from vllm.v1.fault_tolerance.utils import FaultToleranceRequest
 from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
 )
+from vllm.v1.kv_offload.s0_timing import timed_step
 from vllm.v1.metrics.stats import SchedulerIterationDetails, SchedulerStats
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -274,6 +275,8 @@ class EngineCore:
                 num_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             )
 
+        self.step = timed_step(self.step)
+        self.step_with_batch_queue = timed_step(self.step_with_batch_queue)
         self.step_fn = (
             self.step if self.batch_queue is None else self.step_with_batch_queue
         )

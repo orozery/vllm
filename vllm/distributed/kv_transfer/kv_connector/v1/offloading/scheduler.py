@@ -80,6 +80,7 @@ from vllm.v1.kv_offload.base import (
     TierFilter,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.s0_timing import wrap_instance
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
@@ -408,6 +409,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             handler_cls.trigger: handler_cls(self.config, self._events_tracker)
             for handler_cls in handler_classes
         }
+        wrap_instance(self.manager, "manager")
+        wrap_instance(self, "connector")
 
     # Read by has_pending_push_work() and the store sinks. Declared on the
     # class so an instance built without __init__ still reads False rather
