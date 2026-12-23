@@ -92,6 +92,8 @@ class TransferJobStatus:
     fenced_block_ids: list[int] | None = None
     # The trigger of the handler that made a store job. The scheduler sets it.
     trigger: StoreTrigger | None = None
+    # `time.monotonic()` when the job was created.
+    created_at: float = 0.0
 
 
 @dataclass

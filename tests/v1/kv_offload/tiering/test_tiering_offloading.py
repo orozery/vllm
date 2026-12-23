@@ -15,6 +15,7 @@ import os
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from typing import cast
@@ -34,6 +35,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     _parse_tier_filter,
 )
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
+from vllm.v1.kv_offload.admission.base import (
+    FlowId,
+    TransferCandidate,
+    TransferFlow,
+    TransferPart,
+)
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     Locality,
@@ -782,10 +789,18 @@ class TestTieringOffloadingManager:
             secondary_tiers=[self.secondary_tier1, self.secondary_tier2],
         )
 
-    def _simulate_on_schedule_end(self, new_req_ids: list[str] | None = None):
+    def _simulate_on_schedule_end(
+        self,
+        new_req_ids: list[str] | None = None,
+        scheduled_req_ids: list[str] | None = None,
+    ):
         """Simulate end of scheduler step: lifecycle flush + drain events."""
+        extra = {"scheduled_req_ids": scheduled_req_ids} if scheduled_req_ids else {}
         ctx = ScheduleEndContext(
-            new_req_ids=new_req_ids or [], preempted_req_ids=(), live_plan_req_ids=()
+            new_req_ids=new_req_ids or [],
+            preempted_req_ids=(),
+            live_plan_req_ids=(),
+            **extra,
         )
         self.manager.on_schedule_end(ctx)
         list(self.manager.take_events())
@@ -802,6 +817,29 @@ class TestTieringOffloadingManager:
         for key in keys:
             assert self.manager.lookup(key, req_context) is LookupResult.HIT_PENDING
         assert self.manager.commit_hits(keys, req_context) is not None
+
+    def _promote_and_land(
+        self, keys: list[OffloadKey], req_context: ReqContext
+    ) -> None:
+        """Commit, flush, and reap a request's promotions."""
+        self._commit_promotion(keys, req_context)
+        self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+
+    def _held(self, flow: TransferFlow, tier_idx: int = 0) -> int:
+        return self.manager._book.total_bytes(FlowId(flow, tier_idx))
+
+    def _register_promotion_job(
+        self, job: TieringTransferJob, tier_idx: int = 0
+    ) -> None:
+        """Register a hand-built promotion job the way the admission path
+        would, reserving its bytes before registration."""
+        self.manager._book.reserve(
+            job.req_context.req_id,
+            FlowId(TransferFlow.LOAD, tier_idx),
+            len(job.requested_keys) * self.manager._chunk_size_bytes,
+        )
+        self.manager._register_job(job, tier_idx)
 
     def test_failed_promotion_finalizes_primary_with_failure(self, manager_setup):
         """A failed promotion still finalizes the primary slots with
@@ -825,7 +863,7 @@ class TestTieringOffloadingManager:
             keys=to_keys([1, 2]),
             alloc_fn=alloc_fn_impl,
         )
-        self.manager._register_job(job, 0)
+        self._register_promotion_job(job)
         # Hand-built job: the tier normally redeems the allocation in
         # submit_load; do it here so the job is materialized.
         job.materialize()
@@ -850,7 +888,7 @@ class TestTieringOffloadingManager:
             alloc_fn=lambda keys, ctx: None,
             is_promotion=True,
         )
-        self.manager._register_job(job, 0)
+        self._register_promotion_job(job)
         failed = JobResult(job_id=job.job_id, success=False)
         with patch.object(
             self.secondary_tier1, "get_finished_jobs", return_value=[failed]
@@ -870,7 +908,7 @@ class TestTieringOffloadingManager:
             alloc_fn=lambda keys, ctx: None,
             is_promotion=True,
         )
-        self.manager._register_job(job, 0)
+        self._register_promotion_job(job)
 
         # No pending stores or cascades, so finalization runs immediately --
         # the in-flight promotion is not part of the finalize gate.
@@ -908,7 +946,7 @@ class TestTieringOffloadingManager:
             alloc_fn=alloc_fn_impl,
         )
 
-        self.manager._register_job(job, 0)
+        self._register_promotion_job(job)
         job.materialize()
 
         ok = JobResult(job_id=job_id, success=True)
@@ -918,6 +956,365 @@ class TestTieringOffloadingManager:
         ):
             self.manager._process_finished_jobs()
         completed.assert_called_once_with(to_keys([1]), _CTX, True)
+
+    @pytest.fixture
+    def windowed_setup(self, manager_lock):
+        """A manager whose promotion window holds exactly two chunks."""
+        self.primary_tier = CPUPrimaryTierOffloadingManager(
+            num_chunks=5, mmap_region=_mock_mmap_region(5)
+        )
+        parent_ctx = _parent_ctx(self.primary_tier.get_kv_memoryview(), manager_lock)
+        self.secondary_tier1 = ExampleSecondaryTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=parent_ctx,
+            tier_type="example",
+        )
+        self.manager = TieringOffloadingManager(
+            lock=manager_lock,
+            primary_tier=self.primary_tier,
+            secondary_tiers=[self.secondary_tier1],
+            promotion_window_bytes=2 * 16,
+        )
+
+    def test_promotion_reservation_spans_admission_to_load(self, manager_setup):
+        """A promotion keeps its bytes from admission until its load consumes
+        them, including the time its data sits landed."""
+        keys = to_keys([1, 2])
+        for key in keys:
+            self.secondary_tier1.chunks[key] = True
+        self._start_request()
+        self._commit_promotion(keys)
+        assert self._held(TransferFlow.LOAD) == 2 * self.manager._chunk_size_bytes
+
+        self._simulate_on_schedule_end()
+        assert self._held(TransferFlow.LOAD) == 2 * self.manager._chunk_size_bytes
+        # The data landed, but it stays in the window until the load reads it.
+        self._simulate_on_schedule_end()
+        assert self._held(TransferFlow.LOAD) == 2 * self.manager._chunk_size_bytes
+
+        self.manager.prepare_load(keys, _CTX)
+        assert self._held(TransferFlow.LOAD) == 0
+
+    def test_cascade_reservation_spans_submit_to_completion(self, manager_setup):
+        """A cascade holds its bytes from submission until its job ends."""
+        keys = to_keys([0, 1])
+        self._start_request()
+        stored = self.manager.prepare_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+        assert stored is not None
+        self.manager.complete_store(keys, _CTX, trigger=StoreTrigger.ON_COMPUTE)
+
+        assert self._held(TransferFlow.STORE) == 2 * self.manager._chunk_size_bytes
+
+        # prepare_store already polled this step, so the cascade completes on
+        # the step after the submission.
+        self._simulate_on_schedule_end()
+        self._simulate_on_schedule_end()
+        assert self._held(TransferFlow.STORE) == 0
+
+    def test_promotion_window_defers_the_next_request(self, windowed_setup):
+        """A landed, unconsumed promotion fills the window; the next request
+        waits, and consuming the window admits it."""
+        ctx_a = ReqContext(req_id="a")
+        ctx_b = ReqContext(req_id="b")
+        keys_a, keys_b = to_keys([0, 1]), to_keys([2, 3])
+        for key in (*keys_a, *keys_b):
+            self.secondary_tier1.chunks[key] = True
+        self._start_request(ctx_a)
+        self._start_request(ctx_b)
+
+        self._promote_and_land(keys_a, ctx_a)
+        assert self._held(TransferFlow.LOAD) == 2 * 16
+
+        assert self.manager.commit_hits(keys_b, ctx_b) is not None
+        assert not self.manager._pending_load_submissions
+        assert set(self.manager._req_state[ctx_b.req_id].plan_sources) == set(keys_b)
+
+        self.manager.prepare_load(keys_a, ctx_a)
+        assert self._held(TransferFlow.LOAD) == 0
+        assert self.manager.commit_hits(keys_b, ctx_b) is not None
+        assert set(self.manager._pending_load_submissions[0]) == {ctx_b.req_id}
+
+    def test_promotion_window_pins_landed_data_until_its_load(self, windowed_setup):
+        """Landed data of an admitted plan stays pinned even when the request
+        is not scheduled that step."""
+        ctx = ReqContext(req_id="a")
+        keys = to_keys([0, 1])
+        for key in keys:
+            self.secondary_tier1.chunks[key] = True
+        self._start_request(ctx)
+        self._promote_and_land(keys, ctx)
+
+        state = self.manager._req_state[ctx.req_id]
+        assert set(state.commit_pins) == set(keys)
+        self._simulate_on_schedule_end()
+        assert set(state.commit_pins) == set(keys)
+
+        self.manager.prepare_load(keys, ctx)
+        assert state.commit_pins == set()
+
+    def test_finishing_a_request_releases_its_landed_promotions(self, windowed_setup):
+        ctx = ReqContext(req_id="a")
+        keys = to_keys([0, 1])
+        for key in keys:
+            self.secondary_tier1.chunks[key] = True
+        self._start_request(ctx)
+        self._promote_and_land(keys, ctx)
+        assert self._held(TransferFlow.LOAD) == 2 * 16
+
+        self.manager.on_request_finished(ctx)
+
+        assert self._held(TransferFlow.LOAD) == 0
+
+    def test_promotion_window_admits_an_oversized_hit_on_an_idle_flow(
+        self, windowed_setup
+    ):
+        """Windows pace concurrency, not size: an idle flow admits a hit past
+        the window, so the pipeline makes progress."""
+        ctx = ReqContext(req_id="a")
+        keys = to_keys([0, 1, 2])
+        for key in keys:
+            self.secondary_tier1.chunks[key] = True
+        self._start_request(ctx)
+
+        assert self.manager.commit_hits(keys, ctx) is not None
+        assert set(self.manager._pending_load_submissions[0]) == {ctx.req_id}
+
+    def test_promotion_window_wakes_a_deferred_request(self, windowed_setup):
+        """Consuming the window asks the connector to refresh the requests
+        that were waiting on it."""
+        parent = MagicMock()
+        self.manager._offloading_parent = parent
+        ctx_a = ReqContext(req_id="a")
+        ctx_b = ReqContext(req_id="b")
+        keys_a, keys_b = to_keys([0, 1]), to_keys([2, 3])
+        for key in (*keys_a, *keys_b):
+            self.secondary_tier1.chunks[key] = True
+        self._start_request(ctx_a)
+        self._start_request(ctx_b)
+        self._promote_and_land(keys_a, ctx_a)
+        assert self.manager.commit_hits(keys_b, ctx_b) is not None
+        assert not self.manager._pending_load_submissions
+
+        # Earlier landings refreshed their own plans; only the wake under test
+        # interests us.
+        parent.reset_mock()
+        self.manager.prepare_load(keys_a, ctx_a)
+        self._simulate_on_schedule_end()
+
+        parent.refresh_request.assert_called_once_with(ctx_b.req_id)
+
+    def test_deadline_release_keeps_another_requests_inflight_promotion(
+        self, manager_setup, monkeypatch
+    ):
+        """Releasing a waiting plan must not return bytes another request's
+        in-flight promotion owns, and the skip sticks for the episode."""
+        key, extra = to_keys([1])[0], to_keys([2])[0]
+        for k in (key, extra):
+            self.secondary_tier1.chunks[k] = True
+        ctx_a = ReqContext(req_id="a")
+        ctx_b = ReqContext(req_id="b")
+        self._start_request(ctx_a)
+        self._start_request(ctx_b)
+        # A's promotion stays in flight: it is submitted but never reported.
+        monkeypatch.setattr(
+            self.secondary_tier1,
+            "submit_load",
+            lambda job_metadata: job_metadata.materialize(),
+        )
+        self._commit_promotion([key], ctx_a)
+        self._simulate_on_schedule_end()
+        assert key in self.manager._inflight_promotion_keys
+        held = self._held(TransferFlow.LOAD)
+        assert held == self.manager._chunk_size_bytes
+
+        # B waits on the same key without reserving it again.
+        assert self.manager.commit_hits([key], ctx_b) is not None
+        self.manager._recompute_floor_bytes_per_s = 1e12
+        self.manager._req_state["b"].wait_since = time.monotonic() - 1e6
+
+        # The deadline releases B's plan; A's reservation is untouched.
+        self.manager.commit_hits([key], ctx_b)
+        assert "b" not in self.manager._waiting
+        assert self.manager._req_state["b"].skip_rest
+        assert self._held(TransferFlow.LOAD) == held
+        # Sticky for the episode: another key set is refused outright.
+        assert self.manager.commit_hits([key, extra], ctx_b) is None
+
+        # A's landing stays with its plan until the load consumes it, and is
+        # released exactly once.
+        job = next(iter(self.manager._jobs.values()))
+        self.secondary_tier1.completed_jobs.append(
+            JobResult(job_id=job.transfer_job.job_id, success=True)
+        )
+        self.manager._process_finished_jobs()
+        assert self._held(TransferFlow.LOAD) == held
+        self.manager.prepare_load([key], ctx_a)
+        assert self._held(TransferFlow.LOAD) == 0
+
+    def test_plan_release_skips_an_inflight_promotion(self, manager_setup):
+        """A plan release leaves in-flight bytes to the job's landing."""
+        key = to_keys([1])[0]
+        self.secondary_tier1.chunks[key] = True
+        self._start_request()
+        self._commit_promotion([key])
+        self._simulate_on_schedule_end()
+        held = self._held(TransferFlow.LOAD)
+        assert held == self.manager._chunk_size_bytes
+
+        self.manager._release_plan(_CTX.req_id)
+        assert self._held(TransferFlow.LOAD) == held
+
+        self._simulate_on_schedule_end()
+        assert self._held(TransferFlow.LOAD) == 0
+
+    def test_bytes_ahead_counts_admitted_bytes(self, manager_setup):
+        """Bytes another request holds on the flow are ahead of a candidate,
+        and its own reservation is not."""
+        flow_id = FlowId(TransferFlow.LOAD, 0)
+        candidate = TransferCandidate("me", (TransferPart(flow_id, 10),))
+        self.manager._book.reserve("other", flow_id, 64)
+        self.manager._book.reserve("me", flow_id, 5)
+
+        assert self.manager._bytes_ahead(candidate) == 64
+
+    def test_eta_skip_requires_a_busy_tier(self, manager_setup):
+        """A skip is refused while the tier is idle or unmeasured, and the
+        mechanism deadline still bounds that admission's wait."""
+        candidate = TransferCandidate(
+            "r", (TransferPart(FlowId(TransferFlow.LOAD, 0), 10),)
+        )
+        assert not self.manager._tier_busy(candidate)
+
+        now = time.monotonic()
+        self.manager._read_samples[0] = deque([(now, 10, 1.0)])
+        # Measured, but nothing in flight.
+        assert not self.manager._tier_busy(candidate)
+
+        self.manager._inflight_promotion_keys.add(to_keys([1])[0])
+        # One chunk in flight is at least the 10-byte bandwidth-delay product.
+        assert self.manager._tier_busy(candidate)
+
+    def test_bytes_ahead_counts_deferred_plans(self, manager_setup):
+        """A deferred request holds no reservation, but its bytes still wait
+        ahead of a later candidate."""
+        for req_id in ("a", "b"):
+            self._start_request(ReqContext(req_id=req_id))
+        self.manager._waiting["a"] = (0, 1)
+        self.manager._waiting["b"] = (0, 2)
+        self.manager._req_state["a"].plan_sources = dict.fromkeys(to_keys([1, 2]))
+        self.manager._req_state["b"].plan_sources = dict.fromkeys(to_keys([3]))
+        self.manager._ahead_dirty = True
+        chunk = self.manager._chunk_size_bytes
+
+        assert self.manager._waiting_bytes_before((0, 2)) == 2 * chunk
+        assert self.manager._waiting_bytes_before((0, 3)) == 3 * chunk
+
+    def test_scheduling_resets_the_wait_episode(self, manager_setup):
+        """A scheduled request starts a fresh waiting episode."""
+        key = to_keys([1])[0]
+        self.secondary_tier1.chunks[key] = True
+        ctx = ReqContext(req_id="r")
+        self._start_request(ctx)
+        assert self.manager.commit_hits([key], ctx) is not None
+        state = self.manager._req_state["r"]
+        state.wait_since = 1.0
+        state.skip_rest = True
+
+        self._simulate_on_schedule_end(scheduled_req_ids=["r"])
+
+        assert state.wait_since is None
+        assert not state.skip_rest
+
+    def test_recommit_does_not_reserve_an_inflight_promotion_twice(self, manager_setup):
+        """A retry while a promotion is queued or in flight reuses the same
+        reservation and still reports every key as a pending hit."""
+        keys = to_keys([1, 2])
+        for key in keys:
+            self.secondary_tier1.chunks[key] = True
+        self._start_request()
+
+        first = self.manager.commit_hits(keys, _CTX)
+        assert first is not None
+        reserved = self._held(TransferFlow.LOAD)
+        assert reserved == 2 * self.manager._chunk_size_bytes
+
+        # Queued, then submitted: both retries must not reserve again.
+        again = self.manager.commit_hits(keys, _CTX)
+        assert again is not None and len(again) == len(keys)
+        # Still reported as the tier's pending hits, not as host hits.
+        assert set(again.values()) == {self.secondary_tier1.cache_hit_source}
+        self._simulate_on_schedule_end()
+        third = self.manager.commit_hits(keys, _CTX)
+        assert third is not None and len(third) == len(keys)
+
+        assert self._held(TransferFlow.LOAD) == reserved
+
+    def test_finalizing_a_request_wakes_the_next_deferred(self, windowed_setup):
+        """A request that finishes gives its plan back, so the oldest waiting
+        request is asked to try again."""
+        parent = MagicMock()
+        self.manager._offloading_parent = parent
+        ctx_a = ReqContext(req_id="a")
+        ctx_b = ReqContext(req_id="b")
+        keys_a, keys_b = to_keys([0, 1]), to_keys([2, 3])
+        for key in (*keys_a, *keys_b):
+            self.secondary_tier1.chunks[key] = True
+        self._start_request(ctx_a)
+        self._start_request(ctx_b)
+        self._promote_and_land(keys_a, ctx_a)
+        assert self.manager.commit_hits(keys_b, ctx_b) is not None
+        assert ctx_b.req_id in self.manager._waiting
+
+        parent.reset_mock()
+        self.manager.on_request_finished(ctx_a)
+        self._simulate_on_schedule_end()
+
+        parent.refresh_request.assert_called_once_with(ctx_b.req_id)
+
+    def test_backpressure_skip_sticks_for_the_request_prefix(self, manager_lock):
+        """A cascade the tier's detector drops is not retried for later chunks
+        of the same request, so the stored prefix keeps no holes."""
+        detector = EMABackpressureDetector(high_water_s=1.0, low_water_s=0.5)
+        detector.policy.should_store = lambda verdict_detector: False
+        primary = CPUPrimaryTierOffloadingManager(
+            num_chunks=5, mmap_region=_mock_mmap_region(5)
+        )
+        parent_ctx = _parent_ctx(primary.get_kv_memoryview(), manager_lock)
+        tier = ExampleSecondaryTierManager(
+            offloading_spec=_MOCK_OFFLOADING_SPEC,
+            parent_ctx=parent_ctx,
+            tier_type="example",
+            backpressure_detector=detector,
+        )
+        manager = TieringOffloadingManager(
+            lock=manager_lock, primary_tier=primary, secondary_tiers=[tier]
+        )
+        manager.on_new_request(_CTX)
+        trigger = StoreTrigger.ON_COMPUTE
+        first, more = to_keys([0, 1]), to_keys([2, 3])
+        assert manager.prepare_store(first, _CTX, trigger=trigger) is not None
+        manager.complete_store(first, _CTX, trigger=trigger)
+        assert manager._req_state[_CTX.req_id].skip_cascade_tiers == {0}
+
+        # The tier clears, but the skip sticks: no cascade is queued.
+        detector.policy.should_store = lambda verdict_detector: True
+        assert manager.prepare_store(more, _CTX, trigger=trigger) is not None
+        manager.complete_store(more, _CTX, trigger=trigger)
+        assert not [
+            job for job in manager._jobs.values() if not job.transfer_job.is_promotion
+        ]
+        tier.shutdown()
+
+    def test_reset_releases_a_queued_promotion_reservation(self, manager_setup):
+        """A promotion the reset drops leaves the book with it."""
+        key = to_keys([1])[0]
+        self.secondary_tier1.chunks[key] = True
+        self._start_request()
+        self._commit_promotion([key])
+        assert self._held(TransferFlow.LOAD) == self.manager._chunk_size_bytes
+
+        self.manager.reset_cache()
+        assert self._held(TransferFlow.LOAD) == 0
 
     def test_on_step_end_reports_tier_events_and_stats(
         self, manager_setup, monkeypatch
@@ -1130,8 +1527,10 @@ class TestTieringOffloadingManager:
         assert len(self.secondary_tier1.completed_jobs) == 0
         assert len(self.secondary_tier2.completed_jobs) == 0
 
-    def test_drain_stores_tail_after_prefix_reaches_secondary(self, manager_setup):
-        """A request larger than primary drains all chunks once prefixes cascade."""
+    def test_drain_cascades_the_window_and_skips_evicted_tails(self, manager_setup):
+        """A request larger than primary cascades what its store window can
+        carry; a deferred batch whose chunks primary evicted meanwhile is a
+        sticky skip, because a stored prefix with a hole is worth nothing."""
         chunks = to_keys(range(12))
         ctx = ReqContext(
             req_id="drain-to-secondary",
@@ -1153,10 +1552,22 @@ class TestTieringOffloadingManager:
                 result.keys_to_store, ctx, trigger=StoreTrigger.ON_COMPUTE
             )
             self._simulate_on_schedule_end()
-        self._simulate_on_schedule_end()
+        # The store window paces cascades, so drain the deferred ones too.
+        for _ in range(10):
+            self._simulate_on_schedule_end()
+            if not any(
+                state.deferred_cascades for state in self.manager._req_state.values()
+            ):
+                break
 
+        state = self.manager._req_state[ctx.req_id]
+        # The first batch's cascade had room before later stores evicted it.
+        first = set(chunks[:4])
         for tier in (self.secondary_tier1, self.secondary_tier2):
-            assert all(tier.lookup(key, ctx) is LookupResult.HIT for key in chunks)
+            assert all(tier.lookup(key, ctx) is LookupResult.HIT for key in first)
+        # Batches deferred past primary's capacity are skipped for the
+        # request rather than cascaded with holes.
+        assert state.skip_cascade_tiers
 
     @pytest.mark.parametrize("cascade_state", ["read_only", "write_only", "skipped"])
     def test_drain_keeps_prefix_without_readwrite_secondary(
@@ -1237,7 +1648,7 @@ class TestTieringOffloadingManager:
 
     def test_promotions_share_the_primary_space_across_requests(self, manager_setup):
         """A promotion queued for one request holds its room until it claims a
-        slot, so another request's commit cannot count the same room."""
+        slot, so another request waits instead of recomputing."""
         first, second = to_keys(range(3)), to_keys(range(3, 6))
         for key in [*first, *second]:
             self.secondary_tier1.chunks[key] = True
@@ -1246,8 +1657,12 @@ class TestTieringOffloadingManager:
         self._start_request(other)
 
         assert self.manager.commit_hits(first, _CTX) is not None
-        assert self.manager.commit_hits(second, other) is None
+        # The queued promotions hold the room: the second request waits.
+        assert self.manager.commit_hits(second, other) is not None
+        assert other.req_id not in self.manager._pending_load_submissions.get(0, {})
+        # A smaller set fits and is admitted.
         assert self.manager.commit_hits(second[:2], other) is not None
+        assert other.req_id in self.manager._pending_load_submissions[0]
 
     def test_refused_recommit_drops_the_plans_queued_promotions(self, manager_setup):
         """A refused re-commit drops the promotions the plan queued, so their
@@ -1512,11 +1927,14 @@ class TestTieringOffloadingManager:
             if successful_indices is None
             else {chunks[i] for i in successful_indices}
         )
-        # The plan keeps the provenance of the chunks that landed only.
+        # The plan keeps the provenance of the chunks that landed only, and
+        # they stay pinned while their promotion bytes are in the window.
         assert self.manager._req_state[_CTX.req_id].plan_sources == dict.fromkeys(
             expected_source_keys, source
         )
-        assert self.manager._req_state[_CTX.req_id].commit_pins == set()
+        assert self.manager._req_state[_CTX.req_id].commit_pins == set(
+            expected_source_keys
+        )
 
     def _promote_with_deferred_release(
         self, monkeypatch, chunks, successful_indices=(), preset=False
@@ -1900,7 +2318,9 @@ class TestTieringOffloadingManager:
         assert result is not None
         assert result.keys_to_store == to_keys([3, 4])
         assert result.keys_to_retry == to_keys([5, 1, 2])
-        assert self._cascaded_keys_for("req_partial") == [set(to_keys([0]))]
+        # Key 0 reached the tiers when it was first stored, so it is not
+        # rewritten for this request.
+        assert self._cascaded_keys_for("req_partial") == []
 
         self.manager.complete_store(result.keys_to_store, ctx, trigger=trigger)
         result = self.manager.prepare_store(to_keys([5, 1, 2]), ctx, trigger=trigger)
@@ -1909,7 +2329,7 @@ class TestTieringOffloadingManager:
         assert result.keys_to_store == to_keys([5])
         assert not result.keys_to_retry
         cascaded = [k for keys in self._cascaded_keys_for("req_partial") for k in keys]
-        assert sorted(cascaded) == sorted(to_keys([0, 1, 2, 3, 4]))
+        assert cascaded == []
 
     def test_request_order_survives_late_cascade_completion(self, manager_setup):
         """Cascade completion must not replace request order with I/O order."""
@@ -2295,7 +2715,8 @@ class TestTieringOffloadingManager:
 
     def test_commit_counts_the_residents_its_promotion_pins(self, manager_setup):
         """A promoting commit needs room for its evictable residents too, since
-        its slot claim pins them before it allocates."""
+        its slot claim pins them before it allocates, so it waits without
+        pinning while they hold the room."""
         residents = to_keys(range(86, 90))
         secondary = to_keys([90])[0]
         self._start_request()
@@ -2305,8 +2726,8 @@ class TestTieringOffloadingManager:
         assert self.primary_tier.prepare_write(to_keys([91]), writer) is not None
         self.secondary_tier1.chunks[secondary] = True
 
-        assert self.manager.commit_hits([*residents, secondary], _CTX) is None
-        assert not self.manager._pending_load_submissions
+        assert self.manager.commit_hits([*residents, secondary], _CTX) is not None
+        assert _CTX.req_id not in self.manager._pending_load_submissions.get(0, {})
         assert self.manager._req_state[_CTX.req_id].commit_pins == set()
 
     def test_superseded_promotion_keeps_the_new_plans_pins(
@@ -2358,8 +2779,8 @@ class TestTieringOffloadingManager:
         )
         assert state.commit_pins == {resident}
 
-        # Once the promotion lands and nothing is queued or in flight, the
-        # pins go as usual.
+        # The landed promotion stays in the window and keeps the plan pinned
+        # until its load consumes it.
         self._simulate_on_schedule_end()
         self._simulate_on_schedule_end()
         assert self.primary_tier.lookup(secondary, _CTX) is LookupResult.HIT
@@ -2368,11 +2789,16 @@ class TestTieringOffloadingManager:
                 new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set()
             )
         )
+        assert state.commit_pins == {resident, secondary}
+
+        self.manager.prepare_load([resident, secondary], _CTX)
         assert state.commit_pins == set()
 
-    def test_unscheduled_plan_keeps_pins_while_another_store_lands(self, manager_setup):
-        """A plan waiting on a chunk another request is still writing keeps
-        its other pins, and gives them back once nothing it needs is pending."""
+    def test_unscheduled_plan_holds_nothing_while_another_store_lands(
+        self, manager_setup
+    ):
+        """A plan waiting on a chunk another request is still writing holds
+        nothing, and the landing does not change that."""
         resident, in_flight = to_keys([44, 45])
         self._start_request()
         assert self.primary_tier.prepare_write([resident], _CTX) is not None
@@ -2385,18 +2811,16 @@ class TestTieringOffloadingManager:
         )
         assert self.manager.commit_hits([resident, in_flight], _CTX) is not None
         state = self.manager._req_state[_CTX.req_id]
-        assert state.commit_pins == {resident}
+        assert state.commit_pins == set()
         not_live = ScheduleEndContext(
             new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set()
         )
 
         self.manager.on_schedule_end(not_live)
-        assert state.commit_pins == {resident}
+        assert state.commit_pins == set()
 
-        # The landing pins the key for the waiting plan; with nothing left
-        # pending, the unscheduled plan gives its pins back.
         self.manager.complete_store([in_flight], writer, trigger=trigger)
-        assert state.commit_pins == {resident, in_flight}
+        assert state.commit_pins == set()
         self.manager.on_schedule_end(not_live)
         assert state.commit_pins == set()
 
@@ -2620,9 +3044,9 @@ class TestTieringOffloadingManager:
         [pending] = self.manager._pending_load_submissions.values()
         assert pending[_CTX.req_id].keys == [chunk]
 
-    def test_claim_rejects_promotions_beyond_the_primary_space(self, manager_setup):
+    def test_claim_defers_promotions_beyond_the_primary_space(self, manager_setup):
         """With room for one more chunk, the claim queues the first promotion
-        and rejects the second."""
+        and defers the second instead of rejecting it."""
         first, second = to_keys([44, 45])
         self._start_request()
         self.secondary_tier2.chunks[first] = True
@@ -2633,8 +3057,9 @@ class TestTieringOffloadingManager:
 
         claim = self.manager._claim([first, second], _CTX, 0)
 
-        assert claim.pending_keys == [first]
-        assert claim.rejected_keys == [second]
+        assert claim.pending_keys == [first, second]
+        assert claim.rejected_keys == []
+        assert set(self.manager._inflight_promotion_keys) == {first}
 
     def test_claim_with_promote_false_reports_missing(self, manager_setup, monkeypatch):
         chunk = to_keys([43])[0]
@@ -2696,8 +3121,8 @@ class TestTieringOffloadingManager:
 
     def test_commit_promotes_all_or_nothing(self, manager_setup):
         """When the primary tier cannot fit every promotion a commit needs,
-        the commit is refused whole: nothing is queued and nothing is pinned,
-        and a smaller commit can still use the room."""
+        the commit waits whole: nothing is queued and nothing is pinned, and a
+        smaller commit can still use the room."""
         resident = to_keys([50])[0]
         secondary = to_keys(range(51, 55))
         for key in secondary:
@@ -2711,7 +3136,7 @@ class TestTieringOffloadingManager:
         assert self.primary_tier.prepare_write(to_keys([60]), other) is not None
 
         assert self.manager.lookup(resident, _CTX) is LookupResult.HIT
-        assert self.manager.commit_hits([resident, *secondary], _CTX) is None
+        assert self.manager.commit_hits([resident, *secondary], _CTX) is not None
         assert not self.manager._pending_load_submissions
         assert not self.manager._inflight_promotion_keys
         assert self.manager._req_state[_CTX.req_id].commit_pins == set()
@@ -3074,14 +3499,14 @@ class TestTieringOffloadingManager:
         assert result is not None
         assert set(result.keys_to_store) == set(new_chunks)
 
-        # Only tier1 (request-level) should get existing chunks cascaded now.
-        # New chunks are cascaded to ALL tiers later via complete_store().
-        tier1_submit_store.assert_called_once()
-        job_metadata = tier1_submit_store.call_args.args[0]
-        assert set(job_metadata.keys) == set(existing_chunks)
-
-        # tier2 (chunk-level) does not get existing chunks here.
+        # The existing chunks reached tier1 when they were first stored, so
+        # the request-level pass has nothing missing to hand over.
+        tier1_submit_store.assert_not_called()
         tier2_submit_store.assert_not_called()
+        assert all(
+            self.secondary_tier1.lookup(key, ctx) is LookupResult.HIT
+            for key in existing_chunks
+        )
 
     def _make_request_level_request(
         self,
@@ -3178,7 +3603,12 @@ class TestTieringOffloadingManager:
         )
         self._simulate_on_schedule_end()
 
-        assert self._cascaded_keys_for(ctx.req_id) == [set(keys)]
+        # The writer's own cascade already stored the keys, so the parked
+        # retry finds them present and rewrites nothing.
+        assert self._cascaded_keys_for(ctx.req_id) == []
+        assert all(
+            self.secondary_tier1.lookup(key, ctx) is LookupResult.HIT for key in keys
+        )
 
     @pytest.mark.parametrize("latest_call", ["prepare_store", "lookup"])
     def test_deferred_cascade_forwards_the_latest_context(
@@ -3204,13 +3634,15 @@ class TestTieringOffloadingManager:
         )
         self._simulate_on_schedule_end()
 
+        # The writer's cascade already stored the keys, so the parked retry is
+        # a no-op; the destination holds them either way.
         submit_store = self.secondary_tier1.submit_store
         assert isinstance(submit_store, MagicMock)
         assert [
             call.args[0].req_context.num_computed_tokens
             for call in submit_store.call_args_list
             if call.args[0].req_context.req_id == ctx.req_id
-        ] == [48]
+        ] == []
 
     def test_deferred_cascade_holds_request_from_finalization(
         self, manager_setup, monkeypatch
@@ -3234,7 +3666,10 @@ class TestTieringOffloadingManager:
         )
         self._simulate_on_schedule_end()
 
-        assert self._cascaded_keys_for(ctx.req_id) == [set(keys)]
+        assert self._cascaded_keys_for(ctx.req_id) == []
+        assert all(
+            self.secondary_tier1.lookup(key, ctx) is LookupResult.HIT for key in keys
+        )
         assert ctx.req_id not in self.manager._req_state
 
     def test_cascade_drops_deferred_keys_whose_primary_write_failed(

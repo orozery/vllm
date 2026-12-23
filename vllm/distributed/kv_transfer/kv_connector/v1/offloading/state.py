@@ -57,6 +57,8 @@ class GroupOffloadConfig(NamedTuple):
     sliding_window_size_in_chunks: int | None
     # The group's block size before DCP scaling.
     block_size: int
+    # Bytes one offloaded chunk of the group occupies on one worker.
+    chunk_size_bytes: int
     manager_config: ManagerConfig
     # Partial-tail data for this group comes from the scheduler's CoW hand-off
     # rather than the request block table.
@@ -118,8 +120,16 @@ class SchedulerOffloadConfig(NamedTuple):
     retention_interval: int | None = None
     dcp_world_size: int = 1
     sync_load_budget_bytes: int = 0
+    # The routing policy that decides transfers: "unpaced" or "cost".
+    admission_policy: str = "unpaced"
+    # Asynchronous scheduling plans one step ahead.
+    async_scheduling: bool = False
     # KV bytes per token on one worker, summed over the offloaded groups.
     kv_bytes_per_token: int = 0
+    # Tokens the engine may compute in one step; floors a recompute rate.
+    max_num_batched_tokens: int = 0
+    # Batches the scheduler may run at once.
+    max_num_seqs: int = 0
 
     # Lookahead block hashes already cover positions past the computed tokens.
     num_hash_lookahead_tokens: int = 0
@@ -194,6 +204,9 @@ class SchedulerOffloadConfig(NamedTuple):
                     ),
                     sliding_window_size_in_chunks=group.sliding_window_size_in_chunks,
                     block_size=kv_cache_group.block_size,
+                    chunk_size_bytes=(
+                        kv_cache_group.page_size_bytes * spec.blocks_per_chunk
+                    ),
                     manager_config=kv_cache_group.manager_config,
                     kv_event_group_spec=get_offloading_event_group_spec(kv_cache_group),
                     requires_cow_source=is_mamba_prefix_caching_group(kv_cache_group),
@@ -257,6 +270,7 @@ class SchedulerOffloadConfig(NamedTuple):
                         f"tokens_per_chunk ({config.tokens_per_chunk})."
                     )
 
+
         # Per-step KV bytes (per worker) loaded within the step (0 disables).
         sync_load_budget_bytes = int(spec.extra_config.get("sync_load_budget_bytes", 0))
         if sync_load_budget_bytes and has_partial_recurrent_group:
@@ -268,6 +282,10 @@ class SchedulerOffloadConfig(NamedTuple):
             )
             sync_load_budget_bytes = 0
 
+        # Asynchronous scheduling plans one step ahead; a partial config
+        # without a scheduler section is synchronous.
+        scheduler_config = getattr(vllm_config, "scheduler_config", None)
+        async_scheduling = bool(getattr(scheduler_config, "async_scheduling", False))
         return cls(
             num_workers=vllm_config.parallel_config.world_size,
             kv_group_configs=kv_group_configs,
@@ -279,6 +297,8 @@ class SchedulerOffloadConfig(NamedTuple):
             retention_interval=retention_interval,
             dcp_world_size=dcp_world_size,
             sync_load_budget_bytes=sync_load_budget_bytes,
+            admission_policy=spec.extra_config.get("admission_policy", "unpaced"),
+            async_scheduling=async_scheduling,
             # Sized for the pipeline stage with the most bytes per token.
             kv_bytes_per_token=max(
                 sum(
@@ -290,6 +310,10 @@ class SchedulerOffloadConfig(NamedTuple):
                     for stage in kv_cache_config.pipeline_stages
                 )
             ),
+            max_num_batched_tokens=int(
+                getattr(scheduler_config, "max_num_batched_tokens", 0) or 0
+            ),
+            max_num_seqs=int(getattr(scheduler_config, "max_num_seqs", 0) or 0),
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             cache_hit_alignment_tokens=cache_hit_alignment,
             scheduler_block_size=scheduler_block_size,
@@ -521,6 +545,20 @@ class RequestOffloadState:
     # time.monotonic() of this request's first deferred offload lookup;
     # None once consumed (observed) or while no lookup is pending.
     deferred_lookup_start_time: float | None = None
+    # The last poll deferred; answer "not yet" in constant time until a
+    # refresh makes the walk worthwhile again.
+    awaiting_refresh: bool = False
+    # Why the last poll deferred: "load" or "secondary". It routes the not-yet
+    # answer's bytes to the right unmet-demand cause.
+    deferred_cause: str | None = None
+    # The hit bytes that wait, so the not-yet answer still counts as demand.
+    deferred_bytes: int = 0
+    # When this request first answered not yet, and whether a slow wait was
+    # already reported.
+    deferred_since: float | None = None
+    slow_warned: bool = False
+    # Scheduler queue key: (priority, arrival).
+    rank: tuple[int, int] | None = None
     # Fine-grained token boundary selected beyond the last complete offload
     # chunk. It is consumed when the corresponding load is scheduled.
     partial_tail_boundary: int | None = None
@@ -538,6 +576,9 @@ class RequestOffloadState:
     # Sources returned by the commit, kept for
     # get_external_cache_hit_sources().
     load_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
+    # Admission refused a store for this request; every later chunk of its
+    # prefix is skipped too, so the stored prefix stays hole-free.
+    store_skipped: bool = False
     # Context captured at request_finished() and reused by post-finish calls.
     finished_context: ReqContext | None = None
     key_index: _RequestKeyIndex = field(init=False)
@@ -602,6 +643,7 @@ class RequestOffloadState:
             load_tier_filter = self.load_tier_filter
         return _VllmReqContext(
             req_id=self.req.request_id,
+            rank=self.rank,
             kv_transfer_params=self.req.kv_transfer_params,
             kv_hints=self.req.kv_hints,
             session_id=self.req.session_id,
