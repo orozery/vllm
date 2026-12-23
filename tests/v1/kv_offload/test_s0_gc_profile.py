@@ -264,6 +264,14 @@ def test_gc_index_cost(cache_policy: str, num_chunks: int) -> None:
     emit_containers(cache_policy, num_chunks, "policy", manager._policy)
     emit_containers(cache_policy, num_chunks, "manager", manager)
 
+    # 3b. Residual at the largest size: which per-chunk objects stay tracked.
+    if num_chunks == 1_000_000:
+        for delta, name, before, after in diffs[:10]:
+            emit(
+                f"gc_top10 policy={cache_policy} N={num_chunks} type={name} "
+                f"before={before} after={after} delta={delta}"
+            )
+
     # Keep the hit keys most-recently-used so the store path never evicts them.
     hit_size = min(HIT_SET, num_chunks // 4)
     hit_keys = keys[:hit_size]
