@@ -1970,9 +1970,9 @@ class TieringOffloadingManager(OffloadingManager):
     def _pin_for_plans(self, keys: Collection[OffloadKey]) -> None:
         """Pin newly readable chunks for every plan that committed them."""
         for state, plan_keys in self._plans_containing(keys):
-            if state.req_context.req_id in self._deferred_rank:
-                # Only a deferred plan holds nothing; an admitted plan that
-                # is still gathering its data pins what has landed.
+            if state.req_context.req_id in self._defer_kind:
+                # Only an admitted plan holds anything; a deferred one pins
+                # nothing, whether it waits for window room or for data.
                 continue
             self._pin_readable(state, plan_keys)
 

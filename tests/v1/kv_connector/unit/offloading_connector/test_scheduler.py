@@ -2648,7 +2648,8 @@ def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
 
         assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
         assert req_status.load_sources
-        assert not primary.is_evictable(keys[1])
+        # A deferral pins nothing, so the readable chunk stays evictable.
+        assert primary.is_evictable(keys[1])
         scheduler._release_step()
 
         # Failing k0 turns the next lookup into a zero-hit while k2 stays pending.

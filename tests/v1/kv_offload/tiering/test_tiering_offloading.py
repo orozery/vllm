@@ -2253,7 +2253,9 @@ class TestTieringOffloadingManager:
         assert result is not None
         assert result.keys_to_store == to_keys([3, 4])
         assert result.keys_to_retry == to_keys([5, 1, 2])
-        assert self._cascaded_keys_for("req_partial") == [set(to_keys([0]))]
+        # Key 0 reached the tiers when it was first stored, so it is not
+        # rewritten for this request.
+        assert self._cascaded_keys_for("req_partial") == []
 
         self.manager.complete_store(result.keys_to_store, ctx, trigger=trigger)
         result = self.manager.prepare_store(to_keys([5, 1, 2]), ctx, trigger=trigger)
@@ -2262,7 +2264,7 @@ class TestTieringOffloadingManager:
         assert result.keys_to_store == to_keys([5])
         assert not result.keys_to_retry
         cascaded = [k for keys in self._cascaded_keys_for("req_partial") for k in keys]
-        assert sorted(cascaded) == sorted(to_keys([0, 1, 2, 3, 4]))
+        assert cascaded == []
 
     def test_request_order_survives_late_cascade_completion(self, manager_setup):
         """Cascade completion must not replace request order with I/O order."""
@@ -3432,14 +3434,14 @@ class TestTieringOffloadingManager:
         assert result is not None
         assert set(result.keys_to_store) == set(new_chunks)
 
-        # Only tier1 (request-level) should get existing chunks cascaded now.
-        # New chunks are cascaded to ALL tiers later via complete_store().
-        tier1_submit_store.assert_called_once()
-        job_metadata = tier1_submit_store.call_args.args[0]
-        assert set(job_metadata.keys) == set(existing_chunks)
-
-        # tier2 (chunk-level) does not get existing chunks here.
+        # The existing chunks reached tier1 when they were first stored, so
+        # the request-level pass has nothing missing to hand over.
+        tier1_submit_store.assert_not_called()
         tier2_submit_store.assert_not_called()
+        assert all(
+            self.secondary_tier1.lookup(key, ctx) is LookupResult.HIT
+            for key in existing_chunks
+        )
 
     def _make_request_level_request(
         self,
@@ -3536,7 +3538,12 @@ class TestTieringOffloadingManager:
         )
         self._simulate_on_schedule_end()
 
-        assert self._cascaded_keys_for(ctx.req_id) == [set(keys)]
+        # The writer's own cascade already stored the keys, so the parked
+        # retry finds them present and rewrites nothing.
+        assert self._cascaded_keys_for(ctx.req_id) == []
+        assert all(
+            self.secondary_tier1.lookup(key, ctx) is LookupResult.HIT for key in keys
+        )
 
     @pytest.mark.parametrize("latest_call", ["prepare_store", "lookup"])
     def test_deferred_cascade_forwards_the_latest_context(
@@ -3562,13 +3569,15 @@ class TestTieringOffloadingManager:
         )
         self._simulate_on_schedule_end()
 
+        # The writer's cascade already stored the keys, so the parked retry is
+        # a no-op; the destination holds them either way.
         submit_store = self.secondary_tier1.submit_store
         assert isinstance(submit_store, MagicMock)
         assert [
             call.args[0].req_context.num_computed_tokens
             for call in submit_store.call_args_list
             if call.args[0].req_context.req_id == ctx.req_id
-        ] == [48]
+        ] == []
 
     def test_deferred_cascade_holds_request_from_finalization(
         self, manager_setup, monkeypatch
@@ -3592,7 +3601,10 @@ class TestTieringOffloadingManager:
         )
         self._simulate_on_schedule_end()
 
-        assert self._cascaded_keys_for(ctx.req_id) == [set(keys)]
+        assert self._cascaded_keys_for(ctx.req_id) == []
+        assert all(
+            self.secondary_tier1.lookup(key, ctx) is LookupResult.HIT for key in keys
+        )
         assert ctx.req_id not in self.manager._req_state
 
     def test_cascade_drops_deferred_keys_whose_primary_write_failed(
