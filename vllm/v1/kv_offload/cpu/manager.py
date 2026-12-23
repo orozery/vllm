@@ -12,6 +12,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
 )
 from vllm.logger import init_logger
+from vllm.utils.gc_utils import gc_untrack
 from vllm.v1.kv_offload.base import (
     CommittedHits,
     ConfigInfoMapping,
@@ -154,12 +155,12 @@ class CPUOffloadingManager(OffloadingManager):
         # allocate fresh chunks
         chunks: list[ChunkStatus] = []
         for _ in range(num_fresh):
-            chunks.append(ChunkStatus(self._num_allocated_chunks))
+            chunks.append(gc_untrack(ChunkStatus(self._num_allocated_chunks)))
             self._num_allocated_chunks += 1
 
         # allocate reused chunks
         for _ in range(num_reused):
-            chunks.append(ChunkStatus(self._free_list.pop()))
+            chunks.append(gc_untrack(ChunkStatus(self._free_list.pop())))
         return chunks
 
     def _free_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:

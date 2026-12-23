@@ -5,6 +5,7 @@ from itertools import chain
 
 from typing_extensions import override
 
+from vllm.utils.gc_utils import gc_untrack
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 from vllm.v1.kv_offload.cpu.policies.base import (
     CachePolicy,
@@ -37,10 +38,11 @@ class LRUCachePolicy(CachePolicy):
 
     def __init__(self, cache_capacity: int):
         super().__init__(cache_capacity)
-        self.chunks: dict[OffloadKey, ChunkStatus] = {}
-        self._ranks: dict[OffloadKey, _Rank] = {}
+        # Keys are bytes and values never refer back, so no cycle passes through.
+        self.chunks: dict[OffloadKey, ChunkStatus] = gc_untrack({})
+        self._ranks: dict[OffloadKey, _Rank] = gc_untrack({})
         # Record the indexed class so a lease change can remove the old entry.
-        self._evictable: dict[OffloadKey, bool] = {}
+        self._evictable: dict[OffloadKey, bool] = gc_untrack({})
         self._indexes: tuple[EvictionIndex[_Rank], EvictionIndex[_Rank]] = (
             EvictionIndex(),
             EvictionIndex(),

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import gc
 from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import partial
@@ -3764,3 +3765,38 @@ def test_store_trigger_and_success_are_keyword_only():
             StoreTrigger.ON_COMPUTE,  # ty: ignore[too-many-positional-arguments]
         )
     manager.complete_store(keys, [16], _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE)
+
+
+@pytest.mark.parametrize(
+    ("cache_policy", "chunk_maps", "indexes"),
+    [
+        ("lru", ("chunks",), ("chunks", "_ranks", "_evictable")),
+        (
+            "arc",
+            ("t1", "t2"),
+            ("t1", "t2", "b1", "b2", "_ranks", "_evictable"),
+        ),
+    ],
+)
+def test_chunk_index_is_hidden_from_the_cyclic_gc(
+    cache_policy: str, chunk_maps: tuple[str, ...], indexes: tuple[str, ...]
+):
+    """The chunk index costs no cyclic-GC traversal: neither the chunks nor the
+    containers that hold them are tracked."""
+    manager = make_cpu_manager(num_chunks=8, cache_policy=cache_policy)
+    req_context = make_req_context("writer")
+    keys = to_keys([1, 2, 3])
+    positions = list(positions_for(keys))
+    out = manager.prepare_store(
+        keys, positions, req_context, trigger=StoreTrigger.ON_COMPUTE
+    )
+    assert out is not None and out.keys_to_store == keys
+    manager.complete_store(
+        keys, positions, req_context, trigger=StoreTrigger.ON_COMPUTE
+    )
+
+    policy = manager._policy
+    chunks = [chunk for name in chunk_maps for chunk in getattr(policy, name).values()]
+    assert len(chunks) == len(keys)
+    assert not any(gc.is_tracked(chunk) for chunk in chunks)
+    assert not any(gc.is_tracked(getattr(policy, name)) for name in indexes)

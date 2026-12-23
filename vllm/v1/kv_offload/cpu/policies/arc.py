@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 
 from typing_extensions import override
 
+from vllm.utils.gc_utils import gc_untrack
 from vllm.v1.kv_offload.base import OffloadKey, ReqContext
 from vllm.v1.kv_offload.cpu.policies.base import (
     CachePolicy,
@@ -64,15 +65,16 @@ class ARCCachePolicy(CachePolicy):
     def __init__(self, cache_capacity: int):
         super().__init__(cache_capacity)
         self.target_t1_size: float = 0.0
-        self.t1: OrderedDict[OffloadKey, ChunkStatus] = OrderedDict()
-        self.t2: OrderedDict[OffloadKey, ChunkStatus] = OrderedDict()
+        # Keys are bytes and values never refer back, so no cycle passes through.
+        self.t1: OrderedDict[OffloadKey, ChunkStatus] = gc_untrack(OrderedDict())
+        self.t2: OrderedDict[OffloadKey, ChunkStatus] = gc_untrack(OrderedDict())
         # key -> None (only care about presence)
-        self.b1: OrderedDict[OffloadKey, None] = OrderedDict()
-        self.b2: OrderedDict[OffloadKey, None] = OrderedDict()
-        self._ranks: dict[OffloadKey, int] = {}
+        self.b1: OrderedDict[OffloadKey, None] = gc_untrack(OrderedDict())
+        self.b2: OrderedDict[OffloadKey, None] = gc_untrack(OrderedDict())
+        self._ranks: dict[OffloadKey, int] = gc_untrack({})
         self._next_rank = 0
         # Record (in_t2, retained) so a promotion or lease change removes the old entry.
-        self._evictable: dict[OffloadKey, tuple[bool, bool]] = {}
+        self._evictable: dict[OffloadKey, tuple[bool, bool]] = gc_untrack({})
         self._indexes: tuple[
             tuple[EvictionIndex[int], EvictionIndex[int]],
             tuple[EvictionIndex[int], EvictionIndex[int]],
