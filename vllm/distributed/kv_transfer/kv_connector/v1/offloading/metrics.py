@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -56,6 +56,18 @@ class _ConnectorMetricName:
     DROPPED_CHUNKS = "vllm:kv_offload_dropped_chunks"
 
 
+class _ProbeMetricName:
+    """Stranded-token probe metrics, emitted only when the probe is on."""
+
+    LOOKUPS = "vllm:kv_offload_stranded_probe_lookups"
+    SAMPLES = "vllm:kv_offload_stranded_probe_samples"
+    LOOKUP_TOKENS = "vllm:kv_offload_stranded_probe_lookup_tokens"
+    HIT_TOKENS = "vllm:kv_offload_stranded_probe_hit_tokens"
+    STRANDED_TOKENS = "vllm:kv_offload_stranded_probe_stranded_tokens"
+    RESIDENT_TOKENS = "vllm:kv_offload_stranded_probe_resident_tokens"
+    CAPACITY_TOKENS = "vllm:kv_offload_stranded_probe_capacity_tokens"
+
+
 class _TransferType:
     """Transfer direction labels for deprecated CPU offload metrics."""
 
@@ -78,7 +90,16 @@ TRANSFER_SIZE_BUCKETS = (
 )
 
 
-def get_connector_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
+def get_connector_metric_definitions(
+    extra_config: Mapping[str, Any] | None = None,
+) -> dict[str, OffloadingMetricMetadata]:
+    # The probe series are declared unconditionally. A frontend that exports a
+    # fixed metric set (the Rust one does) drops them silently, so the probe
+    # also logs its totals; the series stay at zero while the probe is off.
+    return {**_connector_metric_definitions(), **_stranded_probe_metric_definitions()}
+
+
+def _connector_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
     return {
         _TransferMetricName.LOAD_BYTES: OffloadingCounterMetadata(
             documentation="Total bytes loaded from offload storage to GPU.",
@@ -149,6 +170,54 @@ def get_connector_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
                 "Number of KV offload chunks dropped because a source block "
                 "was reused before the chunk could be stored."
             ),
+        ),
+    }
+
+
+def _stranded_probe_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
+    # Diagnostic overlay (kv_connector_extra_config "stranded_probe_period"),
+    # never emitted unless the probe is enabled.
+    return {
+        _ProbeMetricName.LOOKUPS: OffloadingCounterMetadata(
+            documentation=(
+                "Lookup walks observed by the stranded-token probe, one per "
+                "full-attention prefix lookup."
+            ),
+        ),
+        _ProbeMetricName.SAMPLES: OffloadingCounterMetadata(
+            documentation=(
+                "Lookup walks sampled by the stranded-token probe: the walks "
+                "that scanned past the first miss."
+            ),
+        ),
+        _ProbeMetricName.LOOKUP_TOKENS: OffloadingCounterMetadata(
+            documentation=(
+                "Tokens the sampled lookup walks asked the tier for, from the "
+                "GPU hit to the prompt end. With the tier capacity and the "
+                "live set, this gives the servable ceiling."
+            ),
+        ),
+        _ProbeMetricName.HIT_TOKENS: OffloadingCounterMetadata(
+            documentation=(
+                "Tokens the tier served before the first miss, over the "
+                "sampled lookup walks."
+            ),
+        ),
+        _ProbeMetricName.STRANDED_TOKENS: OffloadingCounterMetadata(
+            documentation=(
+                "Resident tier tokens after the first miss, over the sampled "
+                "lookup walks. They take capacity but the request cannot reach "
+                "them."
+            ),
+        ),
+        _ProbeMetricName.RESIDENT_TOKENS: OffloadingCounterMetadata(
+            documentation=(
+                "Tier-resident tokens at each sampled lookup, over the sampled "
+                "lookup walks. The denominator of the stranded ratio."
+            ),
+        ),
+        _ProbeMetricName.CAPACITY_TOKENS: OffloadingGaugeMetadata(
+            documentation="Tier capacity in tokens at the last sampled lookup.",
         ),
     }
 
@@ -404,7 +473,7 @@ class OffloadPromMetrics(KVConnectorPromMetrics):
         self._info_keys: tuple[str, ...] = self._spec_cls.config_info_keys(extra_config)
         self._offloading_metric_metadata: dict[str, OffloadingMetricMetadata] = {
             **self._spec_cls.build_metric_definitions(extra_config),
-            **get_connector_metric_definitions(),
+            **get_connector_metric_definitions(extra_config),
             KV_OFFLOAD_CONFIG_INFO: OffloadingGaugeMetadata(
                 documentation=_INFO_METRIC_HELP, labelnames=self._info_keys
             ),

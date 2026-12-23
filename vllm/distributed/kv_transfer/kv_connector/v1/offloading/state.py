@@ -126,6 +126,9 @@ class SchedulerOffloadConfig(NamedTuple):
     num_hash_lookahead_tokens: int = 0
     cache_hit_alignment_tokens: int | None = None
     store_triggers: tuple[StoreTrigger, ...] = (StoreTrigger.ON_COMPUTE,)
+    # Sample one lookup walk in this many for the stranded-token probe.
+    # 0 disables it.
+    stranded_probe_period: int = 0
 
     @property
     def supports_handoff(self) -> bool:
@@ -270,6 +273,14 @@ class SchedulerOffloadConfig(NamedTuple):
             )
             sync_load_budget_bytes = 0
 
+        stranded_probe_period = int(
+            spec.extra_config.get("stranded_probe_period", 0) or 0
+        )
+        if stranded_probe_period < 0:
+            raise ValueError(
+                f"stranded_probe_period ({stranded_probe_period}) must be >= 0."
+            )
+
         return cls(
             num_workers=vllm_config.parallel_config.world_size,
             kv_group_configs=kv_group_configs,
@@ -296,6 +307,7 @@ class SchedulerOffloadConfig(NamedTuple):
             cache_hit_alignment_tokens=cache_hit_alignment,
             scheduler_block_size=scheduler_block_size,
             store_triggers=store_triggers,
+            stranded_probe_period=stranded_probe_period,
         )
 
 

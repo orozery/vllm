@@ -27,6 +27,7 @@ from vllm.v1.kv_offload.base import (
     StepEndContext,
     StepResult,
     StoreTrigger,
+    StrandedProbe,
     get_offload_group_idx,
 )
 from vllm.v1.kv_offload.cpu.common import (
@@ -151,6 +152,14 @@ class CPUOffloadingManager(OffloadingManager):
         for _ in range(num_reused):
             chunks.append(ChunkStatus(self._free_list.pop()))
         return chunks
+
+    def _resident_chunks(self) -> int:
+        """Chunks that hold KV or are being written: allocated minus free."""
+        return (
+            self._num_allocated_chunks
+            - len(self._free_list)
+            - len(self._quarantined_chunk_ids)
+        )
 
     def _free_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         self._retention.on_chunk_evicted(key)
@@ -348,6 +357,25 @@ class CPUOffloadingManager(OffloadingManager):
         if not chunk.is_ready:
             return LookupResult.HIT_PENDING
         return LookupResult.HIT
+
+    @override
+    def stranded_probe(self, keys: Iterable[OffloadKey]) -> StrandedProbe:
+        hit = stranded = 0
+        seen_miss = False
+        for key in keys:
+            chunk = self._policy.get(key)
+            if chunk is None or chunk.invalidated:
+                seen_miss = True
+            elif seen_miss:
+                stranded += 1
+            else:
+                hit += 1
+        return StrandedProbe(
+            hit_chunks=hit,
+            stranded_chunks=stranded,
+            resident_chunks=self._resident_chunks(),
+            capacity_chunks=self._num_chunks,
+        )
 
     @override
     def commit_hits(
@@ -849,11 +877,7 @@ class CPUOffloadingManager(OffloadingManager):
     def get_stats(self) -> OffloadingConnectorStats | None:
         stats, self._chunk_stats = self._chunk_stats, OffloadingConnectorStats()
 
-        resident = (
-            self._num_allocated_chunks
-            - len(self._free_list)
-            - len(self._quarantined_chunk_ids)
-        )
+        resident = self._resident_chunks()
         # Compute cache usage.
         num_used = resident - self._num_evictable_cache_chunks
         usage = num_used / self._num_chunks if self._num_chunks > 0 else 0.0

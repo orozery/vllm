@@ -33,6 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
     _ConnectorMetricName,
+    _ProbeMetricName,
     _TransferMetricName,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
@@ -289,6 +290,26 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # it cannot write.
         self.access_mode: OffloadAccessMode = spec.access_mode
         self._connector_stats = OffloadingConnectorStats()
+        # Stranded-token probe: 0 disables it. `_probe_walks` counts the
+        # observed full-attention lookup walks.
+        self._stranded_probe_period = self.config.stranded_probe_period
+        self._probe_walks = 0
+        # Cumulative probe totals, logged on every sample: the Rust frontend
+        # exports a fixed metric set, so the probe's series may be dropped.
+        self._probe_totals = {
+            "lookups": 0,
+            "samples": 0,
+            "lookup_tokens": 0,
+            "hit_tokens": 0,
+            "stranded_tokens": 0,
+            "resident_tokens": 0,
+            "capacity_tokens": 0,
+        }
+        if self._stranded_probe_period:
+            logger.info(
+                "Stranded-token probe on: sampling 1 lookup in %d",
+                self._stranded_probe_period,
+            )
         self._manager_results = _ManagerResults()
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
 
@@ -510,13 +531,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
     def _maximal_prefix_lookup(
         self,
-        keys: Iterable[OffloadKey],
+        keys: Sequence[OffloadKey],
         req_context: ReqContext,
         req: Request,
         group_config: GroupOffloadConfig,
         start_chunk_idx: int,
         *,
         probe: _LookupProbe,
+        full_keys: Sequence[OffloadKey],
     ) -> int | None:
         """Return the number of consecutive offloaded chunks from the start,
         or None if the backend deferred a lookup."""
@@ -556,7 +578,70 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 case LookupResult.MISS:
                     break
         probe.num_readable_prefix_chunks = num_readable_prefix
+        if self._stranded_probe_period and probe.scheduling and not defer_lookup:
+            self._observe_lookup_walk(full_keys, start_chunk_idx, group_config)
         return hit_count if not defer_lookup else None
+
+    def _observe_lookup_walk(
+        self,
+        keys: Sequence[OffloadKey],
+        start_chunk_idx: int,
+        group_config: GroupOffloadConfig,
+    ) -> None:
+        """Feed one prefix lookup walk to the stranded-token probe.
+
+        Every walk is counted. On every `stranded_probe_period`-th walk the
+        tier scans the chain from the GPU hit to the prompt end, read-only.
+        """
+        totals = self._probe_totals
+        totals["lookups"] += 1
+        self._connector_stats.increase_counter(_ProbeMetricName.LOOKUPS)
+        self._probe_walks += 1
+        if self._probe_walks % self._stranded_probe_period:
+            return
+        chain = keys[start_chunk_idx:]
+        result = self.manager.stranded_probe(chain)
+        if result is None:
+            return
+        tokens_per_chunk = group_config.tokens_per_chunk
+        lookup_tokens = len(chain) * tokens_per_chunk
+        hit_tokens = result.hit_chunks * tokens_per_chunk
+        stranded_tokens = result.stranded_chunks * tokens_per_chunk
+        resident_tokens = result.resident_chunks * tokens_per_chunk
+        capacity_tokens = result.capacity_chunks * tokens_per_chunk
+        totals["samples"] += 1
+        totals["lookup_tokens"] += lookup_tokens
+        totals["hit_tokens"] += hit_tokens
+        totals["stranded_tokens"] += stranded_tokens
+        totals["resident_tokens"] += resident_tokens
+        totals["capacity_tokens"] = capacity_tokens
+        self._connector_stats.increase_counter(_ProbeMetricName.SAMPLES)
+        self._connector_stats.increase_counter(
+            _ProbeMetricName.LOOKUP_TOKENS, lookup_tokens
+        )
+        self._connector_stats.increase_counter(_ProbeMetricName.HIT_TOKENS, hit_tokens)
+        self._connector_stats.increase_counter(_ProbeMetricName.SAMPLES)
+        self._connector_stats.increase_counter(
+            _ProbeMetricName.STRANDED_TOKENS, stranded_tokens
+        )
+        self._connector_stats.increase_counter(
+            _ProbeMetricName.RESIDENT_TOKENS, resident_tokens
+        )
+        self._connector_stats.set_gauge(
+            _ProbeMetricName.CAPACITY_TOKENS, capacity_tokens
+        )
+        logger.info(
+            "STRANDED_PROBE lookups=%d samples=%d lookup_tokens=%d "
+            "hit_tokens=%d stranded_tokens=%d resident_tokens=%d "
+            "capacity_tokens=%d",
+            totals["lookups"],
+            totals["samples"],
+            totals["lookup_tokens"],
+            totals["hit_tokens"],
+            totals["stranded_tokens"],
+            totals["resident_tokens"],
+            totals["capacity_tokens"],
+        )
 
     def _sliding_window_lookup(
         self,
@@ -715,6 +800,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
                         group_config,
                         start_chunk_idx,
                         probe=probe,
+                        full_keys=group_state.offload_keys,
                     )
                     full_attention_deferred |= num_hit_chunks is None
                     group_state.lookup_hit_end_chunk_idx = start_chunk_idx + (

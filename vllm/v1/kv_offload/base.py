@@ -3,7 +3,7 @@
 """Core abstractions for KV cache offloading in vLLM v1."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field, fields
 from enum import Enum, auto
@@ -150,6 +150,22 @@ class LookupResult(Enum):
     HIT = auto()
     HIT_PENDING = auto()
     RETRY = auto()
+
+
+@dataclass(frozen=True, slots=True)
+class StrandedProbe:
+    """A read-only diagnostic snapshot of one tier along a lookup chain.
+
+    `hit_chunks` is the resident prefix. The chunks of `stranded_chunks` sit
+    after the first key that the tier missed: they take capacity but this
+    request can never reach them. `resident_chunks` and `capacity_chunks`
+    describe the whole tier at the same instant.
+    """
+
+    hit_chunks: int
+    stranded_chunks: int
+    resident_chunks: int
+    capacity_chunks: int
 
 
 class OffloadingParent(ABC):
@@ -431,6 +447,19 @@ class OffloadingManager(ABC):
 
         """
         pass
+
+    def stranded_probe(self, keys: Iterable[OffloadKey]) -> StrandedProbe | None:
+        """Scan a lookup chain for the chunks behind a broken prefix.
+
+        Diagnostic only, and read-only: it neither refreshes, pins, nor
+        reorders anything. `keys` is the chain from the GPU hit to the prompt
+        end. Returns the resident prefix length, the resident chunks after the
+        first missing key, and the tier's resident and capacity chunk counts
+        at the same instant.
+
+        Returns None for a tier that does not implement the probe.
+        """
+        return None
 
     @abstractmethod
     def commit_hits(
