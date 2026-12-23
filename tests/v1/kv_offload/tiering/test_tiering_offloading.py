@@ -15,6 +15,7 @@ import os
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from typing import cast
@@ -34,7 +35,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     _parse_tier_filter,
 )
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
-from vllm.v1.kv_offload.admission.base import FlowId, TransferFlow
+from vllm.v1.kv_offload.admission.base import (
+    FlowId,
+    TransferCandidate,
+    TransferFlow,
+    TransferPart,
+)
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     Locality,
@@ -1160,6 +1166,23 @@ class TestTieringOffloadingManager:
 
         self._simulate_on_schedule_end()
         assert self._held(TransferFlow.LOAD) == 0
+
+    def test_eta_skip_requires_a_busy_tier(self, manager_setup):
+        """A skip is refused while the tier is idle or unmeasured, and the
+        mechanism deadline still bounds that admission's wait."""
+        candidate = TransferCandidate(
+            "r", (TransferPart(FlowId(TransferFlow.LOAD, 0), 10),)
+        )
+        assert not self.manager._tier_busy(candidate)
+
+        now = time.monotonic()
+        self.manager._read_samples[0] = deque([(now, 10, 1.0)])
+        # Measured, but nothing in flight.
+        assert not self.manager._tier_busy(candidate)
+
+        self.manager._inflight_promotion_keys.add(to_keys([1])[0])
+        # One chunk in flight is at least the 10-byte bandwidth-delay product.
+        assert self.manager._tier_busy(candidate)
 
     def test_bytes_ahead_counts_deferred_plans(self, manager_setup):
         """A deferred request holds no reservation, but its bytes still wait

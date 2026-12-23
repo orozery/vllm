@@ -1702,13 +1702,37 @@ class TieringOffloadingManager(OffloadingManager):
         eta = self._admission_policy.transfer_seconds(
             candidate, self._bytes_ahead(candidate)
         )
-        if eta is None:
+        if eta is None or eta <= budget_s:
             return False
-        if eta > budget_s:
-            self._window_skips += 1
-            self._log_admission(f"eta skip eta={eta:.2f}s price={budget_s:.2f}s")
-            return True
-        return False
+        if not self._tier_busy(candidate):
+            # Never idle the tier: admit and let the deadline bound the wait
+            # unless admitted promotions already keep it busy.
+            return False
+        self._window_skips += 1
+        self._log_admission(f"eta skip eta={eta:.2f}s price={budget_s:.2f}s")
+        return True
+
+    def _tier_busy(self, candidate: TransferCandidate) -> bool:
+        """Whether admitted promotions keep the tier at its read rate.
+
+        With no measurement the answer is no: the skip fails closed and the
+        mechanism deadline still bounds the wait.
+        """
+        tier = next(
+            (
+                part.flow_id.tier
+                for part in candidate.parts
+                if part.flow_id.flow is TransferFlow.LOAD
+            ),
+            None,
+        )
+        samples = self._read_samples.get(tier) if tier is not None else None
+        throughput = aggregate_rate(samples) if samples is not None else None
+        latency = median_service(samples) if samples is not None else None
+        if throughput is None or latency is None:
+            return False
+        busy = len(self._inflight_promotion_keys) * self._chunk_size_bytes
+        return busy >= throughput * latency
 
     def _capacity_wait_expired(
         self, req_id: str, residents: Collection[OffloadKey]
