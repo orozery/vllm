@@ -80,7 +80,7 @@ from vllm.v1.kv_offload.base import (
     TierFilter,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
-from vllm.v1.kv_offload.s0_timing import wrap_instance
+from vllm.v1.kv_offload.s0_timing import span, wrap_instance
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
@@ -451,7 +451,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         if self._step_region is not None:
             return
         region = ExitStack()
-        region.enter_context(self.manager.lock)
+        with span("sched_lock_wait"):
+            self.manager.lock.acquire()
+        region.callback(self.manager.lock.release)
         self._step_region = region
 
     def _release_step(self) -> None:
@@ -478,8 +480,12 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 "schedule(); releasing it before continuing."
             )
             self._release_step()
-        with self.manager.lock:
+        with span("sched_lock_wait"):
+            self.manager.lock.acquire()
+        try:
             yield
+        finally:
+            self.manager.lock.release()
 
     def _maybe_observe_lookup_async_delay(
         self, req_status: RequestOffloadState

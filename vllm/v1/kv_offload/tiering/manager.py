@@ -54,6 +54,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager, key_positions
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.s0_timing import span, wrap_instance_any
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
     ClaimResult,
@@ -468,7 +469,9 @@ class TieringOffloadingManager(OffloadingManager):
         # manager too; the primary tier has none of its own.
         self._lock = lock
         self.primary_tier: CPUPrimaryTierOffloadingManager = primary_tier
-        self.secondary_tiers = secondary_tiers or []
+        self.secondary_tiers = [
+            wrap_instance_any(tier, "tier") for tier in secondary_tiers or []
+        ]
         self._offloading_parent = offloading_parent
         # Requests whose async probes resolved and that should be re-looked-up
         # at the next safe point. Filled by ParentManager.refresh_request from
@@ -611,7 +614,10 @@ class TieringOffloadingManager(OffloadingManager):
         backing_off = False
         backoff_s = max(self._tier_poll_interval_s, _TIER_POLL_BACKOFF_S)
         while not self._tier_poll_stop.is_set():
-            if not self._lock.acquire(timeout=_TIER_POLL_LOCK_TIMEOUT_S):
+            acquired = False
+            with span("lock_wait"):
+                acquired = self._lock.acquire(timeout=_TIER_POLL_LOCK_TIMEOUT_S)
+            if not acquired:
                 now = time.monotonic()
                 if stalled_since is None:
                     stalled_since = now
@@ -626,7 +632,8 @@ class TieringOffloadingManager(OffloadingManager):
                 continue
             stalled_since = None
             try:
-                self.poll_tiers()
+                with span("lock_hold"):
+                    self.poll_tiers()
                 failing_since = None
                 failures = 0
             except Exception:
@@ -2290,7 +2297,10 @@ class TieringOffloadingManager(OffloadingManager):
         """
         self._stop_tier_poll_thread()
         if self._tier_poll_thread is not None:
-            if not self._lock.acquire(timeout=_TIER_POLL_JOIN_TIMEOUT_S):
+            acquired = False
+            with span("lock_wait"):
+                acquired = self._lock.acquire(timeout=_TIER_POLL_JOIN_TIMEOUT_S)
+            if not acquired:
                 raise RuntimeError(
                     "KV offload tier-poll thread is still running and the "
                     "manager lock is unavailable; secondary tiers were not "
@@ -2298,7 +2308,8 @@ class TieringOffloadingManager(OffloadingManager):
                     "manager.lock."
                 )
             try:
-                self._shutdown_tiers()
+                with span("lock_hold"):
+                    self._shutdown_tiers()
             finally:
                 self._lock.release()
             return
