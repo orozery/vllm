@@ -2714,7 +2714,7 @@ class TieringOffloadingManager(OffloadingManager):
             )
             kinds = {
                 kind: sum(1 for value in self._defer_kind.values() if value == kind)
-                for kind in ("rank", "window", "capacity", "store")
+                for kind in sorted(set(self._defer_kind.values()))
             }
             logger.info(
                 "read estimate: %.2fGB/s samples=%d queue=%s",
