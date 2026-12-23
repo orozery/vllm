@@ -12,6 +12,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
     PromMetricT,
 )
 from vllm.logger import init_logger
+from vllm.v1.kv_offload.admission import metrics as admission_metrics
 from vllm.v1.kv_offload.base import (
     ConfigInfoMapping,
     OffloadingCounterMetadata,
@@ -81,6 +82,7 @@ TRANSFER_SIZE_BUCKETS = (
 
 def get_connector_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
     return {
+        **admission_metrics.metric_definitions(),
         _TransferMetricName.LOAD_BYTES: OffloadingCounterMetadata(
             documentation="Total bytes loaded from offload storage to GPU.",
         ),

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-import math
 import time
 from collections import Counter
 from collections.abc import (
@@ -35,6 +34,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     _ConnectorMetricName,
     _TransferMetricName,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.pacing import (
+    DemandTracker,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.state import (
     GroupOffloadConfig,
     RequestGroupState,
@@ -58,6 +60,25 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import KVCacheConfig, get_reusable_prefix_length
+from vllm.v1.kv_offload.admission.base import (
+    Admit,
+    Defer,
+    FlowId,
+    JobSample,
+    Skip,
+    TransferAdmissionPolicy,
+    TransferCandidate,
+    TransferFlow,
+    TransferPart,
+)
+from vllm.v1.kv_offload.admission.book import ReservationBook
+from vllm.v1.kv_offload.admission.factory import create_policy
+from vllm.v1.kv_offload.admission.metrics import (
+    GPU_ENDPOINT,
+    HELD_BYTES,
+    PRIMARY_ENDPOINT,
+    WINDOW_BYTES,
+)
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
     GPULoadStoreSpec,
@@ -76,6 +97,7 @@ from vllm.v1.kv_offload.base import (
     StepResult,
     StoreTrigger,
     TierFilter,
+    get_offload_group_idx,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
@@ -88,6 +110,9 @@ logger = init_logger(__name__)
 _RESET_FENCE_WARN_S = 60
 # Admits no secondary tier, so a load reads only primary-tier chunks.
 _PRIMARY_ONLY = TierFilter(matchers=())
+# The connector owns no secondary tiers, so both of its flows have no tier.
+_LOAD_FLOW = FlowId(TransferFlow.LOAD)
+_STORE_FLOW = FlowId(TransferFlow.STORE)
 
 _STORE_HANDLER_CLASSES: dict[StoreTrigger, type[StoreTriggerHandler]] = {
     cls.trigger: cls for cls in (OnComputeStoreHandler, OnPreemptionStoreHandler)
@@ -238,6 +263,8 @@ class _StoreJobSink:
             fenced_block_ids=fenced_block_ids,
             deferred_fence_block_ids=deferred_fence_block_ids,
         )
+        if job_id is None:
+            return
         self.jobs[job_id] = TransferJob(
             req_id=req_id, src_spec=src_spec, dst_spec=dst_spec
         )
@@ -285,6 +312,22 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._connector_stats = OffloadingConnectorStats()
         self._manager_results = _ManagerResults()
         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
+        # Bytes each request holds in each of the connector's transfer flows,
+        # and the policy that decides admissions. The book is the mechanism;
+        # the policy paces loads with the configured window.
+        self._book = ReservationBook()
+        self._admission_policy: TransferAdmissionPolicy = create_policy(
+            self.config.admission_policy,
+            self.config.load_window_bytes,
+            self.config.async_scheduling,
+        )
+        self._demand = DemandTracker()
+        # Arrival order composes the scheduler rank with priority.
+        self._arrival_counter = 0
+        self._last_refresh_log = 0.0
+        self._last_walk_log = 0.0
+        # Requests answering "not yet" until a refresh makes a walk useful.
+        self._deferred_req_ids: set[ReqId] = set()
 
         # The static config facts ride on the first stats payload of this
         # process. A Prometheus child holds the values it received, so one
@@ -485,6 +528,38 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._job_counter += 1
         return job_id
 
+    def _keys_bytes(self, keys: Collection[OffloadKey]) -> int:
+        """The bytes a transfer of `keys` moves, one chunk each."""
+        return sum(
+            self._group_configs_by_id[get_offload_group_idx(key)].chunk_size_bytes
+            for key in keys
+        )
+
+    def _mark_window_deferred(
+        self, req_status: RequestOffloadState, cause: str, num_bytes: int
+    ) -> None:
+        """A window deferral waits for a refresh, not for another poll."""
+        req_status.awaiting_refresh = True
+        req_status.deferred_cause = cause
+        req_status.deferred_bytes = num_bytes
+        if req_status.deferred_since is None:
+            req_status.deferred_since = time.monotonic()
+        self._deferred_req_ids.add(req_status.req.request_id)
+
+    def _account_deferred(self, req_status: RequestOffloadState) -> None:
+        """A request answering not yet still contributes its hit to demand.
+
+        The fast path skips the lookup, not the accounting: without this the
+        window never grows while requests starve.
+        """
+        num_bytes = req_status.deferred_bytes
+        if not num_bytes:
+            return
+        if req_status.deferred_cause == "load":
+            self._demand.on_load_deferred(num_bytes)
+        else:
+            self._demand.on_secondary_wait(num_bytes)
+
     def _remove_pending_job(self, job_id: int, block_ids: list[int] | None) -> None:
         for bid in block_ids or ():
             pending = self._block_id_to_pending_jobs[bid]
@@ -495,6 +570,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
     def _remove_request(self, req_id: ReqId) -> None:
         """Remove the state of a request, and tell each store handler."""
         del self._req_status[req_id]
+        self._deferred_req_ids.discard(req_id)
+        if not self._req_status:
+            # The workload that just ended is the unit the demand report covers.
+            self._demand.report()
         self._events_tracker.on_request_removed(req_id)
         for handler in self._store_handlers.values():
             handler.on_request_removed(req_id)
@@ -1044,6 +1123,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             req=request,
             offloading_context=RequestOffloadingContext(),
         )
+        req_status.rank = (request.priority, self._arrival_counter)
+        self._arrival_counter += 1
         self._req_status[request.request_id] = req_status
         try:
             with self._manager_locked():
@@ -1062,24 +1143,49 @@ class OffloadingConnectorScheduler(OffloadingParent):
         commit_hits() queue the promotions; the manager flushes them
         afterwards.
         """
+        reason = None
         if not self._offloading_enabled or not self.access_mode.can_read:
+            reason = "disabled"
+        req_status = self._req_status.get(req_id) if reason is None else None
+        if reason is None:
+            if req_status is None or req_status.finished_signaled:
+                reason = "gone"
+            elif req_status.finished_context is not None:
+                reason = "finished_context"
+            elif req_status.req.is_finished():
+                reason = "finished"
+            elif (
+                req_status.deferred_lookup_start_time is None
+                and not req_status.awaiting_refresh
+            ):
+                reason = "no_lookup"
+            elif req_status.transfer_jobs or req_status.load_failed:
+                reason = "busy"
+        if reason is not None:
+            now = time.monotonic()
+            if now - self._last_refresh_log >= 1.0:
+                self._last_refresh_log = now
+                logger.info("refresh %s skipped: %s", req_id, reason)
             return
-        req_status = self._req_status.get(req_id)
-        if req_status is None or req_status.finished_signaled:
-            return
-        if req_status.finished_context is not None:
-            return
-        if req_status.req.is_finished():
-            return
-        if req_status.deferred_lookup_start_time is None:
-            return
-        if req_status.transfer_jobs or req_status.load_failed:
-            return
+        assert req_status is not None
+        req_status.awaiting_refresh = False
+        req_status.deferred_since = None
+        req_status.slow_warned = False
+        self._deferred_req_ids.discard(req_id)
         num_hit_tokens = self._plan_load(
             req_status,
             req_status.last_max_num_new_tokens,
             _LookupProbe(scheduling=False),
         )
+        now = time.monotonic()
+        if now - self._last_walk_log >= 1.0:
+            self._last_walk_log = now
+            logger.info(
+                "refresh %s walk -> %s (waiting again=%s)",
+                req_id,
+                num_hit_tokens,
+                req_status.awaiting_refresh,
+            )
         if num_hit_tokens == 0:
             self._release_plan(req_status)
 
@@ -1120,6 +1226,23 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for handler in self._store_handlers.values():
             handler.on_request_restarted(request.request_id)
 
+        if req_status.awaiting_refresh:
+            # A deferred request answers "not yet" without a new lookup; a
+            # refresh clears the flag when the window or lookup changes.
+            self._account_deferred(req_status)
+            since = req_status.deferred_since
+            if since is not None and not req_status.slow_warned:
+                age = time.monotonic() - since
+                if age >= 20.0:
+                    req_status.slow_warned = True
+                    logger.info(
+                        "slow refresh req=%s cause=%s age=%.1fs",
+                        req_status.req.request_id,
+                        req_status.deferred_cause,
+                        age,
+                    )
+            return None, False
+
         if req_status.transfer_jobs:
             logger.debug(
                 "Delaying request %s since it still has in-flight transfers",
@@ -1141,6 +1264,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             # no external hits; nor does an engine still waiting for its workers
             # (async_init).
             num_hit_tokens = 0
+            req_status.awaiting_refresh = False
         else:
             lookup_start = time.monotonic()
             num_hit_tokens = self._plan_load(
@@ -1154,6 +1278,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 if req_status.deferred_lookup_start_time is None:
                     req_status.deferred_lookup_start_time = lookup_start
             else:
+                req_status.awaiting_refresh = False
+                self._deferred_req_ids.discard(request.request_id)
                 self._maybe_observe_lookup_async_delay(req_status)
         if num_hit_tokens == 0:
             self._release_plan(req_status)
@@ -1197,7 +1323,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         Returns the hit count once the committed set is readable, None while
         pending, and 0 if the set cannot be committed. A refused set falls
-        back to the largest load below it that commits.
+        back to its primary-tier part only; the promotion set is never sliced.
         """
         num_cached_tokens = req_status.num_locally_computed_tokens + num_hit_tokens
         keys = self._keys_to_commit(req_status, num_cached_tokens)
@@ -1205,27 +1331,58 @@ class OffloadingConnectorScheduler(OffloadingParent):
             # Nothing to read from offloaded memory; prefill instead.
             return 0
 
+        # The policy admits the load before anything is committed: a deferred
+        # load waits with nothing pinned, and a skipped one recomputes.
+        load_bytes = self._keys_bytes(keys)
+        admission = self._admission_policy.admit(
+            TransferCandidate(
+                req_id=req_status.req.request_id,
+                parts=(TransferPart(_LOAD_FLOW, load_bytes),),
+            ),
+            self._book,
+        )
+        if isinstance(admission, Skip):
+            logger.debug(
+                "Offloading load of %d bytes for %s skipped; recomputing",
+                load_bytes,
+                req_status.req.request_id,
+            )
+            self._demand.on_load_skipped(load_bytes)
+            req_status.partial_tail_boundary = None
+            req_status.load_sources = {}
+            return 0
+        if isinstance(admission, Defer):
+            logger.debug(
+                "Load window holds %d bytes for %s; waiting",
+                load_bytes,
+                req_status.req.request_id,
+            )
+            self._demand.on_load_deferred(load_bytes)
+            self._mark_window_deferred(req_status, "load", load_bytes)
+            return None
+
         # Commit to the keys this load reads; None means they cannot all be served.
         sources = self.manager.commit_hits(
             keys, req_status.make_req_context(probe.load_tier_filter)
         )
-        if sources is None and probe.load_tier_filter is not _PRIMARY_ONLY:
-            logger.debug(
-                "Offloading manager refused to commit %d keys for %s; "
-                "planning the largest load that commits",
-                len(keys),
-                req_status.req.request_id,
-            )
-            return self._plan_largest_load(
-                req_status, num_hit_tokens, max_num_new_tokens, probe
-            )
         if sources is None:
             logger.debug(
                 "Offloading manager refused to commit %d keys for %s; "
-                "recomputing instead of waiting",
+                "loading what the primary tier holds",
                 len(keys),
                 req_status.req.request_id,
             )
+            self._demand.on_load_skipped(load_bytes)
+            if probe.load_tier_filter is not _PRIMARY_ONLY:
+                primary_only = _LookupProbe(
+                    scheduling=probe.scheduling, load_tier_filter=_PRIMARY_ONLY
+                )
+                floor = self._plan_load(req_status, max_num_new_tokens, primary_only)
+                probe.readable_keys |= primary_only.readable_keys
+                if floor is None:
+                    return None
+                if floor:
+                    return floor
             req_status.partial_tail_boundary = None
             req_status.load_sources = {}
             if probe.scheduling:
@@ -1244,107 +1401,11 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 req_status.req.request_id,
                 len(unreadable),
             )
+            unreadable_bytes = self._keys_bytes(unreadable)
+            self._demand.on_secondary_wait(unreadable_bytes)
+            self._mark_window_deferred(req_status, "secondary", unreadable_bytes)
             return None
         return num_hit_tokens
-
-    def _plan_largest_load(
-        self,
-        req_status: RequestOffloadState,
-        refused_hit_tokens: int,
-        max_num_new_tokens: int | None,
-        probe: _LookupProbe,
-    ) -> int | None:
-        """Plan the largest load below a refused hit that the manager commits.
-
-        The floor is the hit primary-tier chunks give, whose commit needs no
-        promotion. Boundaries every group can load, between the floor and the
-        refused hit, are bisected with `commit_hits` as the oracle. Exact while
-        smaller boundaries keep committing; a sparse group's holes can stop it
-        short.
-        """
-        primary_only = _LookupProbe(
-            scheduling=probe.scheduling, load_tier_filter=_PRIMARY_ONLY
-        )
-        floor = self._plan_load(req_status, max_num_new_tokens, primary_only)
-        if floor is None:
-            return None
-        probe.readable_keys |= primary_only.readable_keys
-        local_tokens = req_status.num_locally_computed_tokens
-        unit = math.lcm(
-            self._mamba_align_size or 1,
-            *(group.tokens_per_chunk for group in self.config.kv_group_configs),
-        )
-        # Boundary indices: `lo` commits; `hi` is refused or past the hit.
-        lo = floor_idx = (local_tokens + floor) // unit
-        hi = cdiv(local_tokens + refused_hit_tokens, unit)
-        if hi - lo <= 1:
-            return floor
-
-        floor_tail = req_status.partial_tail_boundary
-        req_status.partial_tail_boundary = None
-        req_context = req_status.make_req_context()
-        sources = None
-        while hi - lo > 1:
-            mid = (lo + hi) // 2
-            keys = self._keys_to_commit(req_status, mid * unit)
-            sources = self.manager.commit_hits(keys, req_context)
-            if sources is None:
-                hi = mid
-            else:
-                lo = mid
-
-        if lo > floor_idx:
-            num_cached_tokens = lo * unit
-        else:
-            req_status.partial_tail_boundary = floor_tail
-            num_cached_tokens = local_tokens + floor
-        if sources is None and num_cached_tokens > local_tokens:
-            # The refused probe released the plan; commit the winner again.
-            keys = self._keys_to_commit(req_status, num_cached_tokens)
-            sources = self.manager.commit_hits(keys, req_context)
-            if sources is None:
-                req_status.partial_tail_boundary = None
-                req_status.load_sources = {}
-                return 0
-        req_status.load_sources = dict(sources or {})
-        if lo == floor_idx:
-            return floor
-        if not self._confirm_readable(req_status, num_cached_tokens, probe):
-            return None
-        return num_cached_tokens - local_tokens
-
-    def _confirm_readable(
-        self,
-        req_status: RequestOffloadState,
-        num_cached_tokens: int,
-        probe: _LookupProbe,
-    ) -> bool:
-        """Return whether every key a load to the chunk-aligned
-        `num_cached_tokens` reads is readable, looking up the keys the walks
-        have not seen readable."""
-        req_context = req_status.make_req_context()
-        readable = True
-        for group_config, group_state, start_chunk_idx in self._load_ranges(
-            req_status, num_cached_tokens
-        ):
-            end_chunk_idx = num_cached_tokens // group_config.tokens_per_chunk
-            for chunk_idx in range(start_chunk_idx, end_chunk_idx):
-                key = group_state.offload_keys[chunk_idx]
-                if key in probe.readable_keys:
-                    continue
-                result = _manager_lookup(self, key, req_context, probe=probe)
-                if probe.scheduling and result in (
-                    LookupResult.HIT,
-                    LookupResult.HIT_PENDING,
-                ):
-                    self._events_tracker.record_lookup(
-                        req_status.req, group_config, chunk_idx, key
-                    )
-                if result is LookupResult.HIT:
-                    probe.readable_keys.add(key)
-                else:
-                    readable = False
-        return readable
 
     def _load_ranges(
         self, req_status: RequestOffloadState, num_cached_tokens: int
@@ -1630,6 +1691,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         for handler in self._store_handlers.values():
             handler.on_load_scheduled(req_status, num_cached_tokens)
 
+        load_keys = tuple(dict.fromkeys(keys_to_load))
+        load_bytes = self._keys_bytes(load_keys)
+        self._book.reserve(request.request_id, _LOAD_FLOW, load_bytes)
         src_spec = self.manager.prepare_load(
             keys_to_load, req_status.make_req_context()
         )
@@ -1655,14 +1719,15 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._job_statuses[load_job_id] = TransferJobStatus(
             req_id=request.request_id,
             pending_count=self.config.num_workers,
-            keys=tuple(dict.fromkeys(keys_to_load)),
+            keys=load_keys,
             is_store=False,
             is_sync_load=sync_load,
+            created_at=time.monotonic(),
         )
 
         # A sync load completes before this step's forward pass.
         if self._chunks_being_loaded is not None and not sync_load:
-            self._chunks_being_loaded.update(keys_to_load)
+            self._chunks_being_loaded.update(load_keys)
         req_status.partial_tail_boundary = None
 
     def _first_live_block_idx(
@@ -1819,16 +1884,45 @@ class OffloadingConnectorScheduler(OffloadingParent):
         trigger: StoreTrigger,
         fenced_block_ids: list[int] | None,
         deferred_fence_block_ids: list[int] | None,
-    ) -> int:
-        """Give a store job a job ID, track it, and return the ID."""
+    ) -> int | None:
+        """Give a store job a job ID and track it, or drop it: stores cannot
+        wait, because their source blocks are short-lived."""
+        store_keys = tuple(dict.fromkeys(keys))
+        store_bytes = self._keys_bytes(store_keys)
+        req_status = self._req_status[req_id]
+        admitted = not req_status.store_skipped
+        if admitted:
+            admitted = isinstance(
+                self._admission_policy.admit(
+                    TransferCandidate(
+                        req_id=req_id,
+                        parts=(TransferPart(_STORE_FLOW, store_bytes),),
+                    ),
+                    self._book,
+                ),
+                Admit,
+            )
+        if not admitted:
+            # A skip sticks for the rest of the request's prefix, and the
+            # primary allocation prepare_store took goes back.
+            req_status.store_skipped = True
+            self.manager.complete_store(
+                store_keys,
+                req_status.make_req_context(),
+                trigger=trigger,
+                success=False,
+            )
+            return None
+        self._book.reserve(req_id, _STORE_FLOW, store_bytes)
         job_status = TransferJobStatus(
             req_id=req_id,
             pending_count=self.config.num_workers,
-            keys=tuple(dict.fromkeys(keys)),
+            keys=store_keys,
             is_store=True,
             deferred_fence_block_ids=deferred_fence_block_ids,
             fenced_block_ids=fenced_block_ids,
             trigger=trigger,
+            created_at=time.monotonic(),
         )
         job_id = self._generate_job_id()
         req_status = self._req_status[req_id]
@@ -1908,10 +2002,18 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 _RESET_FENCE_WARN_S,
             )
         self._update_req_states(scheduler_output)
+        step, demand = self._demand.take(
+            self._admission_policy.lead_time_s(),
+            sum(scheduler_output.num_scheduled_tokens.values()),
+            self.config.kv_bytes_per_token,
+            self.config.max_num_batched_tokens,
+        )
+        self._admission_policy.on_step(step)
         schedule_end_context = ScheduleEndContext(
             new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],
             preempted_req_ids=scheduler_output.preempted_req_ids or (),
             live_plan_req_ids=self._live_plan_req_ids(scheduler_output),
+            demand=demand,
         )
 
         # Flush jobs for preempted requests.
@@ -2125,6 +2227,33 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 continue
             assert job_status.pending_count == 0
 
+            flow_id = _STORE_FLOW if job_status.is_store else _LOAD_FLOW
+            job_bytes = self._keys_bytes(job_status.keys)
+            elapsed_s = (
+                time.monotonic() - job_status.created_at
+                if job_status.created_at
+                else 0.0
+            )
+            self._admission_policy.on_job_finished(
+                JobSample(
+                    flow_id=flow_id,
+                    num_bytes=job_bytes,
+                    elapsed_s=elapsed_s,
+                    success=not job_status.failed,
+                )
+            )
+            if not job_status.is_store and not job_status.failed:
+                self._demand.on_load_completed(job_bytes)
+                # The load released window room; let deferred requests walk
+                # again on their next poll.
+                for deferred_id in self._deferred_req_ids:
+                    deferred_status = self._req_status.get(deferred_id)
+                    if deferred_status is not None:
+                        deferred_status.awaiting_refresh = False
+                        deferred_status.deferred_since = None
+                        deferred_status.slow_warned = False
+                self._deferred_req_ids.clear()
+            self._book.release(job_status.req_id, flow_id, job_bytes)
             req_status = self._req_status[job_status.req_id]
             if job_status.is_store:
                 if job_status.failed:
@@ -2196,6 +2325,20 @@ class OffloadingConnectorScheduler(OffloadingParent):
             self._manager_results.add(self.manager.on_step_end(StepEndContext()))
 
     def get_stats(self) -> OffloadingConnectorStats | None:
+        for flow_id, source, destination in (
+            (_LOAD_FLOW, PRIMARY_ENDPOINT, GPU_ENDPOINT),
+            (_STORE_FLOW, GPU_ENDPOINT, PRIMARY_ENDPOINT),
+        ):
+            self._connector_stats.set_gauge(
+                HELD_BYTES,
+                self._book.total_bytes(flow_id),
+                labelvalues=(source, destination),
+            )
+        window = self._admission_policy.window_bytes()
+        if window is not None:
+            self._connector_stats.set_gauge(
+                WINDOW_BYTES, window, labelvalues=(GPU_ENDPOINT,)
+            )
         stats: OffloadingConnectorStats | None = None
         if not self._connector_stats.is_empty():
             stats = self._connector_stats
@@ -2391,6 +2534,9 @@ class OffloadingConnectorScheduler(OffloadingParent):
         elif not self._reset_fence and not self._reset_store_fatal:
             self.manager.on_reset_flushed()
         self._job_statuses.clear()
+        # Jobs the reset flushes never report completion, so their
+        # reservations leave the book with them.
+        self._book.clear()
         self._block_id_to_pending_jobs.clear()
         self._retry_drains = False
         self._draining_req_ids.clear()
@@ -2411,4 +2557,5 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._manager_results.add(self.manager.on_step_end(StepEndContext()))
 
     def shutdown(self) -> None:
+        self._demand.report()
         self.manager.shutdown()

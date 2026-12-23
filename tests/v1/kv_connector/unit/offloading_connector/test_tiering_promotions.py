@@ -7,9 +7,9 @@ Runs the real engine scheduler, OffloadingConnector and TieringOffloadingManager
 with a small CPU tier and the example secondary tier made to hold every key, so
 every lookup is a secondary-tier hit that needs a promotion. A single request is
 added and stepped until it is scheduled or for a pre-determined number of steps;
-its num_computed_tokens then measures how much offloaded KV actually loaded.
-
-Expected hits: How many tokens we expect to load for different attention patterns;
+its num_computed_tokens then measures how much offloaded KV actually loaded. A
+hit that fits the CPU tier loads whole; one that cannot fit is never promoted,
+so the request recomputes instead of waiting.
 """
 
 import pytest
@@ -176,22 +176,21 @@ def _run(layout, prompt_chunks, expected_hit_tokens):
 @pytest.mark.parametrize(
     "layout,prompt_chunks,expected_hit_tokens",
     [
-        # Demand fits: the whole prefix loads.
+        # Demand fits the CPU tier: the whole prefix loads.
         ("full", 8, 32),
         ("full/full", 4, 16),
         ("full/swa2", 8, 32),
-        # Single-group overload shrinks to the CPU tier capacity
-        # (12 chunks * 4 tokens).
-        ("full", 13, 48),
-        ("full", 16, 48),
-        # Multi-group overload shrinks to the largest boundary whose
-        # jointly minimal set (per-group prefix + sliding window) fits
-        # the 12 chunks.
-        ("full/full", 16, 24),  # 6 + 6 chunks
-        ("full/full8", 16, 32),  # 8 + 4 chunks
-        ("full/swa2", 16, 40),  # 10 + 2 chunks
-        ("full/swa3", 16, 36),  # 9 + 3 chunks
+        # A hit larger than the 12-chunk CPU tier cannot be promoted whole.
+        # Waiting cannot make it fit, so the request recomputes instead.
+        ("full", 13, 0),
+        ("full", 16, 0),
+        ("full/full", 16, 0),
+        ("full/full8", 16, 0),
+        ("full/swa2", 16, 0),
+        ("full/swa3", 16, 0),
     ],
 )
-def test_tiering_promotion_shrink(layout, prompt_chunks, expected_hit_tokens):
+def test_tiering_promotion_larger_than_capacity_recomputes(
+    layout, prompt_chunks, expected_hit_tokens
+):
     _run(layout, prompt_chunks, expected_hit_tokens)
