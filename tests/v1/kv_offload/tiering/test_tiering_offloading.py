@@ -1143,6 +1143,21 @@ class TestTieringOffloadingManager:
         self._simulate_on_schedule_end()
         assert self._held(TransferFlow.LOAD) == 0
 
+    def test_bytes_ahead_counts_deferred_plans(self, manager_setup):
+        """A deferred request holds no reservation, but its bytes still wait
+        ahead of a later candidate."""
+        for req_id in ("a", "b"):
+            self._start_request(ReqContext(req_id=req_id))
+        self.manager._waiting["a"] = (0, 1)
+        self.manager._waiting["b"] = (0, 2)
+        self.manager._req_state["a"].plan_sources = dict.fromkeys(to_keys([1, 2]))
+        self.manager._req_state["b"].plan_sources = dict.fromkeys(to_keys([3]))
+        self.manager._ahead_dirty = True
+        chunk = self.manager._chunk_size_bytes
+
+        assert self.manager._waiting_bytes_before((0, 2)) == 2 * chunk
+        assert self.manager._waiting_bytes_before((0, 3)) == 3 * chunk
+
     def test_scheduling_resets_the_wait_episode(self, manager_setup):
         """A scheduled request starts a fresh waiting episode."""
         key = to_keys([1])[0]
