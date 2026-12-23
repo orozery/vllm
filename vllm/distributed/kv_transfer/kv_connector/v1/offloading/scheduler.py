@@ -326,6 +326,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._arrival_counter = 0
         self._last_refresh_log = 0.0
         self._last_walk_log = 0.0
+        self._last_batch_log = 0.0
         # Requests answering "not yet" until a refresh makes a walk useful.
         self._deferred_req_ids: set[ReqId] = set()
 
@@ -2009,6 +2010,16 @@ class OffloadingConnectorScheduler(OffloadingParent):
             self.config.max_num_batched_tokens,
         )
         self._admission_policy.on_step(step)
+        now = time.monotonic()
+        if now - self._last_batch_log >= 1.0:
+            self._last_batch_log = now
+            logger.info(
+                "batch: running=%d max_seqs=%d scheduled_tokens=%d budget=%d",
+                len(scheduler_output.num_scheduled_tokens),
+                self.config.max_num_seqs,
+                sum(scheduler_output.num_scheduled_tokens.values()),
+                self.config.max_num_batched_tokens,
+            )
         schedule_end_context = ScheduleEndContext(
             new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],
             preempted_req_ids=scheduler_output.preempted_req_ids or (),

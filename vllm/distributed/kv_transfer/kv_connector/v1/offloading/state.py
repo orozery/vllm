@@ -130,6 +130,8 @@ class SchedulerOffloadConfig(NamedTuple):
     kv_bytes_per_token: int = 0
     # Tokens the engine may compute in one step; floors a recompute rate.
     max_num_batched_tokens: int = 0
+    # Batches the scheduler may run at once.
+    max_num_seqs: int = 0
 
     # Lookahead block hashes already cover positions past the computed tokens.
     num_hash_lookahead_tokens: int = 0
@@ -327,6 +329,7 @@ class SchedulerOffloadConfig(NamedTuple):
             max_num_batched_tokens=int(
                 getattr(scheduler_config, "max_num_batched_tokens", 0) or 0
             ),
+            max_num_seqs=int(getattr(scheduler_config, "max_num_seqs", 0) or 0),
             num_hash_lookahead_tokens=vllm_config.num_hash_lookahead_tokens,
             cache_hit_alignment_tokens=cache_hit_alignment,
             scheduler_block_size=scheduler_block_size,

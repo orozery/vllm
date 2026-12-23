@@ -1591,11 +1591,17 @@ class TieringOffloadingManager(OffloadingManager):
             ),
             rank=state.req_context.rank,
         )
-        kind = self._defer_kind.get(req_id)
-        if kind is not None and self._wait_loses_to_recompute(
-            req_id, candidate, kind, residents
+        # Price every candidate, whatever its queue position: if waiting for
+        # it costs more than computing it, skip now. The rank rule only
+        # decides who gets window room among those that wait.
+        if self._eta_says_recompute(req_id, candidate, residents):
+            state.skip_rest = True
+            self._forget_deferral(req_id)
+            return Skip()
+        if self._defer_kind.get(req_id) == "capacity" and self._capacity_wait_expired(
+            req_id, residents
         ):
-            self._req_state[req_id].skip_rest = True
+            state.skip_rest = True
             self._forget_deferral(req_id)
             return Skip()
         if any(other < rank for other in self._deferred_rank.values()):
@@ -1641,69 +1647,51 @@ class TieringOffloadingManager(OffloadingManager):
         self._admit_count += 1
         return Admit()
 
-    def _wait_loses_to_recompute(
+    def _eta_says_recompute(
         self,
         req_id: str,
         candidate: TransferCandidate,
-        kind: str,
         residents: Collection[OffloadKey],
     ) -> bool:
-        """Whether waiting has cost, or will cost, more than recomputing.
+        """Whether waiting for this transfer costs more than recomputing.
 
-        A capacity shortage can only clear on an event the manager does not
-        schedule, so it is bounded by elapsed time. A window or order wait is
-        priced: the transfer's own estimated time is compared with the
-        recompute, and a cheaper transfer waits.
+        Priced for every candidate, not only the head: bytes ahead are the
+        bytes other requests already hold on the flow, admitted or deferred.
         """
         hit_bytes = len(residents) * self._chunk_size_bytes
         budget_s = self._wait_budget_s(hit_bytes)
         if budget_s is None:
             return False
-        # Never idle the tier: skipping is allowed only when admitted
-        # promotions already keep its bandwidth busy, using the tier's own
-        # throughput and latency.
-        tier = next(
-            (
-                part.flow_id.tier
-                for part in candidate.parts
-                if part.flow_id.flow is TransferFlow.LOAD
-            ),
-            None,
-        )
-        samples = self._read_samples.get(tier) if tier is not None else None
-        throughput = aggregate_rate(samples) if samples is not None else None
-        latency = median_service(samples) if samples is not None else None
-        busy = len(self._inflight_promotion_keys) * self._chunk_size_bytes
-        if throughput is None or latency is None or busy < throughput * latency:
-            return False
-        eta = (
-            self._admission_policy.transfer_seconds(
-                candidate, self._bytes_ahead(candidate)
-            )
-            if kind != "capacity"
-            else None
+        eta = self._admission_policy.transfer_seconds(
+            candidate, self._bytes_ahead(candidate)
         )
         if eta is None:
-            # Unpriced (a capacity shortage, or no measurement yet): the
-            # floor deadline still bounds the head's wait, whatever the kind.
-            since = self._req_state[req_id].wait_since
-            expired = since is not None and time.monotonic() - since >= budget_s
-            if expired:
-                if kind == "capacity":
-                    self._capacity_skips += 1
-                else:
-                    self._window_skips += 1
-                self._log_admission(
-                    f"{kind} deadline waited="
-                    f"{time.monotonic() - (since or 0.0):.2f}s"
-                    f" price={budget_s:.3f}s"
-                    f" floor={self._recompute_floor_bytes_per_s / 1e9:.2f}GB/s"
-                )
-            return expired
-        skip = eta > budget_s
-        if skip:
+            return False
+        if eta > budget_s:
             self._window_skips += 1
-        return skip
+            self._log_admission(f"eta skip eta={eta:.2f}s price={budget_s:.2f}s")
+            return True
+        return False
+
+    def _capacity_wait_expired(
+        self, req_id: str, residents: Collection[OffloadKey]
+    ) -> bool:
+        """A capacity shortage clears only on external events: bound it by
+        elapsed time against the recompute price."""
+        since = self._req_state[req_id].wait_since
+        if since is None:
+            return False
+        budget_s = self._wait_budget_s(len(residents) * self._chunk_size_bytes)
+        if budget_s is None:
+            return False
+        expired = time.monotonic() - since >= budget_s
+        if expired:
+            self._capacity_skips += 1
+            self._log_admission(
+                f"capacity deadline waited={time.monotonic() - since:.2f}s"
+                f" price={budget_s:.2f}s"
+            )
+        return expired
 
     def _wait_budget_s(self, hit_bytes: int) -> float | None:
         """How long a head may wait before recomputing is cheaper.
@@ -2702,10 +2690,15 @@ class TieringOffloadingManager(OffloadingManager):
             read_estimate = aggregate_rate(
                 self._read_samples.get(0) if self._read_samples else None
             )
+            kinds = {
+                kind: sum(1 for value in self._defer_kind.values() if value == kind)
+                for kind in ("rank", "window", "capacity", "store")
+            }
             logger.info(
-                "read estimate: %.2fGB/s samples=%d",
+                "read estimate: %.2fGB/s samples=%d queue=%s",
                 (read_estimate or 0.0) / 1e9,
                 len(self._read_samples.get(0, ())),
+                kinds,
             )
             waits = sorted(self._admit_waits)
             self._admit_waits = []
