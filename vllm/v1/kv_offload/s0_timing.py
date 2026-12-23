@@ -3,6 +3,7 @@
 """Scratch scheduler-thread timing for KV offload. Measurement only."""
 
 import atexit
+import contextvars
 import functools
 import inspect
 import json
@@ -29,6 +30,16 @@ _last_emit_ns: int | None = None
 _steps = 0
 
 EMIT_INTERVAL_NS = 10_000_000_000
+
+# Counters: free-form loop-iteration counts, emitted under "counters". No
+# thread check, as the tiers count from more than one thread.
+COUNTERS: dict[str, int] = {}
+
+# Enclosing entry method, so a native call site can name its span after the
+# method that drove it (gfj.nixl.check_xfer_state vs submit_store.nixl.*).
+_PREFIX: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "s0_timing_prefix", default=""
+)
 
 
 def _new_entry() -> dict[str, int]:
@@ -145,6 +156,36 @@ def span(name: str):
         _add_any(name, _WALL_NS() - start_wall, _CPU_NS() - start_cpu)
 
 
+@contextmanager
+def phase(prefix: str):
+    """Name the enclosing entry method for `span(pname(...))`/`nname(...)`."""
+    if not ENABLED:
+        yield
+        return
+    token = _PREFIX.set(prefix)
+    try:
+        yield
+    finally:
+        _PREFIX.reset(token)
+
+
+def pname(phase_name: str) -> str:
+    """Name a Python phase span, qualified by the enclosing `phase()`."""
+    return f"{_PREFIX.get() or 'native'}.{phase_name}"
+
+
+def nname(lib: str, fn: str) -> str:
+    """Name a native-library call span, qualified by the enclosing phase."""
+    return f"{_PREFIX.get() or lib}.{lib}.{fn}"
+
+
+def count(name: str, n: int = 1) -> None:
+    """Add `n` iterations to counter `name`; no thread check."""
+    if not ENABLED:
+        return
+    COUNTERS[name] = COUNTERS.get(name, 0) + n
+
+
 def wrap_instance(obj, prefix: str):
     """Time every public method of `type(obj)` on this instance."""
     if not ENABLED:
@@ -196,6 +237,7 @@ def _emit(now_ns: int | None = None) -> None:
         }
     payload["t"] = round((now_ns - _first_ns) / 1e9, 3)
     payload["steps"] = _steps
+    payload["counters"] = dict(COUNTERS)
     line = "S0TIMING " + json.dumps(payload, sort_keys=True)
     print(line, file=sys.stderr, flush=True)
 

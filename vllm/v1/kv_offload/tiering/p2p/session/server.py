@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import LookupResult, OffloadKey, ReqContext
+from vllm.v1.kv_offload.s0_timing import count, pname, span
 from vllm.v1.kv_offload.tiering.p2p.session.protocol import (
     TYPE_KEY,
     AbortAckMsg,
@@ -489,37 +490,40 @@ class ServerRole:
         any parked RETRY keys, and releases the
         bookkeeping for lookups closed since the last serve.
         """
-        for kv_request_id in list(self._serve_pending):
-            st = self._requests.get(kv_request_id)
-            if st is None:
-                self._serve_pending.discard(kv_request_id)
-                continue
-            if st.pending_lookups:
-                pending = st.pending_lookups
-                st.pending_lookups = []
-                for pl in pending:
-                    self._process_inbound_lookup(
-                        kv_request_id, pl.keys, pl.enqueued_at, pl.round_seq, parent
-                    )
-            self._resolve_pending_lookups(kv_request_id, parent)
-            st = self._requests.get(kv_request_id)
-            if st is None or (not st.pending_lookups and not st.lookups):
-                self._serve_pending.discard(kv_request_id)
-                self._maybe_prune(kv_request_id)
+        with span(pname("serve.pending_lookups")):
+            for kv_request_id in list(self._serve_pending):
+                st = self._requests.get(kv_request_id)
+                if st is None:
+                    self._serve_pending.discard(kv_request_id)
+                    continue
+                if st.pending_lookups:
+                    pending = st.pending_lookups
+                    st.pending_lookups = []
+                    for pl in pending:
+                        self._process_inbound_lookup(
+                            kv_request_id, pl.keys, pl.enqueued_at, pl.round_seq, parent
+                        )
+                self._resolve_pending_lookups(kv_request_id, parent)
+                st = self._requests.get(kv_request_id)
+                if st is None or (not st.pending_lookups and not st.lookups):
+                    self._serve_pending.discard(kv_request_id)
+                    self._maybe_prune(kv_request_id)
 
-        if self._pending_fetches:
-            for (kv_request_id, round_seq), fetch in list(
-                self._pending_fetches.items()
-            ):
-                was_idle = not self._inflight
-                self._claim_fetch(kv_request_id, round_seq, fetch, parent)
-                if was_idle and self._inflight:
-                    self._poll_transfers(self._pending_store_results)
+        with span(pname("serve.pending_fetches")):
+            if self._pending_fetches:
+                for (kv_request_id, round_seq), fetch in list(
+                    self._pending_fetches.items()
+                ):
+                    was_idle = not self._inflight
+                    self._claim_fetch(kv_request_id, round_seq, fetch, parent)
+                    if was_idle and self._inflight:
+                        self._poll_transfers(self._pending_store_results)
 
-        if self._finished_lookup_ctxs:
-            for ctx in self._finished_lookup_ctxs:
-                parent.on_request_finished(ctx)
-            self._finished_lookup_ctxs = []
+        with span(pname("serve.finished_lookups")):
+            if self._finished_lookup_ctxs:
+                for ctx in self._finished_lookup_ctxs:
+                    parent.on_request_finished(ctx)
+                self._finished_lookup_ctxs = []
 
     def report_demand(self, parent: ParentManager) -> None:
         for keys, at in self._demands:
@@ -787,11 +791,14 @@ class ServerRole:
 
     def collect_results(self) -> list[StoreResult]:
         """Drain timeouts, deferred results, and transport completions."""
-        results: list[StoreResult] = self._timeout_pending_store_jobs()
-        self._poll_transfers(results)
-        if self._pending_store_results:
-            results.extend(self._pending_store_results)
-            self._pending_store_results.clear()
+        with span(pname("server.timeout_sweep")):
+            results: list[StoreResult] = self._timeout_pending_store_jobs()
+        with span(pname("server.poll_transfers")):
+            self._poll_transfers(results)
+        with span(pname("server.pending_results")):
+            if self._pending_store_results:
+                results.extend(self._pending_store_results)
+                self._pending_store_results.clear()
         return results
 
     def _poll_transfers(self, results: list[StoreResult]) -> None:
@@ -799,81 +806,88 @@ class ServerRole:
         # sessions of the engine, and poll() drains completed handles. An
         # unscoped poll here would consume sibling sessions' completions and
         # report them as "unknown transfer_id", starving those sessions.
-        poll_result = self._transport.poll(self._peer_id)
+        with span(pname("server.transport_poll")):
+            poll_result = self._transport.poll(self._peer_id)
         if poll_result.peer_fault is not None:
             self.peer_fault = poll_result.peer_fault
 
-        for tid in poll_result.done:
-            xfer = self._inflight_pop(tid)
-            if xfer is None:
-                # Bug signal: transport reported a transfer we have no
-                # bookkeeping for. Likely a double-completion in the
-                # transport or a stale removal in the session. The
-                # attached job(s) still live in _store_jobs and will be
-                # surfaced as failures by _timeout_pending_store_jobs
-                # after _STORE_TIMEOUT_S, but log loudly so the
-                # underlying bug is findable.
-                logger.error(
-                    "P2PSession %s: transport reported done for unknown "
-                    "transfer_id=%d; attached job(s) will fail via "
-                    "store-timeout instead of completing now",
-                    self._peer_id,
-                    tid,
-                )
-                continue
-            results.extend(
-                self._settle_xfer_jobs(xfer, success=not xfer.round.cancelled)
-            )
-            rnd = xfer.round
-            st = self._requests.get(xfer.kv_request_id)
-            if st is not None and st.outbound.get(xfer.round_key) is rnd:
-                rnd.remaining -= xfer.block_count
-                assert rnd.remaining >= 0, (
-                    f"remaining went negative for kv_request_id={xfer.kv_request_id}"
-                )
-                if rnd.cancelled:
-                    if rnd.inflight == 0:
-                        self._finalize_cancelled(xfer.kv_request_id, xfer.round_key)
-                elif rnd.remaining == 0:
-                    self._finalize_outbound(
-                        xfer.kv_request_id, xfer.round_key, success=True
+        with span(pname("server.settle_done")):
+            for tid in poll_result.done:
+                count("gfj.transfers.done")
+                xfer = self._inflight_pop(tid)
+                if xfer is None:
+                    # Bug signal: transport reported a transfer we have no
+                    # bookkeeping for. Likely a double-completion in the
+                    # transport or a stale removal in the session. The
+                    # attached job(s) still live in _store_jobs and will be
+                    # surfaced as failures by _timeout_pending_store_jobs
+                    # after _STORE_TIMEOUT_S, but log loudly so the
+                    # underlying bug is findable.
+                    logger.error(
+                        "P2PSession %s: transport reported done for unknown "
+                        "transfer_id=%d; attached job(s) will fail via "
+                        "store-timeout instead of completing now",
+                        self._peer_id,
+                        tid,
                     )
-                elif rnd.finishing and rnd.inflight == 0:
-                    self._finalize_outbound(
-                        xfer.kv_request_id, xfer.round_key, success=False
+                    continue
+                results.extend(
+                    self._settle_xfer_jobs(xfer, success=not xfer.round.cancelled)
+                )
+                rnd = xfer.round
+                st = self._requests.get(xfer.kv_request_id)
+                if st is not None and st.outbound.get(xfer.round_key) is rnd:
+                    rnd.remaining -= xfer.block_count
+                    assert rnd.remaining >= 0, (
+                        f"remaining went negative for "
+                        f"kv_request_id={xfer.kv_request_id}"
                     )
-            self._maybe_prune(xfer.kv_request_id)
+                    if rnd.cancelled:
+                        if rnd.inflight == 0:
+                            self._finalize_cancelled(xfer.kv_request_id, xfer.round_key)
+                    elif rnd.remaining == 0:
+                        self._finalize_outbound(
+                            xfer.kv_request_id, xfer.round_key, success=True
+                        )
+                    elif rnd.finishing and rnd.inflight == 0:
+                        self._finalize_outbound(
+                            xfer.kv_request_id, xfer.round_key, success=False
+                        )
+                self._maybe_prune(xfer.kv_request_id)
 
-        for tid in poll_result.failed:
-            xfer = self._inflight_pop(tid)
-            if xfer is None:
-                # See the matching error log in the done branch above.
-                logger.error(
-                    "P2PSession %s: transport reported failed for unknown "
-                    "transfer_id=%d; attached job(s) will fail via "
-                    "store-timeout instead of completing now",
-                    self._peer_id,
-                    tid,
-                )
-                continue
-            rnd = xfer.round
-            st = self._requests.get(xfer.kv_request_id)
-            in_round = st is not None and st.outbound.get(xfer.round_key) is rnd
-            if in_round and not rnd.cancelled:
-                # One failed transfer fails the round, but its other
-                # transfers may still be writing. Cancel them like a
-                # timed-out round: their pins and the TransferDoneMsg wait
-                # until they are terminal.
-                rnd.cancelled = True
-                results.extend(self._fail_unwritten_round_jobs(rnd))
-            results.extend(self._settle_xfer_jobs(xfer, success=False))
-            if in_round and rnd.inflight == 0:
-                self._finalize_cancelled(xfer.kv_request_id, xfer.round_key)
-            self._maybe_prune(xfer.kv_request_id)
+        with span(pname("server.settle_failed")):
+            for tid in poll_result.failed:
+                count("gfj.transfers.failed")
+                xfer = self._inflight_pop(tid)
+                if xfer is None:
+                    # See the matching error log in the done branch above.
+                    logger.error(
+                        "P2PSession %s: transport reported failed for unknown "
+                        "transfer_id=%d; attached job(s) will fail via "
+                        "store-timeout instead of completing now",
+                        self._peer_id,
+                        tid,
+                    )
+                    continue
+                rnd = xfer.round
+                st = self._requests.get(xfer.kv_request_id)
+                in_round = st is not None and st.outbound.get(xfer.round_key) is rnd
+                if in_round and not rnd.cancelled:
+                    # One failed transfer fails the round, but its other
+                    # transfers may still be writing. Cancel them like a
+                    # timed-out round: their pins and the TransferDoneMsg wait
+                    # until they are terminal.
+                    rnd.cancelled = True
+                    results.extend(self._fail_unwritten_round_jobs(rnd))
+                results.extend(self._settle_xfer_jobs(xfer, success=False))
+                if in_round and rnd.inflight == 0:
+                    self._finalize_cancelled(xfer.kv_request_id, xfer.round_key)
+                self._maybe_prune(xfer.kv_request_id)
 
         # After the drain, so a transfer this poll resolved is not "stalled".
-        if self.peer_fault is None:
-            self._check_stalled_transfers()
+        with span(pname("server.stalled_check")):
+            if self.peer_fault is None:
+                self._check_stalled_transfers()
 
     def collect_idle_timeouts(self) -> list[StoreResult]:
         """Run only the store-job timeout sweep.

@@ -16,6 +16,7 @@ import zmq
 import zmq.utils.monitor
 
 from vllm.logger import init_logger
+from vllm.v1.kv_offload.s0_timing import nname, span
 from vllm.v1.kv_offload.tiering.p2p.control.base import (
     ControlConnection,
     ControlTransport,
@@ -108,7 +109,8 @@ class ZmqConnection(ControlConnection):
             )
         data = msgspec.msgpack.encode(msg)
         try:
-            self._sockets.dealer.send(data, zmq.NOBLOCK)
+            with span(nname("zmq", "send")):
+                self._sockets.dealer.send(data, zmq.NOBLOCK)
         except zmq.Again as exc:
             raise ConnectionError(
                 f"ZmqConnection: send queue to {self.peer_id} is full"

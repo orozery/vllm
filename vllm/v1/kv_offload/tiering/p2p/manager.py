@@ -28,6 +28,7 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
 from vllm.v1.kv_offload.file_mapper import FileMapper
+from vllm.v1.kv_offload.s0_timing import count, nname, phase, pname, span
 from vllm.v1.kv_offload.tiering.base import (
     JobResult,
     ParentContext,
@@ -615,6 +616,10 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
 
     @override
     def submit_store(self, job_metadata: TransferJob) -> None:
+        with phase("submit_store"):
+            self._submit_store(job_metadata)
+
+    def _submit_store(self, job_metadata: TransferJob) -> None:
         if not self._request_is_ready(job_metadata.req_context):
             self._finished_jobs.append(
                 JobResult(job_id=job_metadata.job_id, success=False)
@@ -695,6 +700,10 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
 
     @override
     def submit_load(self, job_metadata: TransferJob) -> None:
+        with phase("submit_load"):
+            self._submit_load(job_metadata)
+
+    def _submit_load(self, job_metadata: TransferJob) -> None:
         if not self._request_is_ready(job_metadata.req_context):
             self._finished_jobs.append(
                 JobResult(job_id=job_metadata.job_id, success=False)
@@ -782,9 +791,12 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
         # engine calls this once per step (and keeps stepping while
         # has_pending_work() is True); the tier-poll thread calls it between
         # steps, so a peer is not left waiting for a step boundary.
-        self._poll_once()
-        result = self._finished_jobs
-        self._finished_jobs = []
+        with phase("gfj"):
+            count("gfj.calls")
+            self._poll_once()
+            with span(pname("handoff")):
+                result = self._finished_jobs
+                self._finished_jobs = []
         return result
 
     @override
@@ -871,14 +883,17 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             for ctx in self._failed_serve_ctxs:
                 parent.on_request_finished(ctx)
             self._failed_serve_ctxs = []
-        for session in self._sessions.values():
-            session.serve_external_requests(parent)
-        # Outbound probes resolved by this sweep; ask the manager to refresh
-        # each affected request. The handle is valid for this call only.
-        for session in self._sessions.values():
-            for kv_request_id in session.take_resolved_lookups():
-                for req_id in self._kv_to_req_ids.get(kv_request_id, ()):
-                    parent.refresh_request(req_id)
+        with phase("serve_external_requests"):
+            with span(pname("serve.sessions")):
+                for session in self._sessions.values():
+                    session.serve_external_requests(parent)
+            # Outbound probes resolved by this sweep; ask the manager to refresh
+            # each affected request. The handle is valid for this call only.
+            with span(pname("serve.resolved_lookups")):
+                for session in self._sessions.values():
+                    for kv_request_id in session.take_resolved_lookups():
+                        for req_id in self._kv_to_req_ids.get(kv_request_id, ()):
+                            parent.refresh_request(req_id)
 
     @override
     def report_demand(self, parent: ParentManager) -> None:
@@ -1316,11 +1331,13 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 self._skipped_prefill_ids.clear()
             return
         if self._skipped_prefill_ids:
-            now = time.monotonic()
-            for kid in self._skipped_prefill_ids:
-                self._reaped_stores[kid] = now
-            self._skipped_prefill_ids.clear()
-        new_connections = self._control.poll()
+            with span(pname("skipped_cleanup")):
+                now = time.monotonic()
+                for kid in self._skipped_prefill_ids:
+                    self._reaped_stores[kid] = now
+                self._skipped_prefill_ids.clear()
+        with span(nname("zmq", "poll")):
+            new_connections = self._control.poll()
         if new_connections:
             logger.info(
                 "P2P %s: _poll_once got %d new connection(s): %s",
@@ -1329,77 +1346,92 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
                 [c.peer_id for c in new_connections],
             )
 
-        self._accept_new_peers(new_connections)
+        with span(pname("accept_peers")):
+            self._accept_new_peers(new_connections)
 
         for session in self._sessions.values():
-            result = session.poll()
-            for lr in result.loads:
-                owner_req_id = self._load_job_to_req_id.pop(lr.job_id, None)
-                self._finished_jobs.append(
-                    JobResult(
-                        job_id=lr.job_id,
-                        success=lr.success,
-                        deferred_release=lr.deferred_release,
-                    )
-                )
-                if not lr.success and not lr.request_finished:
-                    if owner_req_id is not None:
-                        if owner_req_id in self._fetching:
-                            self._failed_req_ids.add(owner_req_id)
-                    else:
-                        self._fail_requests_for_session(
-                            session, kv_request_id=lr.kv_request_id
+            count("gfj.sessions")
+            with span(pname("session.poll")):
+                result = session.poll()
+            with span(pname("results.loads")):
+                for lr in result.loads:
+                    count("gfj.results.loads")
+                    owner_req_id = self._load_job_to_req_id.pop(lr.job_id, None)
+                    self._finished_jobs.append(
+                        JobResult(
+                            job_id=lr.job_id,
+                            success=lr.success,
+                            deferred_release=lr.deferred_release,
                         )
-            for sr in result.stores:
-                self._finished_jobs.append(
-                    JobResult(job_id=sr.job_id, success=sr.success)
-                )
+                    )
+                    if not lr.success and not lr.request_finished:
+                        if owner_req_id is not None:
+                            if owner_req_id in self._fetching:
+                                self._failed_req_ids.add(owner_req_id)
+                        else:
+                            self._fail_requests_for_session(
+                                session, kv_request_id=lr.kv_request_id
+                            )
+            with span(pname("results.stores")):
+                for sr in result.stores:
+                    count("gfj.results.stores")
+                    self._finished_jobs.append(
+                        JobResult(job_id=sr.job_id, success=sr.success)
+                    )
             if draining:
-                if result.new_fetch_ids:
-                    self._drain_session_stores(session, result.new_fetch_ids)
+                with span(pname("draining")):
+                    if result.new_fetch_ids:
+                        self._drain_session_stores(session, result.new_fetch_ids)
                 continue
             # Bind kv_request_id → session for any FetchMsg this tick and
             # replay any submit_store batches parked while no peer was
             # asking. ServerRole.on_fetch already recorded the demand
             # inline in dispatch, so the replayed add_stored_blocks calls
             # match that demand and submit transfers immediately.
-            for kv_request_id in result.new_fetch_ids:
-                if kv_request_id in result.terminal_fetch_ids:
-                    self._reaped_stores[kv_request_id] = time.monotonic()
-                    self._kv_to_session.pop(kv_request_id, None)
+            with span(pname("fetch_ids")):
+                for kv_request_id in result.new_fetch_ids:
+                    count("gfj.fetch_ids")
+                    if kv_request_id in result.terminal_fetch_ids:
+                        self._reaped_stores[kv_request_id] = time.monotonic()
+                        self._kv_to_session.pop(kv_request_id, None)
+                        for batch in self._unbound_stores.pop(kv_request_id, ()):
+                            self._finished_jobs.append(
+                                JobResult(job_id=batch.job_id, success=False)
+                            )
+                        continue
+                    if kv_request_id in self._reaped_stores:
+                        # This id's blocks were already reaped, so no
+                        # submit_store will ever satisfy the demand on_fetch
+                        # just recorded. Finalize the round now: the peer gets
+                        # TransferDoneMsg(success=False) on this tick and falls
+                        # back to local prefill, instead of parking until its
+                        # own load timeout expires. The id is deliberately left
+                        # unbound so any later submit_store keeps taking the
+                        # reject path. Batches re-parked between the reap and the
+                        # retention prune are failed here rather than left to a
+                        # second reap, which would pin their slots for another
+                        # full timeout.
+                        session.finish_request(kv_request_id)
+                        for batch in self._unbound_stores.pop(kv_request_id, ()):
+                            self._finished_jobs.append(
+                                JobResult(job_id=batch.job_id, success=False)
+                            )
+                        continue
+                    self._kv_to_session[kv_request_id] = session
                     for batch in self._unbound_stores.pop(kv_request_id, ()):
-                        self._finished_jobs.append(
-                            JobResult(job_id=batch.job_id, success=False)
+                        count("gfj.replayed_batches")
+                        session.add_stored_blocks(
+                            kv_request_id, batch.keys, batch.block_ids, batch.job_id
                         )
-                    continue
-                if kv_request_id in self._reaped_stores:
-                    # This id's blocks were already reaped, so no
-                    # submit_store will ever satisfy the demand on_fetch
-                    # just recorded. Finalize the round now: the peer gets
-                    # TransferDoneMsg(success=False) on this tick and falls
-                    # back to local prefill, instead of parking until its
-                    # own load timeout expires. The id is deliberately left
-                    # unbound so any later submit_store keeps taking the
-                    # reject path. Batches re-parked between the reap and the
-                    # retention prune are failed here rather than left to a
-                    # second reap, which would pin their slots for another
-                    # full timeout.
-                    session.finish_request(kv_request_id)
-                    for batch in self._unbound_stores.pop(kv_request_id, ()):
-                        self._finished_jobs.append(
-                            JobResult(job_id=batch.job_id, success=False)
-                        )
-                    continue
-                self._kv_to_session[kv_request_id] = session
-                for batch in self._unbound_stores.pop(kv_request_id, ()):
-                    session.add_stored_blocks(
-                        kv_request_id, batch.keys, batch.block_ids, batch.job_id
-                    )
 
-        self._reap_dead_sessions()
-        self._reap_unbound_stores()
-        self._reap_idle_sessions()
-        self._poll_retained()
+        with span(pname("reap_dead_sessions")):
+            self._reap_dead_sessions()
+        with span(pname("reap_unbound_stores")):
+            self._reap_unbound_stores()
+        with span(pname("reap_idle_sessions")):
+            self._reap_idle_sessions()
+        with span(pname("poll_retained")):
+            self._poll_retained()
 
     # ------------------------------------------------------------------
     # Lifecycle

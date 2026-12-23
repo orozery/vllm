@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.v1.kv_offload.base import OffloadKey
+from vllm.v1.kv_offload.s0_timing import count, pname, span
 from vllm.v1.kv_offload.tiering.p2p.control.base import ControlConnection
 from vllm.v1.kv_offload.tiering.p2p.session.client import ClientRole, LoadResult
 from vllm.v1.kv_offload.tiering.p2p.session.protocol import (
@@ -349,11 +350,14 @@ class P2PSession:
         # Drain the inbox first so a ConnectAck already buffered at the
         # deadline (e.g. after a scheduler stall) can complete the
         # handshake instead of being discarded by mark_dead.
-        messages = self._conn.recv()
-        if messages:
-            self._last_activity_at = time.monotonic()
-        for msg in messages:
-            self._on_message(msg)
+        with span(pname("session.recv")):
+            messages = self._conn.recv()
+            if messages:
+                self._last_activity_at = time.monotonic()
+        with span(pname("session.dispatch")):
+            for msg in messages:
+                count("gfj.messages")
+                self._on_message(msg)
 
         # After dispatch: a ConnectMsg handled just above may already have a
         # resolved registration (transports that register inline ack in the
@@ -362,7 +366,8 @@ class P2PSession:
         # handshake deadline below so a registration that just resolved gets
         # its ConnectAckMsg out rather than being judged as timed out, and so
         # a failed registration's mark_dead() short-circuits that check.
-        self._poll_registration()
+        with span(pname("session.registration")):
+            self._poll_registration()
 
         # Handshake deadline: a peer that never completes the handshake
         # is stuck in connected-but-not-ready state. Mark it dead so the
@@ -370,50 +375,57 @@ class P2PSession:
         # Note this also covers the peer registering *our* region before it
         # acks, so the deadline must exceed remote registration time; the
         # 30s default leaves ample room for the descriptor build.
-        if (
-            not self._send_ready
-            and self._conn.alive
-            and self._connected_at is not None
-            and time.monotonic() - self._connected_at
-            > envs.VLLM_P2P_HANDSHAKE_TIMEOUT_S
-        ):
-            logger.warning(
-                "P2PSession %s: handshake timed out after %ds "
-                "— marking connection dead",
-                self.peer_id,
-                envs.VLLM_P2P_HANDSHAKE_TIMEOUT_S,
-            )
-            self._mark_dead("handshake timed out")
+        with span(pname("session.handshake_check")):
+            if (
+                not self._send_ready
+                and self._conn.alive
+                and self._connected_at is not None
+                and time.monotonic() - self._connected_at
+                > envs.VLLM_P2P_HANDSHAKE_TIMEOUT_S
+            ):
+                logger.warning(
+                    "P2PSession %s: handshake timed out after %ds "
+                    "— marking connection dead",
+                    self.peer_id,
+                    envs.VLLM_P2P_HANDSHAKE_TIMEOUT_S,
+                )
+                self._mark_dead("handshake timed out")
 
-        loads = self._client.collect_results()
-        stores = self._server.collect_results()
-        self._server.drain_pending_aborts()
-        self._escalate_peer_fault()
-        self._escalate_abort_ack_timeout()
+        with span(pname("session.client_results")):
+            loads = self._client.collect_results()
+        with span(pname("session.server_results")):
+            stores = self._server.collect_results()
+        with span(pname("session.aborts")):
+            self._server.drain_pending_aborts()
+        with span(pname("session.escalate")):
+            self._escalate_peer_fault()
+            self._escalate_abort_ack_timeout()
 
         # Drain buffered replies and completed transfers before expiring a peer.
-        expired_lookup = self._client.get_expired_lookup()
-        if expired_lookup is not None:
-            req_id, elapsed = expired_lookup
-            logger.warning(
-                "P2PSession %s: lookup response timed out for kv_request_id=%s "
-                "after %.1fs without progress; disconnecting peer session",
-                self.peer_id,
-                req_id,
-                elapsed,
-            )
-            self._disconnect("lookup response timed out")
+        with span(pname("session.lookup_expiry")):
+            expired_lookup = self._client.get_expired_lookup()
+            if expired_lookup is not None:
+                req_id, elapsed = expired_lookup
+                logger.warning(
+                    "P2PSession %s: lookup response timed out for kv_request_id=%s "
+                    "after %.1fs without progress; disconnecting peer session",
+                    self.peer_id,
+                    req_id,
+                    elapsed,
+                )
+                self._disconnect("lookup response timed out")
 
-        new_fetch_ids = self._new_fetch_ids
-        self._new_fetch_ids = []
-        terminal_fetch_ids = frozenset(self._terminal_fetch_ids)
-        self._terminal_fetch_ids.clear()
-        return SessionPollResult(
-            loads=loads,
-            stores=stores,
-            new_fetch_ids=new_fetch_ids,
-            terminal_fetch_ids=terminal_fetch_ids,
-        )
+        with span(pname("session.results_build")):
+            new_fetch_ids = self._new_fetch_ids
+            self._new_fetch_ids = []
+            terminal_fetch_ids = frozenset(self._terminal_fetch_ids)
+            self._terminal_fetch_ids.clear()
+            return SessionPollResult(
+                loads=loads,
+                stores=stores,
+                new_fetch_ids=new_fetch_ids,
+                terminal_fetch_ids=terminal_fetch_ids,
+            )
 
     def close(self) -> SessionCloseResult:
         """Shut down.
