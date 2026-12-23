@@ -130,6 +130,9 @@ class RequestState:
     skip_cascade_tiers: set[int] | None = None
     # Cascades the store window deferred, oldest first, in prefix order.
     deferred_cascades: list[tuple[int, list[OffloadKey]]] = field(default_factory=list)
+    # Keys whose wait hit the deadline: the plan recomputes instead of
+    # re-deferring on the same unreadable set.
+    recompute_keys: frozenset[OffloadKey] | None = None
     pending_cascade_keys: list[OffloadKey] = field(default_factory=list)
     # Committed plan's key -> source map, populated only by commit_hits().
     plan_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
@@ -1316,6 +1319,7 @@ class TieringOffloadingManager(OffloadingManager):
         # A recorded key can be evicted while the plan waits; check every key.
         to_promote: list[tuple[int, OffloadKey]] = []
         pending: list[tuple[int, OffloadKey]] = []
+        unreadable_keys: list[OffloadKey] = []
         unreadable = False
         for key in keys:
             result, source_tier = self._locate(key, req_context)
@@ -1325,6 +1329,7 @@ class TieringOffloadingManager(OffloadingManager):
                     state.plan_sources[key] = CacheHitSource.HOST
             elif result is LookupResult.HIT_PENDING:
                 unreadable = True
+                unreadable_keys.append(key)
                 if source_tier is not None:
                     pending.append((source_tier, key))
                     # A key already queued or in flight stays reserved and is
@@ -1336,6 +1341,13 @@ class TieringOffloadingManager(OffloadingManager):
                 self._release_plan(req_id)
                 return None
 
+        if state.recompute_keys is not None:
+            if set(keys) == state.recompute_keys:
+                # The same unreadable set already waited past its deadline:
+                # load the readable prefix and prefill the rest.
+                self._release_plan(req_id)
+                return None
+            state.recompute_keys = None
         if to_promote:
             keys_by_tier: dict[int, list[OffloadKey]] = {}
             for tier_idx, key in to_promote:
@@ -1358,7 +1370,9 @@ class TieringOffloadingManager(OffloadingManager):
                 self._defer_kind[req_id] = "store"
             if self._wait_deadline_expired(req_id, len(keys)):
                 # Load the readable prefix and prefill the rest instead of
-                # waiting for a store that may never allocate.
+                # waiting for a store that may never allocate; the same set
+                # must not re-defer on the next commit.
+                state.recompute_keys = frozenset(unreadable_keys)
                 self._release_plan(req_id)
                 return None
         else:
