@@ -1077,6 +1077,22 @@ class TieringOffloadingManager(OffloadingManager):
         window = rate * service + batch
         return held + batch > window
 
+    def _missing_on_tier(
+        self,
+        keys: Collection[OffloadKey],
+        req_context: ReqContext,
+        tier_idx: int,
+    ) -> list[OffloadKey]:
+        """Keys the destination does not already hold.
+
+        A cascade that rewrites a key the tier already has spends window
+        bytes and bandwidth for nothing.
+        """
+        tier = self.secondary_tiers[tier_idx]
+        return [
+            key for key in keys if tier.lookup(key, req_context) is not LookupResult.HIT
+        ]
+
     def _mark_cascade_skip(self, req_context: ReqContext, tier_idx: int) -> None:
         """A skip sticks for the request's prefix: a hole is worth nothing."""
         state = self._get_req_state(req_context)
@@ -2271,14 +2287,15 @@ class TieringOffloadingManager(OffloadingManager):
             return
 
         for tier_idx in request_level_tiers:
-            admission = self._should_store_to_tier(
-                req_context, tier_idx, len(ready_keys)
-            )
+            missing = self._missing_on_tier(ready_keys, req_context, tier_idx)
+            if not missing:
+                continue
+            admission = self._should_store_to_tier(req_context, tier_idx, len(missing))
             if isinstance(admission, Defer):
-                self._defer_cascade(req_context, tier_idx, ready_keys)
+                self._defer_cascade(req_context, tier_idx, missing)
                 continue
             if isinstance(admission, Admit):
-                self._submit_cascade(ready_keys, req_context, tier_idx)
+                self._submit_cascade(missing, req_context, tier_idx)
 
     def _flush_pending_cascades(self) -> None:
         """Retry request-level cascades parked on an in-flight primary write.
@@ -2343,12 +2360,17 @@ class TieringOffloadingManager(OffloadingManager):
             for tier_idx in range(len(self.secondary_tiers)):
                 if skip_tiers is not None and tier_idx in skip_tiers:
                     continue
-                admission = self._should_store_to_tier(req_context, tier_idx, len(keys))
+                missing = self._missing_on_tier(keys, req_context, tier_idx)
+                if not missing:
+                    continue
+                admission = self._should_store_to_tier(
+                    req_context, tier_idx, len(missing)
+                )
                 if isinstance(admission, Defer):
-                    self._defer_cascade(req_context, tier_idx, keys)
+                    self._defer_cascade(req_context, tier_idx, missing)
                     continue
                 if isinstance(admission, Admit):
-                    self._submit_cascade(keys, req_context, tier_idx)
+                    self._submit_cascade(missing, req_context, tier_idx)
 
         # Note: The async transfers are now in flight. Their completion is
         # tracked via get_finished_jobs() / _maybe_process_finished_jobs().
