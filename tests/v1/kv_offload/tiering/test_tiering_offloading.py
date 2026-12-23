@@ -2760,9 +2760,11 @@ class TestTieringOffloadingManager:
         self.manager.prepare_load([resident, secondary], _CTX)
         assert state.commit_pins == set()
 
-    def test_unscheduled_plan_keeps_pins_while_another_store_lands(self, manager_setup):
-        """A plan waiting on a chunk another request is still writing keeps
-        its other pins, and gives them back once nothing it needs is pending."""
+    def test_unscheduled_plan_holds_nothing_while_another_store_lands(
+        self, manager_setup
+    ):
+        """A plan waiting on a chunk another request is still writing holds
+        nothing, and the landing does not change that."""
         resident, in_flight = to_keys([44, 45])
         self._start_request()
         assert self.primary_tier.prepare_write([resident], _CTX) is not None
@@ -2775,16 +2777,14 @@ class TestTieringOffloadingManager:
         )
         assert self.manager.commit_hits([resident, in_flight], _CTX) is not None
         state = self.manager._req_state[_CTX.req_id]
-        assert state.commit_pins == {resident}
+        assert state.commit_pins == set()
         not_live = ScheduleEndContext(
             new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=set()
         )
 
         self.manager.on_schedule_end(not_live)
-        assert state.commit_pins == {resident}
+        assert state.commit_pins == set()
 
-        # The plan waits on another request's store, so it holds nothing;
-        # the landing does not change that.
         self.manager.complete_store([in_flight], writer, trigger=trigger)
         assert state.commit_pins == set()
         self.manager.on_schedule_end(not_live)
