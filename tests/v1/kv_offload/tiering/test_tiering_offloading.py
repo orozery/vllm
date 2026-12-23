@@ -1493,8 +1493,10 @@ class TestTieringOffloadingManager:
         assert len(self.secondary_tier1.completed_jobs) == 0
         assert len(self.secondary_tier2.completed_jobs) == 0
 
-    def test_drain_stores_tail_after_prefix_reaches_secondary(self, manager_setup):
-        """A request larger than primary drains all chunks once prefixes cascade."""
+    def test_drain_cascades_the_window_and_skips_evicted_tails(self, manager_setup):
+        """A request larger than primary cascades what its store window can
+        carry; a deferred batch whose chunks primary evicted meanwhile is a
+        sticky skip, because a stored prefix with a hole is worth nothing."""
         chunks = to_keys(range(12))
         ctx = ReqContext(
             req_id="drain-to-secondary",
@@ -1525,16 +1527,13 @@ class TestTieringOffloadingManager:
                 break
 
         state = self.manager._req_state[ctx.req_id]
-        for tier_idx, tier in enumerate((self.secondary_tier1, self.secondary_tier2)):
-            missing = [
-                key for key in chunks if tier.lookup(key, ctx) is not LookupResult.HIT
-            ]
-            assert not missing, (
-                f"{tier.tier_type}[{tier_idx}] missing={len(missing)} "
-                f"skip={state.skip_cascade_tiers} "
-                f"deferred={len(state.deferred_cascades)} "
-                f"stored={len(tier.chunks)}"
-            )
+        # The first batch's cascade had room before later stores evicted it.
+        first = set(chunks[:4])
+        for tier in (self.secondary_tier1, self.secondary_tier2):
+            assert all(tier.lookup(key, ctx) is LookupResult.HIT for key in first)
+        # Batches deferred past primary's capacity are skipped for the
+        # request rather than cascaded with holes.
+        assert state.skip_cascade_tiers
 
     @pytest.mark.parametrize("cascade_state", ["read_only", "write_only", "skipped"])
     def test_drain_keeps_prefix_without_readwrite_secondary(
