@@ -218,6 +218,10 @@ class _StoreJobSink:
         )
 
     @property
+    def has_store_room(self) -> bool:
+        return self._scheduler.manager.has_store_room()
+
+    @property
     def transfers_completed(self) -> bool:
         return self._scheduler._retry_drains
 

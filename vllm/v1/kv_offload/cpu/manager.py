@@ -322,6 +322,10 @@ class CPUOffloadingManager(OffloadingManager):
         """Chunks allocatable now: free plus idle (evictable) cached chunks."""
         return self._get_num_free_chunks() + self._num_evictable_cache_chunks
 
+    @override
+    def has_store_room(self) -> bool:
+        return self.get_num_available_chunks() > 0
+
     def is_evictable(self, key: OffloadKey) -> bool | None:
         chunk = self._policy.get(key)
         if chunk is None:

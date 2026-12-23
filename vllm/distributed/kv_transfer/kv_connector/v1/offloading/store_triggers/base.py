@@ -54,6 +54,11 @@ class StoreJobSink(Protocol):
         ...
 
     @property
+    def has_store_room(self) -> bool:
+        """Whether a store offered now could be given at least one chunk."""
+        ...
+
+    @property
     def transfers_completed(self) -> bool:
         """Whether a transfer completed since the previous pass while a drain
         was pending, so the tier may have room the previous pass did not."""

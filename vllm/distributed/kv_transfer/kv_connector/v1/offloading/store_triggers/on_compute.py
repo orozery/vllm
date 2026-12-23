@@ -212,13 +212,16 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 self._drain_declines[req_id] = declines
             self._draining.add(req_id)
 
-        for req_id in scheduler_output.num_scheduled_tokens:
-            if req_id in finished:
-                continue
-            req_status = req_states.get(req_id)
-            if req_status is not None:
-                count("conn.req_scanned_live")
-                self._offer(req_status, scheduler_output, sink, drain=False)
+        if sink.has_store_room:
+            for req_id in scheduler_output.num_scheduled_tokens:
+                if req_id in finished:
+                    continue
+                req_status = req_states.get(req_id)
+                if req_status is not None:
+                    count("conn.req_scanned_live")
+                    self._offer(req_status, scheduler_output, sink, drain=False)
+        else:
+            count("gate.live_loop_skipped")
 
         # Recurrent groups are not in the chunk drain. The finish callback
         # snapshotted the last retained decode block before Core freed it.
@@ -282,6 +285,9 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             return _OfferResult(True, dropped)
 
         count("conn.offer.attempted")
+        if drain and not sink.has_store_room:
+            count("gate.drain_offer_skipped")
+            return _OfferResult(False, dropped)
         store_output = sink.prepare_store(
             new_offload_keys,
             candidates.positions,

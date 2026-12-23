@@ -411,6 +411,10 @@ class OffloadingManager(ABC):
         """
         return nullcontext()
 
+    def has_store_room(self) -> bool:
+        """Whether a store offered now could be given at least one chunk."""
+        return True
+
     @abstractmethod
     def lookup(
         self,

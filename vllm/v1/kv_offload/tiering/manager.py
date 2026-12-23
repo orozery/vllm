@@ -564,6 +564,10 @@ class TieringOffloadingManager(OffloadingManager):
     def lock(self) -> threading.Lock:
         return self._lock
 
+    @override
+    def has_store_room(self) -> bool:
+        return self.primary_tier.has_store_room()
+
     # ------------------------------------------------------------------
     # Tier polling
     # ------------------------------------------------------------------
