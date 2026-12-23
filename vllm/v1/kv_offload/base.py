@@ -156,15 +156,19 @@ class LookupResult(Enum):
 class StrandedProbe:
     """A read-only diagnostic snapshot of one tier along a lookup chain.
 
-    `hit_chunks` is the resident prefix. The chunks of `stranded_chunks` sit
-    after the first key that the tier missed: they take capacity but this
-    request can never reach them. `resident_chunks` and `capacity_chunks`
-    describe the whole tier at the same instant.
+    `hit_chunks` is the readable resident prefix. The chunks of
+    `stranded_chunks` sit after the first key that the tier missed: they take
+    capacity but this request can never reach them. `pending_chain_chunks` are
+    chain chunks whose store is still in flight. `resident_chunks`,
+    `pending_chunks` and `capacity_chunks` describe the whole tier at the same
+    instant; `resident_chunks` excludes the `pending_chunks`.
     """
 
     hit_chunks: int
     stranded_chunks: int
+    pending_chain_chunks: int
     resident_chunks: int
+    pending_chunks: int
     capacity_chunks: int
 
 

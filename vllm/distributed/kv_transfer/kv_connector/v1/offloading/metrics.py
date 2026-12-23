@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -62,10 +62,15 @@ class _ProbeMetricName:
     LOOKUPS = "vllm:kv_offload_stranded_probe_lookups"
     SAMPLES = "vllm:kv_offload_stranded_probe_samples"
     LOOKUP_TOKENS = "vllm:kv_offload_stranded_probe_lookup_tokens"
+    LOOKUP_CHUNKS = "vllm:kv_offload_stranded_probe_lookup_chunks"
     HIT_TOKENS = "vllm:kv_offload_stranded_probe_hit_tokens"
+    HIT_CHUNKS = "vllm:kv_offload_stranded_probe_hit_chunks"
     STRANDED_TOKENS = "vllm:kv_offload_stranded_probe_stranded_tokens"
-    RESIDENT_TOKENS = "vllm:kv_offload_stranded_probe_resident_tokens"
-    CAPACITY_TOKENS = "vllm:kv_offload_stranded_probe_capacity_tokens"
+    STRANDED_CHUNKS = "vllm:kv_offload_stranded_probe_stranded_chunks"
+    PENDING_TOKENS = "vllm:kv_offload_stranded_probe_pending_tokens"
+    RESIDENT_CHUNKS = "vllm:kv_offload_stranded_probe_resident_chunks"
+    PENDING_CHUNKS = "vllm:kv_offload_stranded_probe_pending_chunks"
+    CAPACITY_CHUNKS = "vllm:kv_offload_stranded_probe_capacity_chunks"
 
 
 class _TransferType:
@@ -90,9 +95,7 @@ TRANSFER_SIZE_BUCKETS = (
 )
 
 
-def get_connector_metric_definitions(
-    extra_config: Mapping[str, Any] | None = None,
-) -> dict[str, OffloadingMetricMetadata]:
+def get_connector_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
     # The probe series are declared unconditionally. A frontend that exports a
     # fixed metric set (the Rust one does) drops them silently, so the probe
     # also logs its totals; the series stay at zero while the probe is off.
@@ -197,27 +200,59 @@ def _stranded_probe_metric_definitions() -> dict[str, OffloadingMetricMetadata]:
                 "live set, this gives the servable ceiling."
             ),
         ),
+        _ProbeMetricName.LOOKUP_CHUNKS: OffloadingCounterMetadata(
+            documentation=(
+                "Chunks the sampled lookup walks asked the tier for, over the "
+                "sampled lookup walks."
+            ),
+        ),
         _ProbeMetricName.HIT_TOKENS: OffloadingCounterMetadata(
             documentation=(
                 "Tokens the tier served before the first miss, over the "
                 "sampled lookup walks."
             ),
         ),
+        _ProbeMetricName.HIT_CHUNKS: OffloadingCounterMetadata(
+            documentation=(
+                "Chunks the tier served before the first miss, over the "
+                "sampled lookup walks."
+            ),
+        ),
         _ProbeMetricName.STRANDED_TOKENS: OffloadingCounterMetadata(
             documentation=(
-                "Resident tier tokens after the first miss, over the sampled "
+                "Readable tier tokens after the first miss, over the sampled "
                 "lookup walks. They take capacity but the request cannot reach "
                 "them."
             ),
         ),
-        _ProbeMetricName.RESIDENT_TOKENS: OffloadingCounterMetadata(
+        _ProbeMetricName.STRANDED_CHUNKS: OffloadingCounterMetadata(
             documentation=(
-                "Tier-resident tokens at each sampled lookup, over the sampled "
-                "lookup walks. The denominator of the stranded ratio."
+                "Readable tier chunks after the first miss, over the sampled "
+                "lookup walks."
             ),
         ),
-        _ProbeMetricName.CAPACITY_TOKENS: OffloadingGaugeMetadata(
-            documentation="Tier capacity in tokens at the last sampled lookup.",
+        _ProbeMetricName.PENDING_TOKENS: OffloadingCounterMetadata(
+            documentation=(
+                "Chain tokens whose store was still in flight when sampled, "
+                "over the sampled lookup walks. They are neither hit nor "
+                "stranded."
+            ),
+        ),
+        _ProbeMetricName.RESIDENT_CHUNKS: OffloadingCounterMetadata(
+            documentation=(
+                "Readable tier-resident chunks at each sampled lookup, over the "
+                "sampled lookup walks. The denominator of the stranded ratio."
+            ),
+        ),
+        _ProbeMetricName.PENDING_CHUNKS: OffloadingCounterMetadata(
+            documentation=(
+                "Tier chunks whose store was in flight at each sampled lookup, "
+                "over the sampled lookup walks. Excluded from the resident "
+                "count."
+            ),
+        ),
+        _ProbeMetricName.CAPACITY_CHUNKS: OffloadingGaugeMetadata(
+            documentation="Tier capacity in chunks at the last sampled lookup.",
         ),
     }
 
@@ -473,7 +508,7 @@ class OffloadPromMetrics(KVConnectorPromMetrics):
         self._info_keys: tuple[str, ...] = self._spec_cls.config_info_keys(extra_config)
         self._offloading_metric_metadata: dict[str, OffloadingMetricMetadata] = {
             **self._spec_cls.build_metric_definitions(extra_config),
-            **get_connector_metric_definitions(extra_config),
+            **get_connector_metric_definitions(),
             KV_OFFLOAD_CONFIG_INFO: OffloadingGaugeMetadata(
                 documentation=_INFO_METRIC_HELP, labelnames=self._info_keys
             ),

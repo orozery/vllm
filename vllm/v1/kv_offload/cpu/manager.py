@@ -360,12 +360,14 @@ class CPUOffloadingManager(OffloadingManager):
 
     @override
     def stranded_probe(self, keys: Iterable[OffloadKey]) -> StrandedProbe:
-        hit = stranded = 0
+        hit = stranded = pending = 0
         seen_miss = False
         for key in keys:
             chunk = self._policy.get(key)
             if chunk is None or chunk.invalidated:
                 seen_miss = True
+            elif not chunk.is_ready:
+                pending += 1
             elif seen_miss:
                 stranded += 1
             else:
@@ -373,7 +375,9 @@ class CPUOffloadingManager(OffloadingManager):
         return StrandedProbe(
             hit_chunks=hit,
             stranded_chunks=stranded,
-            resident_chunks=self._resident_chunks(),
+            pending_chain_chunks=pending,
+            resident_chunks=self._resident_chunks() - self._num_write_pending_chunks,
+            pending_chunks=self._num_write_pending_chunks,
             capacity_chunks=self._num_chunks,
         )
 

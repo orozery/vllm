@@ -502,6 +502,28 @@ def test_commit_hits_refuses_a_missing_key_and_reports_host():
     assert manager.commit_hits([], _EMPTY_REQ_CTX) is None
 
 
+def test_stranded_probe_counts_only_readable_chunks():
+    """An in-flight chunk is neither hit nor stranded, and the resident count
+    excludes it."""
+    manager = make_cpu_manager(num_chunks=4)
+    manager.prepare_store(
+        to_keys([1, 2, 4]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+    manager.complete_store(
+        to_keys([1, 2]), _EMPTY_REQ_CTX, trigger=StoreTrigger.ON_COMPUTE
+    )
+
+    # 1 is readable, 3 is missing, 2 is readable past the miss, 4 is in flight.
+    probe = manager.stranded_probe(to_keys([1, 3, 2, 4]))
+
+    assert probe.hit_chunks == 1
+    assert probe.stranded_chunks == 1
+    assert probe.pending_chain_chunks == 1
+    assert probe.resident_chunks == 2
+    assert probe.pending_chunks == 1
+    assert probe.capacity_chunks == 4
+
+
 def test_filter_reused_manager_reports_stores_skipped_counter():
     manager = make_cpu_manager(
         num_chunks=4,
