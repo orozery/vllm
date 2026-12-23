@@ -136,6 +136,8 @@ class RequestState:
     # the request (or preempts it), never by a re-commit.
     wait_since: float | None = None
     skip_rest: bool = False
+    # The plan was admitted by the policy and may hold pins.
+    admitted: bool = False
     pending_cascade_keys: list[OffloadKey] = field(default_factory=list)
     # Committed plan's key -> source map, populated only by commit_hits().
     plan_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
@@ -1461,6 +1463,8 @@ class TieringOffloadingManager(OffloadingManager):
             self._release_landed_promotions(req_id)
             state.plan_sources.clear()
         # A released plan is no longer waiting for its data.
+        if state is not None:
+            state.admitted = False
         self._waiting.pop(req_id, None)
         self._ahead_dirty = True
         self._deferred_rank.pop(req_id, None)
@@ -1635,6 +1639,7 @@ class TieringOffloadingManager(OffloadingManager):
         if any(other < rank for other in self._deferred_rank.values()):
             self._deferred_rank[req_id] = rank
             self._defer_kind[req_id] = "window"
+            state.admitted = False
             self._log_admission("rank")
             return Defer()
         if req_id not in self._deferred_rank:
@@ -1643,6 +1648,7 @@ class TieringOffloadingManager(OffloadingManager):
                 if isinstance(admission, Defer):
                     self._deferred_rank[req_id] = rank
                     self._defer_kind[req_id] = "window"
+                    state.admitted = False
                     self._log_admission("window")
                 return admission
         num_evictable = sum(
@@ -1657,6 +1663,7 @@ class TieringOffloadingManager(OffloadingManager):
                 return Skip()
             self._deferred_rank[req_id] = rank
             self._defer_kind[req_id] = "capacity"
+            state.admitted = False
             self._log_admission(
                 f"capacity needed={num_needed} available="
                 f"{self.primary_tier.get_num_available_chunks()} "
@@ -1672,6 +1679,7 @@ class TieringOffloadingManager(OffloadingManager):
         if since is not None:
             self._admit_waits.append(time.monotonic() - since)
         self._forget_deferral(req_id)
+        state.admitted = True
         self._admit_count += 1
         return Admit()
 
@@ -1970,10 +1978,9 @@ class TieringOffloadingManager(OffloadingManager):
     def _pin_for_plans(self, keys: Collection[OffloadKey]) -> None:
         """Pin newly readable chunks for every plan that committed them."""
         for state, plan_keys in self._plans_containing(keys):
-            admitted = any(key in self._inflight_promotion_keys for key in plan_keys)
-            if not admitted and state.req_context.req_id in self._defer_kind:
-                # A deferred plan with nothing in flight pins nothing; an
-                # admitted plan gathering its data pins what has landed.
+            if not state.admitted:
+                # A deferred plan pins nothing; an admitted one gathering its
+                # data pins what has landed.
                 continue
             self._pin_readable(state, plan_keys)
 
@@ -2646,6 +2653,7 @@ class TieringOffloadingManager(OffloadingManager):
                 continue
             state.wait_since = None
             state.skip_rest = False
+            state.admitted = False
             self._slow_warned.discard(req_id)
         self._maybe_process_finished_jobs()
         if context.demand is not None:

@@ -1097,7 +1097,7 @@ class TestTieringOffloadingManager:
         parent.refresh_request.assert_called_once_with(ctx_b.req_id)
 
     def test_deadline_release_keeps_another_requests_inflight_promotion(
-        self, manager_setup
+        self, manager_setup, monkeypatch
     ):
         """Releasing a waiting plan must not return bytes another request's
         in-flight promotion owns, and the skip sticks for the episode."""
@@ -1108,9 +1108,15 @@ class TestTieringOffloadingManager:
         ctx_b = ReqContext(req_id="b")
         self._start_request(ctx_a)
         self._start_request(ctx_b)
-        # A queues the shared key and its job is submitted but not landed.
+        # A's promotion stays in flight: it is submitted but never reported.
+        monkeypatch.setattr(
+            self.secondary_tier1,
+            "submit_load",
+            lambda job_metadata: job_metadata.materialize(),
+        )
         self._commit_promotion([key], ctx_a)
         self._simulate_on_schedule_end()
+        assert key in self.manager._inflight_promotion_keys
         held = self._held(TransferFlow.LOAD)
         assert held == self.manager._chunk_size_bytes
 
@@ -1126,6 +1132,14 @@ class TestTieringOffloadingManager:
         assert self._held(TransferFlow.LOAD) == held
         # Sticky for the episode: another key set is refused outright.
         assert self.manager.commit_hits([key, extra], ctx_b) is None
+
+        # A's landing releases its own bytes exactly once.
+        job = next(iter(self.manager._jobs.values()))
+        self.secondary_tier1.completed_jobs.append(
+            JobResult(job_id=job.transfer_job.job_id, success=True)
+        )
+        self.manager._process_finished_jobs()
+        assert self._held(TransferFlow.LOAD) == 0
 
     def test_plan_release_skips_an_inflight_promotion(self, manager_setup):
         """A plan release leaves in-flight bytes to the job's landing."""
@@ -1499,7 +1513,13 @@ class TestTieringOffloadingManager:
                 result.keys_to_store, ctx, trigger=StoreTrigger.ON_COMPUTE
             )
             self._simulate_on_schedule_end()
-        self._simulate_on_schedule_end()
+        # The store window paces cascades, so drain the deferred ones too.
+        for _ in range(10):
+            self._simulate_on_schedule_end()
+            if not any(
+                state.deferred_cascades for state in self.manager._req_state.values()
+            ):
+                break
 
         for tier in (self.secondary_tier1, self.secondary_tier2):
             assert all(tier.lookup(key, ctx) is LookupResult.HIT for key in chunks)
