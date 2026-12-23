@@ -783,10 +783,17 @@ class TestTieringOffloadingManager:
             secondary_tiers=[self.secondary_tier1, self.secondary_tier2],
         )
 
-    def _simulate_on_schedule_end(self, new_req_ids: list[str] | None = None):
+    def _simulate_on_schedule_end(
+        self,
+        new_req_ids: list[str] | None = None,
+        scheduled_req_ids: list[str] | None = None,
+    ):
         """Simulate end of scheduler step: lifecycle flush + drain events."""
         ctx = ScheduleEndContext(
-            new_req_ids=new_req_ids or [], preempted_req_ids=(), live_plan_req_ids=()
+            new_req_ids=new_req_ids or [],
+            preempted_req_ids=(),
+            live_plan_req_ids=(),
+            scheduled_req_ids=scheduled_req_ids or (),
         )
         self.manager.on_schedule_end(ctx)
         list(self.manager.take_events())
@@ -1093,9 +1100,10 @@ class TestTieringOffloadingManager:
         self, manager_setup
     ):
         """Releasing a waiting plan must not return bytes another request's
-        in-flight promotion owns."""
-        key = to_keys([1])[0]
-        self.secondary_tier1.chunks[key] = True
+        in-flight promotion owns, and the skip sticks for the episode."""
+        key, extra = to_keys([1])[0], to_keys([2])[0]
+        for k in (key, extra):
+            self.secondary_tier1.chunks[k] = True
         ctx_a = ReqContext(req_id="a")
         ctx_b = ReqContext(req_id="b")
         self._start_request(ctx_a)
@@ -1109,12 +1117,47 @@ class TestTieringOffloadingManager:
         # B waits on the same key without reserving it again.
         assert self.manager.commit_hits([key], ctx_b) is not None
         self.manager._recompute_floor_bytes_per_s = 1.0
-        self.manager._waiting_since["b"] = time.monotonic() - 1e6
+        self.manager._req_state["b"].wait_since = time.monotonic() - 1e6
 
         # The deadline releases B's plan; A's reservation is untouched.
         self.manager.commit_hits([key], ctx_b)
         assert "b" not in self.manager._waiting
+        assert self.manager._req_state["b"].skip_rest
         assert self._held(TransferFlow.LOAD) == held
+        # Sticky for the episode: another key set is refused outright.
+        assert self.manager.commit_hits([key, extra], ctx_b) is None
+
+    def test_plan_release_skips_an_inflight_promotion(self, manager_setup):
+        """A plan release leaves in-flight bytes to the job's landing."""
+        key = to_keys([1])[0]
+        self.secondary_tier1.chunks[key] = True
+        self._start_request()
+        self._commit_promotion([key])
+        self._simulate_on_schedule_end()
+        held = self._held(TransferFlow.LOAD)
+        assert held == self.manager._chunk_size_bytes
+
+        self.manager._release_plan(_CTX.req_id)
+        assert self._held(TransferFlow.LOAD) == held
+
+        self._simulate_on_schedule_end()
+        assert self._held(TransferFlow.LOAD) == 0
+
+    def test_scheduling_resets_the_wait_episode(self, manager_setup):
+        """A scheduled request starts a fresh waiting episode."""
+        key = to_keys([1])[0]
+        self.secondary_tier1.chunks[key] = True
+        ctx = ReqContext(req_id="r")
+        self._start_request(ctx)
+        assert self.manager.commit_hits([key], ctx) is not None
+        state = self.manager._req_state["r"]
+        state.wait_since = 1.0
+        state.skip_rest = True
+
+        self._simulate_on_schedule_end(scheduled_req_ids=["r"])
+
+        assert state.wait_since is None
+        assert not state.skip_rest
 
     def test_recommit_does_not_reserve_an_inflight_promotion_twice(self, manager_setup):
         """A retry while a promotion is queued or in flight reuses the same

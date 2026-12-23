@@ -214,6 +214,8 @@ class ScheduleEndContext(NamedTuple):
     live_plan_req_ids: Collection[str]
     # The demand this step put on the level below, if the connector paces.
     demand: "DemandSample | None" = None
+    # Requests the core scheduled this step: their waiting episode is over.
+    scheduled_req_ids: Collection[str] = ()
 
 
 class LoadStoreSpec:

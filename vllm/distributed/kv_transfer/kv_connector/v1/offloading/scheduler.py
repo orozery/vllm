@@ -2014,6 +2014,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             preempted_req_ids=scheduler_output.preempted_req_ids or (),
             live_plan_req_ids=self._live_plan_req_ids(scheduler_output),
             demand=demand,
+            scheduled_req_ids=scheduler_output.num_scheduled_tokens.keys(),
         )
 
         # Flush jobs for preempted requests.

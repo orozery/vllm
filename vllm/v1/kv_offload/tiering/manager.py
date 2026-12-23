@@ -130,9 +130,11 @@ class RequestState:
     skip_cascade_tiers: set[int] | None = None
     # Cascades the store window deferred, oldest first, in prefix order.
     deferred_cascades: list[tuple[int, list[OffloadKey]]] = field(default_factory=list)
-    # Keys whose wait hit the deadline: the plan recomputes instead of
-    # re-deferring on the same unreadable set.
-    recompute_keys: frozenset[OffloadKey] | None = None
+    # This waiting episode: when it began, and whether its deadline already
+    # sent the request to recompute. Both reset only when the core schedules
+    # the request (or preempts it), never by a re-commit.
+    wait_since: float | None = None
+    skip_rest: bool = False
     pending_cascade_keys: list[OffloadKey] = field(default_factory=list)
     # Committed plan's key -> source map, populated only by commit_hits().
     plan_sources: dict[OffloadKey, CacheHitSource] = field(default_factory=dict)
@@ -583,16 +585,14 @@ class TieringOffloadingManager(OffloadingManager):
         self._promotion_started: dict[str, float] = {}
         # The mechanism's recompute price, independent of the policy.
         self._recompute_floor_bytes_per_s = 0.0
-        self._last_pending_warn = 0.0
         # Completed cascade jobs per tier: (time, bytes, service). The
         # store window is the tier's bandwidth-delay product plus one batch.
         self._store_samples: dict[int, deque[tuple[float, int, float]]] = {}
         # Completed promotion transfers per tier, same shape: the tier's own
         # read throughput and latency.
         self._read_samples: dict[int, deque[tuple[float, int, float]]] = {}
-        # When each waiting request first deferred, and why ("window" or
-        # "capacity"); together they bound its wait.
-        self._waiting_since: dict[str, float] = {}
+        # Why each waiting request deferred ("window", "capacity", "store").
+        # The wait clock itself lives on the request state.
         self._defer_kind: dict[str, str] = {}
         self._last_defer_log = 0.0
         self._last_wake_log = 0.0
@@ -1316,6 +1316,12 @@ class TieringOffloadingManager(OffloadingManager):
         self._unpin(state, [k for k in state.commit_pins if k not in wanted])
         self._drop_unshared_queued_promotions(req_id, keep=wanted)
 
+        if state.skip_rest:
+            # A deadline already sent this request to recompute; it stays
+            # sticky for the rest of the episode.
+            self._release_plan(req_id)
+            return None
+
         # A recorded key can be evicted while the plan waits; check every key.
         to_promote: list[tuple[int, OffloadKey]] = []
         pending: list[tuple[int, OffloadKey]] = []
@@ -1341,13 +1347,6 @@ class TieringOffloadingManager(OffloadingManager):
                 self._release_plan(req_id)
                 return None
 
-        if state.recompute_keys is not None:
-            if set(keys) == state.recompute_keys:
-                # The same unreadable set already waited past its deadline:
-                # load the readable prefix and prefill the rest.
-                self._release_plan(req_id)
-                return None
-            state.recompute_keys = None
         if to_promote:
             keys_by_tier: dict[int, list[OffloadKey]] = {}
             for tier_idx, key in to_promote:
@@ -1363,21 +1362,21 @@ class TieringOffloadingManager(OffloadingManager):
         # for a retry even when there is no promotion to queue.
         if unreadable:
             self._waiting[req_id] = self._rank_of(state)
-            self._waiting_since.setdefault(req_id, time.monotonic())
+            if state.wait_since is None:
+                state.wait_since = time.monotonic()
             if req_id not in self._deferred_rank:
                 # Waiting on a primary store is a deferral kind like any
                 # other; it gets the same deadline.
                 self._defer_kind[req_id] = "store"
             if self._wait_deadline_expired(req_id, len(keys)):
                 # Load the readable prefix and prefill the rest instead of
-                # waiting for a store that may never allocate; the same set
-                # must not re-defer on the next commit.
-                state.recompute_keys = frozenset(unreadable_keys)
+                # waiting for a store that may never allocate; the rest of
+                # the episode recomputes.
+                state.skip_rest = True
                 self._release_plan(req_id)
                 return None
         else:
             self._waiting.pop(req_id, None)
-            self._waiting_since.pop(req_id, None)
         for tier_idx, key in pending:
             state.plan_sources[key] = self.secondary_tiers[tier_idx].cache_hit_source
 
@@ -1436,7 +1435,6 @@ class TieringOffloadingManager(OffloadingManager):
             state.plan_sources.clear()
         # A released plan is no longer waiting for its data.
         self._waiting.pop(req_id, None)
-        self._waiting_since.pop(req_id, None)
         self._deferred_rank.pop(req_id, None)
         self._defer_kind.pop(req_id, None)
         self._promotion_started.pop(req_id, None)
@@ -1469,20 +1467,13 @@ class TieringOffloadingManager(OffloadingManager):
             pending = (
                 queued.get(tier_idx, 0) + in_flight.get(tier_idx, 0)
             ) * self._chunk_size_bytes
-            if pending > held:
-                # TEMP: a release path already returned bytes a job still
-                # owns. Surface it instead of crashing the engine; restore
-                # the assert once the source is fixed.
-                short = pending - held
-                pending = held
-                now = time.monotonic()
-                if now - self._last_pending_warn >= 1.0:
-                    self._last_pending_warn = now
-                    logger.warning(
-                        "promotion reservation short by %d bytes for %s",
-                        short,
-                        req_id,
-                    )
+            assert held >= pending, (
+                f"pending promotions exceed the reservation for {req_id!r} "
+                f"tier={tier_idx} held={held} pending={pending} "
+                f"queued={queued.get(tier_idx, 0)} "
+                f"in_flight={in_flight.get(tier_idx, 0)} "
+                f"chunk_bytes={self._chunk_size_bytes}"
+            )
             self._book.release(req_id, flow_id, held - pending)
 
     def _promotion_allocation(
@@ -1604,6 +1595,7 @@ class TieringOffloadingManager(OffloadingManager):
         if kind is not None and self._wait_loses_to_recompute(
             req_id, candidate, kind, residents
         ):
+            self._req_state[req_id].skip_rest = True
             self._forget_deferral(req_id)
             return Skip()
         if any(other < rank for other in self._deferred_rank.values()):
@@ -1642,7 +1634,7 @@ class TieringOffloadingManager(OffloadingManager):
                 f"chunks={self.primary_tier._num_chunks}"
             )
             return Defer()
-        since = self._waiting_since.get(req_id)
+        since = state.wait_since
         if since is not None:
             self._admit_waits.append(time.monotonic() - since)
         self._forget_deferral(req_id)
@@ -1694,7 +1686,7 @@ class TieringOffloadingManager(OffloadingManager):
         if eta is None:
             # Unpriced (a capacity shortage, or no measurement yet): the
             # floor deadline still bounds the head's wait, whatever the kind.
-            since = self._waiting_since.get(req_id)
+            since = self._req_state[req_id].wait_since
             expired = since is not None and time.monotonic() - since >= budget_s
             if expired:
                 if kind == "capacity":
@@ -1729,7 +1721,7 @@ class TieringOffloadingManager(OffloadingManager):
         return budget_s
 
     def _wait_deadline_expired(self, req_id: str, num_keys: int) -> bool:
-        since = self._waiting_since.get(req_id)
+        since = self._req_state[req_id].wait_since
         if since is None:
             return False
         budget_s = self._wait_budget_s(num_keys * self._chunk_size_bytes)
@@ -1752,7 +1744,6 @@ class TieringOffloadingManager(OffloadingManager):
         self._deferred_rank.pop(req_id, None)
         self._defer_kind.pop(req_id, None)
         self._waiting.pop(req_id, None)
-        self._waiting_since.pop(req_id, None)
 
     def _log_admission(self, detail: str) -> None:
         """Temporary: one deferral diagnosis per second."""
@@ -2555,7 +2546,6 @@ class TieringOffloadingManager(OffloadingManager):
         self._metrics.on_request_finished(state.req_context)
         del self._req_state[req_id]
         self._waiting.pop(req_id, None)
-        self._waiting_since.pop(req_id, None)
         self._deferred_rank.pop(req_id, None)
         self._defer_kind.pop(req_id, None)
         self._promotion_failed_requests.discard(req_id)
@@ -2596,6 +2586,13 @@ class TieringOffloadingManager(OffloadingManager):
         # Catch-all poll: guarantees jobs are processed even on steps where
         # lookup()/prepare_store() were never called (e.g. no requests
         # scheduled but a tier still has_pending_work()).
+        for req_id in (*context.scheduled_req_ids, *context.preempted_req_ids):
+            state = self._req_state.get(req_id)
+            if state is None:
+                continue
+            state.wait_since = None
+            state.skip_rest = False
+            self._slow_warned.discard(req_id)
         self._maybe_process_finished_jobs()
         if context.demand is not None:
             self._recompute_floor_bytes_per_s = (
@@ -2670,8 +2667,9 @@ class TieringOffloadingManager(OffloadingManager):
         if not self._waiting or self._offloading_parent is None:
             return
         now = time.monotonic()
-        for req_id, since in self._waiting_since.items():
-            if req_id in self._slow_warned or now - since < 20.0:
+        for req_id, state in self._req_state.items():
+            since = state.wait_since
+            if since is None or req_id in self._slow_warned or now - since < 20.0:
                 continue
             self._slow_warned.add(req_id)
             logger.info(
@@ -2687,7 +2685,15 @@ class TieringOffloadingManager(OffloadingManager):
                 "wake pass: waiting=%d oldest_age=%.2f admits=%d "
                 "window_skips=%d capacity_skips=%d recompute=%.2fs/GB",
                 len(self._waiting),
-                now - min(self._waiting_since.values(), default=now),
+                now
+                - min(
+                    (
+                        self._req_state[req_id].wait_since
+                        for req_id in self._waiting
+                        if self._req_state[req_id].wait_since is not None
+                    ),
+                    default=now,
+                ),
                 self._admit_count,
                 self._window_skips,
                 self._capacity_skips,
