@@ -822,6 +822,7 @@ class TieringOffloadingManager(OffloadingManager):
             for key in failed_keys:
                 if state.plan_sources.get(key) == source:
                     del state.plan_sources[key]
+            self._ahead_dirty = True
 
     def _service_time(
         self, transfer_job: TieringTransferJob, completed_job: JobResult
@@ -1334,6 +1335,7 @@ class TieringOffloadingManager(OffloadingManager):
         wanted = set(keys)
         for key in [k for k in state.plan_sources if k not in wanted]:
             del state.plan_sources[key]
+        self._ahead_dirty = True
         # A key the re-commit dropped needs no protection or promotion.
         self._unpin(state, [k for k in state.commit_pins if k not in wanted])
         self._drop_unshared_queued_promotions(req_id, keep=wanted)
@@ -1406,6 +1408,7 @@ class TieringOffloadingManager(OffloadingManager):
 
         for key in keys:
             state.plan_sources.setdefault(key, CacheHitSource.HOST)
+        self._ahead_dirty = True
         if not unreadable:
             # A plan that waits for data holds nothing: its readable chunks
             # stay a cache entry, and a retry re-locates what survived.
