@@ -789,11 +789,12 @@ class TestTieringOffloadingManager:
         scheduled_req_ids: list[str] | None = None,
     ):
         """Simulate end of scheduler step: lifecycle flush + drain events."""
+        extra = {"scheduled_req_ids": scheduled_req_ids} if scheduled_req_ids else {}
         ctx = ScheduleEndContext(
             new_req_ids=new_req_ids or [],
             preempted_req_ids=(),
             live_plan_req_ids=(),
-            scheduled_req_ids=scheduled_req_ids or (),
+            **extra,
         )
         self.manager.on_schedule_end(ctx)
         list(self.manager.take_events())
