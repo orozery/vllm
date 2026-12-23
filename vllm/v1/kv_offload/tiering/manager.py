@@ -54,6 +54,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager, key_positions
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+from vllm.v1.kv_offload.s0_timing import count
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
     ClaimResult,
@@ -1645,6 +1646,8 @@ class TieringOffloadingManager(OffloadingManager):
             evicted, or None if store cannot proceed.
 
         """
+        count("ps.calls")
+        count("ps.keys_requested", len(keys))
         # Step 1: Poll for completed async jobs FIRST
         # _process_finished_jobs() handles two kinds of completions here:
         #  - Cascade completions (store to a secondary tier, either a local
@@ -1680,7 +1683,15 @@ class TieringOffloadingManager(OffloadingManager):
         )
 
         if primary_result is None:
+            count("ps.return_none")
             return None
+
+        count("ps.keys_accepted", len(primary_result.keys_to_store))
+        count("ps.keys_retry", len(primary_result.keys_to_retry))
+        if primary_result.keys_to_store:
+            count("ps.alloc_some")
+        else:
+            count("ps.alloc_none")
 
         if primary_result.keys_to_store:
             state.pending_primary_stores += 1

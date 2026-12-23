@@ -35,6 +35,7 @@ from vllm.v1.kv_offload.base import (
     OffloadPolicy,
     StoreTrigger,
 )
+from vllm.v1.kv_offload.s0_timing import count
 
 logger = init_logger(__name__)
 
@@ -174,6 +175,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             if req_status is None:
                 self._forget_drain(req_id)
                 continue
+            count("conn.req_scanned_drain")
             result = self._offer(req_status, scheduler_output, sink, drain=True)
             dropped = self._dropped_chunks.setdefault(req_id, set())
             dropped |= result.dropped
@@ -193,6 +195,10 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             elif sink.transfers_completed or not sink.may_free_room:
                 declines = self._drain_declines.get(req_id, 0) + 1
                 if declines >= _MAX_DRAIN_DECLINES or not sink.may_free_room:
+                    if declines >= _MAX_DRAIN_DECLINES:
+                        count("conn.gate.drain_max_declines")
+                    else:
+                        count("conn.gate.drain_no_room")
                     logger.warning(
                         "Request %s: abandoning its drain after %d declined pass(es)",
                         req_id,
@@ -211,6 +217,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                 continue
             req_status = req_states.get(req_id)
             if req_status is not None:
+                count("conn.req_scanned_live")
                 self._offer(req_status, scheduler_output, sink, drain=False)
 
         # Recurrent groups are not in the chunk drain. The finish callback
@@ -270,9 +277,11 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         group_store_ranges = candidates.group_ranges
 
         if not new_offload_keys:
+            count("conn.offer.no_candidates")
             self._advance_stored_idx(req_status, num_offloadable_tokens)
             return _OfferResult(True, dropped)
 
+        count("conn.offer.attempted")
         store_output = sink.prepare_store(
             new_offload_keys,
             candidates.positions,
@@ -280,6 +289,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             drain=drain,
         )
         if store_output is None:
+            count("conn.offer.none")
             if not drain:
                 # A drain is offered again next step; only a live request's
                 # declined offer is reported.
@@ -288,6 +298,8 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             return _OfferResult(False, dropped)
 
         if store_output.keys_to_retry:
+            count("conn.offer.retry")
+            count("conn.offer.retry_keys", len(store_output.keys_to_retry))
             # Each group's range ends at its first chunk to retry, which is
             # offered again on the next step.
             key_chunks = dict(zip(new_offload_keys, candidates.key_chunks, strict=True))
@@ -310,6 +322,7 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             )
 
         if not store_output.keys_to_store:
+            count("conn.offer.no_allocation")
             for config_group_idx, (_, num_chunks) in enumerate(group_store_ranges):
                 next_idxs[config_group_idx] = max(
                     next_idxs[config_group_idx], num_chunks
@@ -319,6 +332,8 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         for config_group_idx, (_, num_chunks) in enumerate(group_store_ranges):
             next_idxs[config_group_idx] = max(next_idxs[config_group_idx], num_chunks)
 
+        count("conn.offer.stored")
+        count("conn.offer.stored_keys", len(store_output.keys_to_store))
         # Non-sliding-window blocks are watched only once the request finishes.
         add_store_job(
             self._config,

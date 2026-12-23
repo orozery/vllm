@@ -42,6 +42,7 @@ from vllm.v1.kv_offload.cpu.hints import (
 from vllm.v1.kv_offload.cpu.policies.base import CachePolicy, ChunkStatus
 from vllm.v1.kv_offload.cpu.policies.factory import CachePolicyFactory
 from vllm.v1.kv_offload.cpu.retention import HintKeyOutcomes, RetentionLeases
+from vllm.v1.kv_offload.s0_timing import count as s0_count
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 logger = init_logger(__name__)
@@ -465,6 +466,10 @@ class CPUOffloadingManager(OffloadingManager):
         record_stored: bool = False,
     ) -> PrepareStoreOutput | None:
         keys = list(keys)
+        s0_count("cpu.ps.calls")
+        s0_count("cpu.ps.keys", len(keys))
+        s0_count("cpu.free_chunks_sum", self._get_num_free_chunks())
+        s0_count("cpu.evictable_chunks_sum", self._num_evictable_cache_chunks)
         # Expire elapsed leases before eviction and re-insert, even when an idle
         # engine has not run on_schedule_end.
         self._retention.sweep_expired()
@@ -481,12 +486,16 @@ class CPUOffloadingManager(OffloadingManager):
             if chunk is None:
                 keys_to_store.append(key)
             elif chunk.invalidated:
+                s0_count("cpu.keys.invalidated")
                 continue
             elif chunk.is_ready:
                 ready_existing_keys.append(key)
             else:
+                s0_count("cpu.keys.in_flight")
                 state.offered_pending_keys.add(key)
 
+        s0_count("cpu.keys.already_stored", len(ready_existing_keys))
+        s0_count("cpu.keys.new_candidates", len(keys_to_store))
         if self.counts is not None:
             admitted_keys: list[OffloadKey] = []
             for key in keys_to_store:
@@ -496,6 +505,7 @@ class CPUOffloadingManager(OffloadingManager):
                     self.stores_skipped_in_current_batch += 1
             keys_to_store = admitted_keys
             state.counted_keys.update(keys)
+        s0_count("cpu.keys.admitted", len(keys_to_store))
 
         new_store_misses = [
             key for key in keys_to_store if key not in state.store_miss_keys
@@ -518,6 +528,7 @@ class CPUOffloadingManager(OffloadingManager):
         )
 
         if not keys_to_store:
+            s0_count("cpu.ret.no_new_keys")
             return PrepareStoreOutput(
                 keys_to_store=[],
                 store_spec=self._get_load_store_spec([], []),
@@ -565,8 +576,10 @@ class CPUOffloadingManager(OffloadingManager):
                     and order[key] >= cut
                 ]
                 retried_keys = set(keys_to_retry)
+                s0_count("cpu.keys.retry", len(keys_to_retry))
                 keys_to_store = [k for k in keys_to_store if k not in retried_keys]
                 if not keys_to_store:
+                    s0_count("cpu.ret.partial_retry_only")
                     return PrepareStoreOutput(
                         keys_to_store=[],
                         store_spec=self._get_load_store_spec([], []),
@@ -579,14 +592,19 @@ class CPUOffloadingManager(OffloadingManager):
 
         to_evict: list[OffloadKey] = []
         if num_chunks_to_evict > 0:
+            s0_count("cpu.evict.attempted")
+            s0_count("cpu.evict.chunks_requested", num_chunks_to_evict)
             if num_chunks_to_evict > self._num_evictable_cache_chunks:
                 # Eviction will fail.
+                s0_count("cpu.ret.insufficient_evictable")
                 return None
             # There is a still a chance for eviction failure as some of the
             # idle chunks might be in the protected list.
             evicted = self._policy.evict(num_chunks_to_evict, protected)
             if evicted is None:
+                s0_count("cpu.ret.evict_refused")
                 return None
+            s0_count("cpu.evict.done", len(evicted))
 
             # cache-policy removes only idle chunks.
             self._num_evictable_cache_chunks -= len(evicted)
@@ -628,6 +646,7 @@ class CPUOffloadingManager(OffloadingManager):
 
         # build store specs for allocated chunks
         store_spec = self._get_load_store_spec(keys_to_store, chunks)
+        s0_count("cpu.ret.allocated")
 
         return PrepareStoreOutput(
             keys_to_store=keys_to_store,

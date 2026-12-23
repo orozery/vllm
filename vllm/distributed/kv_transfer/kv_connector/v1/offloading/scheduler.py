@@ -80,6 +80,7 @@ from vllm.v1.kv_offload.base import (
     TierFilter,
 )
 from vllm.v1.kv_offload.config import OffloadAccessMode
+from vllm.v1.kv_offload.s0_timing import count as s0_count
 from vllm.v1.kv_offload.s0_timing import wrap_instance
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
@@ -206,6 +207,8 @@ class _StoreJobSink:
         drain: bool = False,
     ) -> PrepareStoreOutput | None:
         manager = self._scheduler.manager
+        s0_count("conn.prepare_store_calls")
+        s0_count("conn.keys_offered", len(keys))
         if drain:
             return manager.prepare_store(
                 keys, positions, req_context, trigger=self._trigger, drain=True
@@ -223,11 +226,13 @@ class _StoreJobSink:
         return self._scheduler._has_pending_work()
 
     def record_allocation_failure(self) -> None:
+        s0_count("conn.alloc_failures_recorded")
         self._scheduler._connector_stats.increase_counter(
             _ConnectorMetricName.ALLOCATION_FAILURE
         )
 
     def record_dropped_chunks(self, num_chunks: int) -> None:
+        s0_count("conn.chunks_dropped", num_chunks)
         self._scheduler._connector_stats.increase_counter(
             _ConnectorMetricName.DROPPED_CHUNKS, num_chunks
         )
@@ -1969,6 +1974,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
     def _build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
+        s0_count("conn.build_meta_calls")
         # Every step reaches here, including the empty steps a held fence
         # keeps the engine taking when no request is left.
         if (

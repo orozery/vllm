@@ -26,6 +26,15 @@ _steps = 0
 
 EMIT_INTERVAL_NS = 10_000_000_000
 
+COUNTERS: dict[str, int] = {}
+
+
+def count(name: str, n: int = 1) -> None:
+    """Add `n` to counter `name`. No-op unless timing is enabled."""
+    if not ENABLED:
+        return
+    COUNTERS[name] = COUNTERS.get(name, 0) + n
+
 
 def _get(name: str) -> dict[str, int]:
     entry = _entries.get(name)
@@ -112,6 +121,7 @@ def _emit(now_ns: int | None = None) -> None:
     payload: dict = dict(_entries)
     payload["t"] = round((now_ns - _first_ns) / 1e9, 3)
     payload["steps"] = _steps
+    payload["counters"] = dict(COUNTERS)
     line = "S0TIMING " + json.dumps(payload, sort_keys=True)
     print(line, file=sys.stderr, flush=True)
 
