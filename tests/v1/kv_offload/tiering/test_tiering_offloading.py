@@ -1028,8 +1028,8 @@ class TestTieringOffloadingManager:
         assert set(self.manager._pending_load_submissions[0]) == {ctx_b.req_id}
 
     def test_promotion_window_pins_landed_data_until_its_load(self, windowed_setup):
-        """Landed data inside the window stays pinned even when the request is
-        not scheduled that step."""
+        """Landed data of an admitted plan stays pinned even when the request
+        is not scheduled that step."""
         ctx = ReqContext(req_id="a")
         keys = to_keys([0, 1])
         for key in keys:
@@ -1116,7 +1116,7 @@ class TestTieringOffloadingManager:
 
         # B waits on the same key without reserving it again.
         assert self.manager.commit_hits([key], ctx_b) is not None
-        self.manager._recompute_floor_bytes_per_s = 1.0
+        self.manager._recompute_floor_bytes_per_s = 1e12
         self.manager._req_state["b"].wait_since = time.monotonic() - 1e6
 
         # The deadline releases B's plan; A's reservation is untouched.

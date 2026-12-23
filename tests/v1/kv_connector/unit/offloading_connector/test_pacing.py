@@ -114,7 +114,7 @@ def test_demand_tracker_reports_each_workload_and_resets(caplog):
 
     assert "over 2 steps" in caplog.text
     assert "50.00% starved by the load window" in caplog.text
-    assert "50.00% starved by the secondary tier" in caplog.text
+    assert "50.00% by the secondary tier" in caplog.text
     assert tracker.steps == 0 and tracker.starved_by_load == 0
     # An empty tracker logs nothing.
     caplog.clear()

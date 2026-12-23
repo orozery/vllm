@@ -21,10 +21,14 @@ def _candidate(num_bytes: int) -> TransferCandidate:
     return TransferCandidate("r", (TransferPart(FlowId(TransferFlow.LOAD), num_bytes),))
 
 
-def test_adaptive_window_uses_the_cap_before_any_measurement():
+def test_adaptive_window_holds_one_candidate_before_any_measurement():
+    """An unmeasured window is one candidate, never the whole tier."""
     policy = AdaptivePacingPolicy(cpu_capacity_bytes=64)
+    assert policy.window_bytes() is None
 
-    assert policy.window_bytes() == 64
+    book = ReservationBook()
+    assert isinstance(policy.admit(_candidate(10), book), Admit)
+    assert policy.window_bytes() == 10
 
 
 def test_adaptive_window_tracks_demand_inside_the_cap():
@@ -41,7 +45,9 @@ def test_adaptive_window_tracks_demand_inside_the_cap():
     assert policy.lead_time_s() >= 1.0
 
 
-def test_adaptive_window_grows_when_demand_is_starved():
+def test_adaptive_window_does_not_shrink_when_demand_is_starved():
+    """Unmet bytes repeat every step a request waits, so they trim the
+    quantile but must not size (and inflate) the window."""
     now = [0.0]
     policy = AdaptivePacingPolicy(clock=lambda: now[0])
     for _ in range(20):
@@ -54,11 +60,13 @@ def test_adaptive_window_grows_when_demand_is_starved():
     starved = policy.window_bytes()
 
     assert quiet is not None and starved is not None
-    assert starved > quiet
+    assert starved >= quiet
 
 
 def test_adaptive_policy_defers_a_busy_flow_past_its_window():
     policy = AdaptivePacingPolicy(cpu_capacity_bytes=64)
+    # Measure a 64-byte window first; an unmeasured one holds one candidate.
+    policy.on_step(StepSample(step_s=0.1, consumed_bytes=64))
     book = ReservationBook()
     book.reserve("held", FlowId(TransferFlow.LOAD), 64)
 
@@ -103,6 +111,7 @@ def test_adaptive_prices_a_wait_from_the_measured_read_rate():
 
 def test_adaptive_cap_excludes_store_bytes_in_flight():
     policy = AdaptivePacingPolicy(cpu_capacity_bytes=64)
+    policy.on_step(StepSample(step_s=0.1, consumed_bytes=64))
     book = ReservationBook()
     book.reserve("other", FlowId(TransferFlow.LOAD), 5)
     book.reserve("writer", FlowId(TransferFlow.STORE), 60)
@@ -148,9 +157,11 @@ def test_adaptive_policy_measures_tier_capacity():
     policy.on_job_finished(
         JobSample(flow, num_bytes=2_000, elapsed_s=1.0, success=True)
     )
+    now[0] = 2.5
     policy.on_job_finished(
         JobSample(flow, num_bytes=1_000, elapsed_s=0.5, success=True)
     )
 
+    # 3000 bytes over the 1.5 s the tier had work in flight.
     assert policy.tier_capacity_bytes_s(0) == 2_000.0
     assert policy.tier_capacity_bytes_s(1) is None
