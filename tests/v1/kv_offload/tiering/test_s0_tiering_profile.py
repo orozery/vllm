@@ -321,8 +321,8 @@ class _PromotionDriver:
             assert manager.primary_tier.prepare_write([key], {}, store_ctx) is not None
             manager.primary_tier.complete_write([key], {}, store_ctx, success=True)
         assert all(
-            manager.primary_tier.lookup(key, store_ctx) is LookupResult.MISS
-            for key in self.keys
+            result is LookupResult.MISS
+            for result in manager.primary_tier.lookup(self.keys, store_ctx)
         )
         manager.on_request_finished(store_ctx)
         self.ctx = make_context(f"{self.tag}-load-{self.round}")
@@ -330,8 +330,7 @@ class _PromotionDriver:
 
     def lookup_all(self) -> None:
         assert self.manager is not None and self.ctx is not None
-        for key in self.keys:
-            self.manager.lookup(key, self.ctx)
+        self.manager.lookup(self.keys, self.ctx)
 
     def commit_all(self) -> None:
         assert self.manager is not None and self.ctx is not None
@@ -351,8 +350,8 @@ class _PromotionDriver:
         self.promote_steps()
         assert self.manager is not None and self.ctx is not None
         assert all(
-            self.manager.primary_tier.lookup(key, self.ctx) is LookupResult.HIT
-            for key in self.keys
+            result is LookupResult.HIT
+            for result in self.manager.primary_tier.lookup(self.keys, self.ctx)
         )
 
     def prepare_load(self) -> None:
@@ -397,8 +396,7 @@ def test_tiered_hit_path(cache_policy: str, num_keys: int, manager_lock) -> None
             cell["ctx"] = ctx
 
         def lookup_all() -> None:
-            for key in keys:
-                manager.lookup(key, cell["ctx"])
+            manager.lookup(keys, cell["ctx"])
 
         def commit_all() -> None:
             manager.commit_hits(keys, positions, cell["ctx"])
@@ -456,7 +454,7 @@ def test_tiered_promotion_path(cache_policy: str, num_keys: int, manager_lock) -
     try:
         driver.build()
         assert driver.manager is not None and driver.ctx is not None
-        results = [driver.manager.lookup(key, driver.ctx) for key in driver.keys]
+        results = driver.manager.lookup(driver.keys, driver.ctx)
         assert all(result is LookupResult.HIT_PENDING for result in results), results
         driver.build()
         assert (
@@ -558,8 +556,7 @@ def test_tiered_request_lifecycle(
             ctx = make_context(f"loaded-{cache_policy}-{num_keys}-{counter[0]}")
             cell["ctx"] = ctx
             manager.on_new_request(ctx)
-            for key in keys:
-                manager.lookup(key, ctx)
+            manager.lookup(keys, ctx)
             manager.commit_hits(keys, positions, ctx)
             manager.prepare_load(keys, positions, ctx)
             manager.complete_load(keys, ctx)
@@ -648,8 +645,7 @@ def test_tiered_profile_buckets(cache_policy: str, manager_lock) -> None:
         def mixed_step(rep: int) -> None:
             ctx = make_context(f"profile-{cache_policy}-{rep}")
             manager.on_new_request(ctx)
-            for key in hit_keys:
-                manager.lookup(key, ctx)
+            manager.lookup(hit_keys, ctx)
             manager.commit_hits(hit_keys, hit_positions, ctx)
             manager.prepare_load(hit_keys, hit_positions, ctx)
             manager.complete_load(hit_keys, ctx)

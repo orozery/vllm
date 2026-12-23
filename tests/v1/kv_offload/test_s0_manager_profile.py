@@ -194,8 +194,7 @@ def test_hit_path(cache_policy: str, num_keys: int) -> None:
         cell["ctx"] = make_context(f"hit-{cache_policy}-{num_keys}-{counter[0]}")
 
     def lookup_all() -> None:
-        for key in keys:
-            manager.lookup(key, cell["ctx"])
+        manager.lookup(keys, cell["ctx"])
 
     def commit_all() -> None:
         manager.commit_hits(keys, positions, cell["ctx"])
@@ -277,8 +276,7 @@ def test_request_lifecycle(cache_policy: str, num_keys: int) -> None:
         ctx = make_context(f"loaded-{cache_policy}-{num_keys}-{counter[0]}")
         cell["ctx"] = ctx
         manager.on_new_request(ctx)
-        for key in keys:
-            manager.lookup(key, ctx)
+        manager.lookup(keys, ctx)
         manager.commit_hits(keys, positions, ctx)
         manager.prepare_load(keys, positions, ctx)
         manager.complete_load(keys, ctx)
@@ -354,8 +352,7 @@ def test_profile_buckets(cache_policy: str) -> None:
 
     def mixed_step(rep: int) -> None:
         ctx = make_context(f"profile-{cache_policy}-{rep}")
-        for key in hit_keys:
-            manager.lookup(key, ctx)
+        manager.lookup(hit_keys, ctx)
         manager.commit_hits(hit_keys, hit_positions, ctx)
         manager.prepare_load(hit_keys, hit_positions, ctx)
         manager.complete_load(hit_keys, ctx)
