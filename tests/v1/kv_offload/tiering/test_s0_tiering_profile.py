@@ -10,6 +10,7 @@ timing. Not intended to be merged.
 """
 
 import cProfile
+import os
 import pstats
 import statistics
 import threading
@@ -36,10 +37,20 @@ from vllm.v1.kv_offload.tiering.manager import (
     TieringOffloadingManager,
 )
 
+SMOKE = os.environ.get("S0_SMOKE") == "1"
 POLICIES = ("lru", "arc")
 TRIGGER = StoreTrigger.ON_COMPUTE
 CHUNK_TOKENS = 256
-CAPACITY = 65536
+CAPACITY = 256 if SMOKE else 65536
+ROUNDS = 1 if SMOKE else 9
+KEY_SIZES = (16,) if SMOKE else (16, 256, 4096)
+STORE_BATCHES = (1,) if SMOKE else (1, 16, 256)
+PROFILE_REPS = 5 if SMOKE else 200
+PROFILE_KEYS = 16 if SMOKE else 256
+PROFILE_STORE_BATCH = 1 if SMOKE else 16
+PROMOTION_REPS = 5 if SMOKE else 50
+PROMOTION_KEYS = 16 if SMOKE else 256
+LIVE_REQUESTS = 16 if SMOKE else 256
 BUCKETS = (
     "policy",
     "cpu_manager",
@@ -127,7 +138,7 @@ def drive_until_idle(manager: TieringOffloadingManager, min_steps: int = 0) -> i
 def bench(
     fn: Callable[[], None],
     setup: Callable[[], None] | None = None,
-    rounds: int = 9,
+    rounds: int = ROUNDS,
 ) -> tuple[float, float]:
     """Return (min, median) of one fn() call in microseconds."""
     samples: list[int] = []
@@ -144,7 +155,7 @@ def bench(
 def bench_steps(
     fn: Callable[[], int],
     setup: Callable[[], None],
-    rounds: int = 9,
+    rounds: int = ROUNDS,
 ) -> tuple[float, float, int]:
     """Return (min, median) microseconds of fn() and the steps it took."""
     samples: list[int] = []
@@ -248,7 +259,7 @@ class _StoreDriver:
 
 
 def bench_store_rounds(
-    driver: _StoreDriver, rounds: int = 9
+    driver: _StoreDriver, rounds: int = ROUNDS
 ) -> tuple[list[int], list[int], list[int], list[int]]:
     """Time prepare/complete separately and the cascade drain after each."""
     prepare: list[int] = []
@@ -356,6 +367,11 @@ class _PromotionDriver:
         assert self.manager is not None and self.ctx is not None
         self.manager.complete_load(self.keys, self.ctx)
 
+    def finish_request(self) -> None:
+        assert self.manager is not None and self.ctx is not None
+        self.manager.on_request_finished(self.ctx)
+        self.ctx = None
+
     def close(self) -> None:
         if self.manager is not None:
             self.manager.shutdown()
@@ -363,7 +379,7 @@ class _PromotionDriver:
 
 
 @pytest.mark.parametrize("cache_policy", POLICIES)
-@pytest.mark.parametrize("num_keys", (16, 256, 4096))
+@pytest.mark.parametrize("num_keys", KEY_SIZES)
 def test_tiered_hit_path(cache_policy: str, num_keys: int, manager_lock) -> None:
     manager = build_manager(cache_policy, 2 * num_keys, manager_lock)
     try:
@@ -411,7 +427,7 @@ def test_tiered_hit_path(cache_policy: str, num_keys: int, manager_lock) -> None
 
 
 @pytest.mark.parametrize("cache_policy", POLICIES)
-@pytest.mark.parametrize("batch", (1, 16, 256))
+@pytest.mark.parametrize("batch", STORE_BATCHES)
 def test_tiered_store_path(cache_policy: str, batch: int, manager_lock) -> None:
     manager = build_manager(cache_policy, CAPACITY, manager_lock)
     try:
@@ -431,7 +447,7 @@ def test_tiered_store_path(cache_policy: str, batch: int, manager_lock) -> None:
 
 
 @pytest.mark.parametrize("cache_policy", POLICIES)
-@pytest.mark.parametrize("num_keys", (16, 256))
+@pytest.mark.parametrize("num_keys", KEY_SIZES)
 def test_tiered_promotion_path(cache_policy: str, num_keys: int, manager_lock) -> None:
     driver = _PromotionDriver(
         cache_policy, num_keys, manager_lock, f"promote-{cache_policy}-{num_keys}"
@@ -473,18 +489,43 @@ def test_tiered_promotion_path(cache_policy: str, num_keys: int, manager_lock) -
 
 
 @pytest.mark.parametrize("cache_policy", POLICIES)
+def test_tiered_promotion_profile(cache_policy: str, manager_lock) -> None:
+    driver = _PromotionDriver(
+        cache_policy, PROMOTION_KEYS, manager_lock, f"promote-profile-{cache_policy}"
+    )
+    profiler = cProfile.Profile()
+    try:
+        for _ in range(PROMOTION_REPS):
+            # The setup that leaves the keys only in the secondary tier.
+            driver.build()
+            profiler.enable()
+            try:
+                driver.lookup_all()
+                driver.commit_all()
+                driver.promote_steps()
+                driver.prepare_load()
+                driver.complete_load()
+                driver.finish_request()
+            finally:
+                profiler.disable()
+        emit_profile(profiler, "tiered_promotion_profile", cache_policy)
+    finally:
+        driver.close()
+
+
+@pytest.mark.parametrize("cache_policy", POLICIES)
 def test_tiered_step_overhead(cache_policy: str, manager_lock) -> None:
     manager = build_manager(cache_policy, 1024, manager_lock)
     try:
-        for index in range(256):
+        for index in range(LIVE_REQUESTS):
             manager.on_new_request(make_context(f"live-{cache_policy}-{index}"))
 
         def one() -> None:
             one_step(manager)
 
         emit_bench(
-            f"tiered_step_overhead policy={cache_policy} live_requests=256 "
-            "on_schedule_end+on_step_end",
+            f"tiered_step_overhead policy={cache_policy} "
+            f"live_requests={LIVE_REQUESTS} on_schedule_end+on_step_end",
             bench(one),
         )
     finally:
@@ -492,7 +533,7 @@ def test_tiered_step_overhead(cache_policy: str, manager_lock) -> None:
 
 
 @pytest.mark.parametrize("cache_policy", POLICIES)
-@pytest.mark.parametrize("num_keys", (16, 256, 4096))
+@pytest.mark.parametrize("num_keys", KEY_SIZES)
 def test_tiered_request_lifecycle(
     cache_policy: str, num_keys: int, manager_lock
 ) -> None:
@@ -550,12 +591,41 @@ def _bucket_for(filename: str) -> str:
     return "builtins_and_other"
 
 
+def emit_profile(profiler: cProfile.Profile, label: str, cache_policy: str) -> None:
+    """Emit the bucket totals and top-20 entries of a profile."""
+    stats = vars(pstats.Stats(profiler))["stats"]
+    bucket_seconds = {name: 0.0 for name in BUCKETS}
+    entries: list[tuple[float, str, int, str, int]] = []
+    total = 0.0
+    for (filename, line, func), entry in stats.items():
+        tottime = entry[2]
+        ncalls = entry[1]
+        bucket_seconds[_bucket_for(filename)] += tottime
+        total += tottime
+        entries.append((tottime, filename, line, func, ncalls))
+
+    for name in BUCKETS:
+        seconds = bucket_seconds[name]
+        percent = 100.0 * seconds / total if total else 0.0
+        emit(
+            f"{label} policy={cache_policy} bucket={name} "
+            f"seconds={seconds:.6f} percent={percent:.2f}"
+        )
+
+    entries.sort(key=lambda item: item[0], reverse=True)
+    for tottime, filename, line, func, ncalls in entries[:20]:
+        emit(
+            f"{label} policy={cache_policy} top "
+            f"{filename}:{line}({func}) tottime={tottime:.6f} ncalls={ncalls}"
+        )
+
+
 @pytest.mark.parametrize("cache_policy", POLICIES)
 def test_tiered_profile_buckets(cache_policy: str, manager_lock) -> None:
-    reps = 200
-    hit_keys = make_keys(256)
-    hit_positions = make_positions(256)
-    store_batch = 16
+    reps = PROFILE_REPS
+    hit_keys = make_keys(PROFILE_KEYS)
+    hit_positions = make_positions(PROFILE_KEYS)
+    store_batch = PROFILE_STORE_BATCH
     manager = build_manager(cache_policy, CAPACITY, manager_lock)
     try:
         populate(manager, make_keys(CAPACITY), make_positions(CAPACITY))
@@ -599,34 +669,12 @@ def test_tiered_profile_buckets(cache_policy: str, manager_lock) -> None:
 
         profiler = cProfile.Profile()
         profiler.enable()
-        for rep in range(reps):
-            mixed_step(rep)
-        profiler.disable()
+        try:
+            for rep in range(reps):
+                mixed_step(rep)
+        finally:
+            profiler.disable()
 
-        stats = vars(pstats.Stats(profiler))["stats"]
-        bucket_seconds = {name: 0.0 for name in BUCKETS}
-        entries: list[tuple[float, str, int, str, int]] = []
-        total = 0.0
-        for (filename, line, func), entry in stats.items():
-            tottime = entry[2]
-            ncalls = entry[1]
-            bucket_seconds[_bucket_for(filename)] += tottime
-            total += tottime
-            entries.append((tottime, filename, line, func, ncalls))
-
-        for name in BUCKETS:
-            seconds = bucket_seconds[name]
-            percent = 100.0 * seconds / total if total else 0.0
-            emit(
-                f"tiered_profile policy={cache_policy} bucket={name} "
-                f"seconds={seconds:.6f} percent={percent:.2f}"
-            )
-
-        entries.sort(key=lambda item: item[0], reverse=True)
-        for tottime, filename, line, func, ncalls in entries[:20]:
-            emit(
-                f"tiered_profile policy={cache_policy} top "
-                f"{filename}:{line}({func}) tottime={tottime:.6f} ncalls={ncalls}"
-            )
+        emit_profile(profiler, "tiered_profile", cache_policy)
     finally:
         manager.shutdown()
