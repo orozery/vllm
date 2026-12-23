@@ -1524,11 +1524,17 @@ class TestTieringOffloadingManager:
             ):
                 break
 
-        for tier in (self.secondary_tier1, self.secondary_tier2):
+        state = self.manager._req_state[ctx.req_id]
+        for tier_idx, tier in enumerate((self.secondary_tier1, self.secondary_tier2)):
             missing = [
                 key for key in chunks if tier.lookup(key, ctx) is not LookupResult.HIT
             ]
-            assert not missing, f"{tier.tier_type} missing {missing}"
+            assert not missing, (
+                f"{tier.tier_type}[{tier_idx}] missing={len(missing)} "
+                f"skip={state.skip_cascade_tiers} "
+                f"deferred={len(state.deferred_cascades)} "
+                f"stored={len(tier.chunks)}"
+            )
 
     @pytest.mark.parametrize("cascade_state", ["read_only", "write_only", "skipped"])
     def test_drain_keeps_prefix_without_readwrite_secondary(
