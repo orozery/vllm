@@ -26,6 +26,7 @@ from tests.v1.kv_offload.conftest import (
 from tests.v1.kv_offload.tiering.test_tiering_offloading import _mock_mmap_region
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import DEFAULT_NONE_HASH_SEED, init_none_hash
+from vllm.v1.kv_offload.admission.base import FlowId, TransferFlow
 from vllm.v1.kv_offload.base import (
     LookupResult,
     OffloadKey,
@@ -156,6 +157,21 @@ def _job_metadata(
         is_promotion=False,
         req_context=_req_context(kv_params, req_id=req_id),
     )
+
+
+def _register_promotion(
+    tiering: TieringOffloadingManager,
+    job: TieringTransferJob,
+    tier_idx: int = 0,
+) -> None:
+    """Register a hand-built promotion job, reserving its bytes the way the
+    admission path does."""
+    tiering._book.reserve(
+        job.req_context.req_id,
+        FlowId(TransferFlow.LOAD, tier_idx),
+        len(job.requested_keys) * tiering._chunk_size_bytes,
+    )
+    tiering._register_job(job, tier_idx)
 
 
 def _make_manager(lock: threading.Lock | None = None) -> P2PSecondaryTierManager:
@@ -769,7 +785,7 @@ class TestPromotionLatency:
             req_context=ctx,
             alloc_fn=primary_alloc_fn,
         )
-        tiering_manager._register_job(job, tier_idx=0)
+        _register_promotion(tiering_manager, job)
 
         reported_results: list[JobResult] = []
         get_finished_jobs = p2p_tier.get_finished_jobs
@@ -853,9 +869,10 @@ def test_pd_partial_promotion_does_not_refetch_tail(manager_lock):
 
     pending = [LookupResult.HIT_PENDING] * len(prompt)
     assert prefix_lookup() == pending
-    # The primary takes two chunks: the whole prompt is refused, and its
-    # prefix commits and issues the single PD fetch.
-    assert tiering.commit_hits(prompt, ctx) is None
+    # The primary takes two chunks: the whole prompt waits, and its prefix
+    # commits and issues the single PD fetch.
+    assert tiering.commit_hits(prompt, ctx) is not None
+    assert sent_fetch_rounds() == []
     assert tiering.commit_hits(prompt[:2], ctx) is not None
     tiering.on_schedule_end(
         ScheduleEndContext(new_req_ids=(), preempted_req_ids=(), live_plan_req_ids=())
@@ -932,7 +949,7 @@ def test_timed_out_load_holds_chunks_until_abort_ack(monkeypatch, manager_lock):
         req_context=ctx,
         alloc_fn=alloc_fn,
     )
-    tiering._register_job(job, tier_idx=0)
+    _register_promotion(tiering, job)
     p2p_tier.submit_load(job)
     free_before = primary._get_num_free_chunks()
 
@@ -3467,7 +3484,7 @@ def test_reset_cache_aborts_load_from_silent_peer(monkeypatch, manager_lock):
         alloc_fn=alloc_fn,
     )
     tiering.on_new_request(ctx)
-    tiering._register_job(job, tier_idx=0)
+    _register_promotion(tiering, job)
     p2p_tier.submit_load(job)
 
     sleeps = [0]

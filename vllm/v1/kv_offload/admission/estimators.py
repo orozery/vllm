@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Sliding estimates over the samples a policy collects.
+
+Windows hold one sample per step or per transfer, so a lead time of a few
+seconds keeps tens to thousands of samples: exact arithmetic on the live
+window is cheaper to get right than a bucketed approximation.
+"""
+
+import math
+from collections import deque
+
+# Hard bound on a window's samples; the oldest leave first.
+_MAX_SAMPLES = 4096
+
+
+class SlidingMax:
+    """Largest sample inside a sliding window, in O(1) amortized."""
+
+    def __init__(self) -> None:
+        self._samples: deque[tuple[float, float]] = deque()
+
+    def add(self, at_s: float, value: float) -> None:
+        while self._samples and self._samples[-1][1] <= value:
+            self._samples.pop()
+        self._samples.append((at_s, value))
+        if len(self._samples) > _MAX_SAMPLES:
+            self._samples.popleft()
+
+    def max(self, now_s: float, window_s: float) -> float | None:
+        cutoff = now_s - window_s
+        while self._samples and self._samples[0][0] < cutoff:
+            self._samples.popleft()
+        return self._samples[0][1] if self._samples else None
+
+    def clear(self) -> None:
+        self._samples.clear()
+
+
+class SlidingQuantile:
+    """High quantile of the samples inside a sliding window."""
+
+    def __init__(self) -> None:
+        self._samples: deque[tuple[float, float]] = deque()
+
+    def add(self, at_s: float, value: float) -> None:
+        self._samples.append((at_s, value))
+        if len(self._samples) > _MAX_SAMPLES:
+            self._samples.popleft()
+
+    def quantile(self, now_s: float, window_s: float, q: float) -> float | None:
+        cutoff = now_s - window_s
+        while self._samples and self._samples[0][0] < cutoff:
+            self._samples.popleft()
+        if not self._samples:
+            return None
+        values = sorted(value for _, value in self._samples)
+        idx = min(len(values) - 1, max(0, math.ceil(q * len(values)) - 1))
+        return values[idx]
+
+    def clear(self) -> None:
+        self._samples.clear()
+
+
+class ConsumptionWindow:
+    """Per-step consumed and unmet bytes, and the demand over a lead time."""
+
+    def __init__(self) -> None:
+        self._samples: deque[tuple[float, int, int]] = deque()
+
+    def add(self, at_s: float, consumed_bytes: int, unmet_bytes: int) -> None:
+        self._samples.append((at_s, consumed_bytes, unmet_bytes))
+        if len(self._samples) > _MAX_SAMPLES:
+            self._samples.popleft()
+
+    def dropped(self, until_s: float) -> None:
+        while self._samples and self._samples[0][0] < until_s:
+            self._samples.popleft()
+
+    def _demand_over(self, lead_s: float) -> list[int]:
+        """Demand of every interval of length `lead_s` ending at a sample."""
+        totals: list[int] = []
+        start = 0
+        window = 0
+        for end in range(len(self._samples)):
+            window += self._samples[end][1] + self._samples[end][2]
+            while self._samples[start][0] < self._samples[end][0] - lead_s:
+                window -= self._samples[start][1] + self._samples[start][2]
+                start += 1
+            totals.append(window)
+        return totals
+
+    def quantile_bytes(self, lead_s: float, q: float) -> int | None:
+        """High quantile of the demand any interval of `lead_s` carried."""
+        totals = self._demand_over(lead_s)
+        if not totals:
+            return None
+        totals.sort()
+        idx = min(len(totals) - 1, max(0, math.ceil(q * len(totals)) - 1))
+        return totals[idx]
+
+    def clear(self) -> None:
+        self._samples.clear()

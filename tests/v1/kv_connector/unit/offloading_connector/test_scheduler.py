@@ -123,6 +123,14 @@ from vllm.v1.kv_cache_interface import (
     MambaAttentionBackendEnum,
 )
 from vllm.v1.kv_hints import KvHintAction, KvHintsEnvelope
+from vllm.v1.kv_offload.admission.base import (
+    Admit,
+    FlowId,
+    Skip,
+    TransferAdmissionPolicy,
+    TransferFlow,
+)
+from vllm.v1.kv_offload.admission.metrics import GPU_ENDPOINT, WINDOW_BYTES
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     LookupResult,
@@ -1423,6 +1431,194 @@ def test_partial_tail_hit_still_stores_the_containing_chunk():
     assert store_job.src_spec.block_ids.tolist() == [32]
 
 
+def test_transfer_reservations_span_job_lifecycle():
+    """A load and a store hold their bytes in the connector's book from job
+    creation until the job completes."""
+    scheduler = _make_partial_tail_scheduler()
+    request = _make_partial_tail_request(scheduler, num_tokens=32)
+    req_status = scheduler._req_status["req"]
+    req_status.num_locally_computed_tokens = 0
+    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
+    _as_mock(scheduler.manager.prepare_store).side_effect = (
+        lambda keys, req_context, trigger, **_: generate_store_output(keys)
+    )
+    chunk_bytes = {
+        group.group_idx: group.chunk_size_bytes
+        for group in scheduler.config.kv_group_configs
+    }
+
+    def held(flow: TransferFlow) -> int:
+        return scheduler._book.total_bytes(FlowId(flow))
+
+    def keys_bytes(keys) -> int:
+        return sum(chunk_bytes[get_offload_group_idx(key)] for key in keys)
+
+    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
+    scheduler.update_state_after_alloc(
+        request,
+        KVCacheBlocks(
+            (
+                [KVCacheBlock(31), KVCacheBlock(32)],
+                [KVCacheBlock(0, is_null=True), KVCacheBlock(41)],
+            )
+        ),
+        num_external_tokens=28,
+    )
+    meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    [load_job_id] = meta.load_jobs
+    load_bytes = keys_bytes(scheduler._job_statuses[load_job_id].keys)
+    assert load_bytes > 0
+    assert held(TransferFlow.LOAD) == load_bytes
+    assert held(TransferFlow.STORE) == 0
+
+    scheduler.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs={load_job_id: 1}
+            )
+        )
+    )
+    assert held(TransferFlow.LOAD) == 0
+
+    # Compute the rest of the hit chunk (tokens 28-31), which the handler
+    # stores.
+    request.num_computed_tokens = 28
+    output = SchedulerOutput.make_empty()
+    _schedule_new_request(output, request, ([31, 32], [0, 41]), 4)
+    meta = scheduler.build_connector_meta(output)
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    [(store_job_id, _)] = meta.store_jobs.items()
+    store_bytes = keys_bytes(scheduler._job_statuses[store_job_id].keys)
+    assert store_bytes > 0
+    assert held(TransferFlow.STORE) == store_bytes
+    assert held(TransferFlow.LOAD) == 0
+
+    scheduler.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs={store_job_id: 1}
+            )
+        )
+    )
+    assert held(TransferFlow.STORE) == 0
+
+
+def test_load_window_defers_a_concurrent_load():
+    """A load that would overflow a busy flow waits; its hit is not committed
+    and nothing is pinned until the window opens."""
+    scheduler = _make_partial_tail_scheduler(
+        change_config=lambda config: config._replace(load_window_bytes=1)
+    )
+    first = _make_partial_tail_request(scheduler, request_id="a")
+    second = _make_partial_tail_request(scheduler, request_id="b")
+    # Distinct hashes: a shared prefix would defer on the first request's
+    # in-flight load instead of on the window.
+    second.block_hashes = [
+        BlockHash(f"b{i}".encode()) for i in range(len(second.block_hashes))
+    ]
+    scheduler.on_new_request(second)
+    lookup = _as_mock(scheduler.manager.lookup)
+    lookup.return_value = LookupResult.HIT
+
+    assert scheduler.get_num_new_matched_tokens(first, 0) == (28, True)
+    scheduler.update_state_after_alloc(
+        first,
+        KVCacheBlocks(
+            (
+                [KVCacheBlock(31), KVCacheBlock(32)],
+                [KVCacheBlock(0, is_null=True), KVCacheBlock(41)],
+            )
+        ),
+        num_external_tokens=28,
+    )
+    stats = scheduler.get_stats()
+    assert stats is not None
+    assert stats.data["data"][WINDOW_BYTES][(GPU_ENDPOINT,)] == 1
+    assert scheduler._book.total_bytes(FlowId(TransferFlow.LOAD)) > 0
+
+    # The first load fills the window, so the second one waits.
+    assert scheduler.get_num_new_matched_tokens(second, 0) == (None, False)
+    assert scheduler._req_status["b"].load_sources == {}
+
+    # A deferred request answers "not yet" without another lookup.
+    calls = lookup.call_count
+    assert scheduler.get_num_new_matched_tokens(second, 0) == (None, False)
+    assert lookup.call_count == calls
+
+    # A refresh lets it walk again.
+    scheduler.refresh_request("b")
+    assert lookup.call_count > calls
+
+
+def test_load_window_admits_a_load_on_an_idle_flow():
+    """Windows pace concurrency, not size: the first load is never held back
+    by the window it exceeds."""
+    scheduler = _make_partial_tail_scheduler(
+        change_config=lambda config: config._replace(load_window_bytes=1)
+    )
+    request = _make_partial_tail_request(scheduler)
+    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
+
+    assert scheduler.get_num_new_matched_tokens(request, 0) == (28, True)
+
+
+class _RefuseStores(TransferAdmissionPolicy):
+    """A policy that drops every store, for the sticky-skip path."""
+
+    def admit(self, candidate, book):
+        for part in candidate.parts:
+            if part.flow_id.flow is TransferFlow.STORE:
+                return Skip()
+        return Admit()
+
+
+def test_store_skip_sticks_for_the_request_prefix():
+    """A refused store is unwound and every later chunk of the prefix is
+    dropped without asking again."""
+    scheduler = _make_partial_tail_scheduler()
+    scheduler._admission_policy = _RefuseStores()
+    request = _make_partial_tail_request(scheduler, num_tokens=32)
+    req_status = scheduler._req_status["req"]
+    req_status.num_locally_computed_tokens = 0
+    _as_mock(scheduler.manager.lookup).return_value = LookupResult.HIT
+    _as_mock(scheduler.manager.prepare_store).side_effect = (
+        lambda keys, req_context, trigger, **_: generate_store_output(keys)
+    )
+    assert scheduler._lookup(req_status, probe=scheduler_module._LookupProbe()) == 28
+    scheduler.update_state_after_alloc(
+        request,
+        KVCacheBlocks(
+            (
+                [KVCacheBlock(31), KVCacheBlock(32)],
+                [KVCacheBlock(0, is_null=True), KVCacheBlock(41)],
+            )
+        ),
+        num_external_tokens=28,
+    )
+    meta = scheduler.build_connector_meta(SchedulerOutput.make_empty())
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    [load_job_id] = meta.load_jobs
+    scheduler.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs={load_job_id: 1}
+            )
+        )
+    )
+
+    request.num_computed_tokens = 28
+    output = SchedulerOutput.make_empty()
+    _schedule_new_request(output, request, ([31, 32], [0, 41]), 4)
+    meta = scheduler.build_connector_meta(output)
+
+    assert isinstance(meta, OffloadingConnectorMetadata)
+    assert meta.store_jobs == {}
+    assert req_status.store_skipped
+    # The primary allocation the store took is given back.
+    _as_mock(scheduler.manager.complete_store).assert_called()
+
+
 def test_partial_tail_lookup_delays_duplicate_inflight_load():
     """A second request must wait for an in-flight partial-tail load."""
     manager = CPUOffloadingManager(num_chunks=8)
@@ -2323,12 +2519,13 @@ def test_refused_commit_loads_the_primary_tier_hit():
 
     assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 28
     calls = commit.call_args_list
-    assert len(calls) >= 3, "expected a refusal, the floor and a bisection probe"
-    refused, floor, final = calls[0], calls[1], calls[-1]
+    # The refusal is followed by the primary-only floor; the promotion set is
+    # never sliced, so there is no bisection probe.
+    assert len(calls) == 2, "expected a refusal and the primary-only floor"
+    refused, floor = calls
     assert refused.args[1].load_tier_filter is TierFilter.ALL
     assert floor.args[1].load_tier_filter == TierFilter(matchers=())
-    assert final.args[0] == floor.args[0]
-    assert set(req_status.load_sources) == set(final.args[0])
+    assert set(req_status.load_sources) == set(floor.args[0])
 
 
 @pytest.mark.cpu_test
@@ -2361,6 +2558,7 @@ def test_committed_set_must_be_readable_before_the_hit_is_reported():
     _as_mock(manager.lookup).assert_not_called()
 
     readable = True
+    scheduler.refresh_request(request.request_id)
     assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 10
 
 
@@ -2396,6 +2594,7 @@ def test_pending_chunk_inside_the_hit_defers_until_stored():
     assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
 
     manager.complete_store(keys[-1:], producer, trigger=trigger)
+    scheduler.refresh_request(request.request_id)
     assert scheduler.get_num_new_matched_tokens(request, 0) == (48, True)
 
 
@@ -2449,11 +2648,13 @@ def test_zero_hit_after_deferred_commit_releases_pins(tmp_path):
 
         assert scheduler.get_num_new_matched_tokens(request, 0) == (None, False)
         assert req_status.load_sources
-        assert not primary.is_evictable(keys[1])
+        # A deferral pins nothing, so the readable chunk stays evictable.
+        assert primary.is_evictable(keys[1])
         scheduler._release_step()
 
         # Failing k0 turns the next lookup into a zero-hit while k2 stays pending.
         manager.complete_store(keys[:1], producer, trigger=trigger, success=False)
+        scheduler.refresh_request(request.request_id)
         assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
         assert req_status.load_sources == {}
         assert req_status.partial_tail_boundary is None
@@ -2493,6 +2694,7 @@ def test_skip_reading_after_deferred_commit_releases_commit():
     request.skip_reading_external_kv = True
     req_status.partial_tail_boundary = 10
     _as_mock(manager.commit_hits).reset_mock()
+    req_status.awaiting_refresh = False
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
     _as_mock(manager.commit_hits).assert_called_once_with(
         (), req_status.make_req_context()
@@ -2517,6 +2719,7 @@ def test_empty_commit_keys_after_deferred_commit_releases_commit():
 
     scheduler._keys_to_commit = lambda rs, num_cached: []  # type: ignore[method-assign]
     _as_mock(manager.commit_hits).reset_mock()
+    req_status.awaiting_refresh = False
     assert scheduler.get_num_new_matched_tokens(request, 0) == (0, False)
     _as_mock(manager.commit_hits).assert_called_once_with(
         (), req_status.make_req_context()
@@ -7707,7 +7910,11 @@ def test_pending_transfer_defers_prefix_lookup():
     group_state = SimpleNamespace(block_ids=[1, 2, 3])
     req_status = cast(
         RequestOffloadState,
-        SimpleNamespace(group_states=[group_state], transfer_jobs={123}),
+        SimpleNamespace(
+            group_states=[group_state],
+            transfer_jobs={123},
+            awaiting_refresh=False,
+        ),
     )
     scheduler._req_status = {request.request_id: req_status}
     scheduler._store_handlers = {}

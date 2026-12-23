@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
         OffloadingConnectorStats,
     )
+    from vllm.v1.kv_offload.admission.base import DemandSample
 
 from vllm.v1.kv_hints import KvHintsEnvelope
 from vllm.v1.kv_offload.config import OffloadAccessMode, OffloadingConfig
@@ -114,6 +115,9 @@ class ReqContext:
     # only: a positional field here would shift `load_tier_filter`.
     session_id: str | None = field(default=None, kw_only=True)
     load_tier_filter: TierFilter = TierFilter.ALL
+    # Scheduler's queue key: (priority, arrival). Orders this request against
+    # other requests on a transfer flow.
+    rank: tuple[int, int] | None = field(default=None, kw_only=True)
     # Scheduler's computed token count, including in-flight work.
     num_computed_tokens: int | None = None
     # Scheduled tokens whose output has not yet been processed.
@@ -208,6 +212,8 @@ class ScheduleEndContext(NamedTuple):
     # and those whose async load was accepted but deferred. A plan whose
     # request is absent releases its commit pins.
     live_plan_req_ids: Collection[str]
+    # The demand this step put on the level below, if the connector paces.
+    demand: "DemandSample | None" = None
 
 
 class LoadStoreSpec:
@@ -865,6 +871,9 @@ class OffloadingSpec(ABC):
     extra_config_keys: ClassVar[frozenset[str]] = frozenset(
         {
             "access_mode",
+            "admission_policy",
+            "cascade_share",
+            "load_window_bytes",
             "offload_prompt_only",
             "self_describing_kv_events",
             "store_trigger",
