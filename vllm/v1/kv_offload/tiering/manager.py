@@ -1414,6 +1414,7 @@ class TieringOffloadingManager(OffloadingManager):
         if not unreadable:
             # A plan that waits for data holds nothing: its readable chunks
             # stay a cache entry, and a retry re-locates what survived.
+            state.admitted = True
             self._pin_readable(state, keys)
         return {key: state.plan_sources[key] for key in keys}
 

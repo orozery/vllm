@@ -1133,12 +1133,15 @@ class TestTieringOffloadingManager:
         # Sticky for the episode: another key set is refused outright.
         assert self.manager.commit_hits([key, extra], ctx_b) is None
 
-        # A's landing releases its own bytes exactly once.
+        # A's landing stays with its plan until the load consumes it, and is
+        # released exactly once.
         job = next(iter(self.manager._jobs.values()))
         self.secondary_tier1.completed_jobs.append(
             JobResult(job_id=job.transfer_job.job_id, success=True)
         )
         self.manager._process_finished_jobs()
+        assert self._held(TransferFlow.LOAD) == held
+        self.manager.prepare_load([key], ctx_a)
         assert self._held(TransferFlow.LOAD) == 0
 
     def test_plan_release_skips_an_inflight_promotion(self, manager_setup):
@@ -1522,7 +1525,10 @@ class TestTieringOffloadingManager:
                 break
 
         for tier in (self.secondary_tier1, self.secondary_tier2):
-            assert all(tier.lookup(key, ctx) is LookupResult.HIT for key in chunks)
+            missing = [
+                key for key in chunks if tier.lookup(key, ctx) is not LookupResult.HIT
+            ]
+            assert not missing, f"{tier.tier_type} missing {missing}"
 
     @pytest.mark.parametrize("cascade_state", ["read_only", "write_only", "skipped"])
     def test_drain_keeps_prefix_without_readwrite_secondary(
@@ -2772,10 +2778,10 @@ class TestTieringOffloadingManager:
         self.manager.on_schedule_end(not_live)
         assert state.commit_pins == {resident}
 
-        # The landing pins the key for the waiting plan; with nothing left
-        # pending, the unscheduled plan gives its pins back.
+        # The plan waits on another request's store, so it holds nothing;
+        # the landing does not change that.
         self.manager.complete_store([in_flight], writer, trigger=trigger)
-        assert state.commit_pins == {resident, in_flight}
+        assert state.commit_pins == set()
         self.manager.on_schedule_end(not_live)
         assert state.commit_pins == set()
 
