@@ -54,6 +54,8 @@ class TransferCandidate:
     refused: frozenset[FlowId] = frozenset()
     # The scheduler's queue key, so a policy can order or age the candidate.
     rank: tuple[int, int] | None = field(default=None, kw_only=True)
+    # Bytes of every candidate ranked before this one on its flows.
+    bytes_ahead: int = field(default=0, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)

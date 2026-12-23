@@ -120,10 +120,8 @@ class SchedulerOffloadConfig(NamedTuple):
     retention_interval: int | None = None
     dcp_world_size: int = 1
     sync_load_budget_bytes: int = 0
-    # Bytes the load flow may hold at once; None leaves loads unbounded.
-    load_window_bytes: int | None = None
-    # The admission policy that decides transfers: "static" or "adaptive".
-    admission_policy: str = "static"
+    # The routing policy that decides transfers: "unpaced" or "cost".
+    admission_policy: str = "unpaced"
     # Asynchronous scheduling plans one step ahead.
     async_scheduling: bool = False
     # KV bytes per token on one worker, summed over the offloaded groups.
@@ -272,19 +270,6 @@ class SchedulerOffloadConfig(NamedTuple):
                         f"tokens_per_chunk ({config.tokens_per_chunk})."
                     )
 
-        # Bytes the load flow may hold at once; None leaves loads unbounded.
-        # Free HBM is the hard cap, so the window never exceeds the KV pool.
-        load_window_bytes = spec.extra_config.get("load_window_bytes")
-        if load_window_bytes is not None:
-            load_window_bytes = int(load_window_bytes)
-            if load_window_bytes <= 0:
-                raise ValueError(
-                    f"load_window_bytes must be positive, got {load_window_bytes}"
-                )
-            load_window_bytes = min(
-                load_window_bytes,
-                kv_cache_config.num_blocks * kv_cache_config.max_stage_bytes_per_block,
-            )
 
         # Per-step KV bytes (per worker) loaded within the step (0 disables).
         sync_load_budget_bytes = int(spec.extra_config.get("sync_load_budget_bytes", 0))
@@ -312,8 +297,7 @@ class SchedulerOffloadConfig(NamedTuple):
             retention_interval=retention_interval,
             dcp_world_size=dcp_world_size,
             sync_load_budget_bytes=sync_load_budget_bytes,
-            load_window_bytes=load_window_bytes,
-            admission_policy=spec.extra_config.get("admission_policy", "static"),
+            admission_policy=spec.extra_config.get("admission_policy", "unpaced"),
             async_scheduling=async_scheduling,
             # Sized for the pipeline stage with the most bytes per token.
             kv_bytes_per_token=max(

@@ -16,7 +16,6 @@ from vllm.v1.kv_offload.admission.book import ReservationBook
 from vllm.v1.kv_offload.admission.metrics import (
     HELD_BYTES,
     PRIMARY_ENDPOINT,
-    WINDOW_BYTES,
 )
 from vllm.v1.kv_offload.base import LookupResult, OffloadKey, ReqContext
 from vllm.v1.kv_offload.tiering.base import (
@@ -247,8 +246,8 @@ class TieringMetricsTracker:
                     labelvalues=label,
                 )
 
-    def record_admission(self, book: ReservationBook, window_bytes: int | None) -> None:
-        """Report the bytes each transfer direction holds, and the window."""
+    def record_admission(self, book: ReservationBook) -> None:
+        """Report the bytes each transfer direction holds."""
         for tier_idx in range(len(self._tier_states)):
             tier = self.tier_label(tier_idx)[0]
             for flow_id, source, destination in (
@@ -260,10 +259,6 @@ class TieringMetricsTracker:
                     book.total_bytes(flow_id),
                     labelvalues=(source, destination),
                 )
-        if window_bytes is not None:
-            self._stats.set_gauge(
-                WINDOW_BYTES, window_bytes, labelvalues=(PRIMARY_ENDPOINT,)
-            )
 
     def add_tier_label(
         self, tier_idx: int, tier_stats: OffloadingConnectorStats

@@ -531,7 +531,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     offloading_parent=offloading_parent,
                     promotion_window_bytes=self.promotion_window_bytes,
                     admission_policy=self.extra_config.get(
-                        "admission_policy", "static"
+                        "admission_policy", "unpaced"
                     ),
                     cascade_share=self.extra_config.get("cascade_share"),
                 )

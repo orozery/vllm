@@ -77,7 +77,6 @@ from vllm.v1.kv_offload.admission.metrics import (
     GPU_ENDPOINT,
     HELD_BYTES,
     PRIMARY_ENDPOINT,
-    WINDOW_BYTES,
 )
 from vllm.v1.kv_offload.base import (
     CompletedTransfer,
@@ -317,9 +316,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # the policy paces loads with the configured window.
         self._book = ReservationBook()
         self._admission_policy: TransferAdmissionPolicy = create_policy(
-            self.config.admission_policy,
-            self.config.load_window_bytes,
-            self.config.async_scheduling,
+            self.config.admission_policy
         )
         self._demand = DemandTracker()
         # Arrival order composes the scheduler rank with priority.
@@ -2345,11 +2342,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
                 HELD_BYTES,
                 self._book.total_bytes(flow_id),
                 labelvalues=(source, destination),
-            )
-        window = self._admission_policy.window_bytes()
-        if window is not None:
-            self._connector_stats.set_gauge(
-                WINDOW_BYTES, window, labelvalues=(GPU_ENDPOINT,)
             )
         stats: OffloadingConnectorStats | None = None
         if not self._connector_stats.is_empty():

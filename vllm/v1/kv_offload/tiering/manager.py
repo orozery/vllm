@@ -451,7 +451,7 @@ class TieringOffloadingManager(OffloadingManager):
         tier_poll_interval_s: float = DEFAULT_TIER_POLL_INTERVAL_S,
         offloading_parent: OffloadingParent | None = None,
         promotion_window_bytes: int | None = None,
-        admission_policy: str = "static",
+        admission_policy: str = "unpaced",
         cascade_share: float | None = None,
     ):
         """Initialize the TieringOffloadingManager.
@@ -1624,34 +1624,37 @@ class TieringOffloadingManager(OffloadingManager):
             ),
             rank=state.req_context.rank,
         )
-        # Price every candidate, whatever its queue position: if waiting for
-        # it costs more than computing it, skip now. The rank rule only
-        # decides who gets window room among those that wait.
-        if self._eta_says_recompute(req_id, candidate, residents):
+        candidate = TransferCandidate(
+            req_id=candidate.req_id,
+            parts=candidate.parts,
+            refused=candidate.refused,
+            rank=candidate.rank,
+            bytes_ahead=self._bytes_ahead(candidate),
+        )
+        # The policy prices every candidate, whatever its queue position. A
+        # skip lasts for the rest of the episode: the readable prefix loads.
+        admission = self._admission_policy.admit(candidate, self._book)
+        if isinstance(admission, Skip):
             state.skip_rest = True
             self._forget_deferral(req_id)
             return Skip()
-        if self._defer_kind.get(req_id) == "capacity" and self._capacity_wait_expired(
-            req_id, residents
-        ):
+        # Every deferral kind is bounded by the floor deadline.
+        if self._wait_deadline_expired(req_id, len(residents)):
             state.skip_rest = True
             self._forget_deferral(req_id)
             return Skip()
         if any(other < rank for other in self._deferred_rank.values()):
             self._deferred_rank[req_id] = rank
-            self._defer_kind[req_id] = "window"
+            self._defer_kind[req_id] = "order"
             state.admitted = False
-            self._log_admission("rank")
+            self._log_admission("order")
             return Defer()
-        if req_id not in self._deferred_rank:
-            admission = self._admission_policy.admit(candidate, self._book)
-            if not isinstance(admission, Admit):
-                if isinstance(admission, Defer):
-                    self._deferred_rank[req_id] = rank
-                    self._defer_kind[req_id] = "window"
-                    state.admitted = False
-                    self._log_admission("window")
-                return admission
+        if isinstance(admission, Defer):
+            self._deferred_rank[req_id] = rank
+            self._defer_kind[req_id] = "order"
+            state.admitted = False
+            self._log_admission("order")
+            return admission
         num_evictable = sum(
             bool(self.primary_tier.is_evictable(key)) for key in residents
         )
@@ -1684,75 +1687,8 @@ class TieringOffloadingManager(OffloadingManager):
         self._admit_count += 1
         return Admit()
 
-    def _eta_says_recompute(
-        self,
-        req_id: str,
-        candidate: TransferCandidate,
-        residents: Collection[OffloadKey],
-    ) -> bool:
-        """Whether waiting for this transfer costs more than recomputing.
 
-        Priced for every candidate, not only the head: bytes ahead are the
-        bytes other requests already hold on the flow, admitted or deferred.
-        """
-        hit_bytes = len(residents) * self._chunk_size_bytes
-        budget_s = self._wait_budget_s(hit_bytes)
-        if budget_s is None:
-            return False
-        eta = self._admission_policy.transfer_seconds(
-            candidate, self._bytes_ahead(candidate)
-        )
-        if eta is None or eta <= budget_s:
-            return False
-        if not self._tier_busy(candidate):
-            # Never idle the tier: admit and let the deadline bound the wait
-            # unless admitted promotions already keep it busy.
-            return False
-        self._window_skips += 1
-        self._log_admission(f"eta skip eta={eta:.2f}s price={budget_s:.2f}s")
-        return True
 
-    def _tier_busy(self, candidate: TransferCandidate) -> bool:
-        """Whether admitted promotions keep the tier at its read rate.
-
-        With no measurement the answer is no: the skip fails closed and the
-        mechanism deadline still bounds the wait.
-        """
-        tier = next(
-            (
-                part.flow_id.tier
-                for part in candidate.parts
-                if part.flow_id.flow is TransferFlow.LOAD
-            ),
-            None,
-        )
-        samples = self._read_samples.get(tier) if tier is not None else None
-        throughput = aggregate_rate(samples) if samples is not None else None
-        latency = median_service(samples) if samples is not None else None
-        if throughput is None or latency is None:
-            return False
-        busy = len(self._inflight_promotion_keys) * self._chunk_size_bytes
-        return busy >= throughput * latency
-
-    def _capacity_wait_expired(
-        self, req_id: str, residents: Collection[OffloadKey]
-    ) -> bool:
-        """A capacity shortage clears only on external events: bound it by
-        elapsed time against the recompute price."""
-        since = self._req_state[req_id].wait_since
-        if since is None:
-            return False
-        budget_s = self._wait_budget_s(len(residents) * self._chunk_size_bytes)
-        if budget_s is None:
-            return False
-        expired = time.monotonic() - since >= budget_s
-        if expired:
-            self._capacity_skips += 1
-            self._log_admission(
-                f"capacity deadline waited={time.monotonic() - since:.2f}s"
-                f" price={budget_s:.2f}s"
-            )
-        return expired
 
     def _wait_budget_s(self, hit_bytes: int) -> float | None:
         """How long a head may wait before recomputing is cheaper.
@@ -2950,9 +2886,7 @@ class TieringOffloadingManager(OffloadingManager):
             stats = None
 
         self._metrics.record_backpressure(self.secondary_tiers)
-        self._metrics.record_admission(
-            self._book, self._admission_policy.window_bytes()
-        )
+        self._metrics.record_admission(self._book)
         self._metrics.record_tier_ready(self.secondary_tiers)
         metrics_stats = self._metrics.take_stats()
         if metrics_stats is not None:
