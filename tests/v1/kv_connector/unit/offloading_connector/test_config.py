@@ -1520,18 +1520,19 @@ def test_builtin_spec_accepts_shared_extra_config(spec_name):
     assert spec.store_triggers == (StoreTrigger.ON_COMPUTE,)
 
 
-def test_cpu_spec_accepts_on_preemption_store_trigger():
+@pytest.mark.parametrize("store_trigger", ["on_preemption", "on_overwrite"])
+def test_cpu_spec_always_stores_output_for_some_triggers(store_trigger):
     spec = _create_connector_spec(
         cpu_bytes_to_use=1 << 20,
-        store_trigger="on_preemption",
+        store_trigger=store_trigger,
     )
-    assert spec.store_triggers == (StoreTrigger.ON_PREEMPTION,)
+    assert spec.store_triggers == (StoreTrigger(store_trigger),)
     assert spec.offload_prompt_only is False
     for prompt_only in (True, False):
-        with pytest.raises(ValueError, match="offload_prompt_only"):
+        with pytest.raises(ValueError, match=f"store_trigger='{store_trigger}'"):
             _create_connector_spec(
                 cpu_bytes_to_use=1 << 20,
-                store_trigger="on_preemption",
+                store_trigger=store_trigger,
                 offload_prompt_only=prompt_only,
             )
 

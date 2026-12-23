@@ -332,11 +332,14 @@ class OffloadingConnectorScheduler(OffloadingParent):
         )
         # Core keeps the latest common-grid decode state only when retention
         # is 0. Snapshot that block in request_finished, before it is freed.
+        # ON_OVERWRITE stores a finished decode chunk only when its block is
+        # reused, so it never snapshots here.
         self._store_finished_decode = (
             vllm_config.cache_config.enable_prefix_caching
             and self.config.retention_interval == 0
             and store_handoffs
             and not self.config.offload_prompt_only
+            and StoreTrigger.ON_OVERWRITE not in self.config.store_triggers
         )
         self._current_batch_load_jobs: dict[int, TransferJob] = {}
         # Requests loading synchronously in the current engine step

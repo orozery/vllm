@@ -5453,6 +5453,27 @@ def _recorded_keys(overwrite_handler: OnOverwriteStoreHandler) -> set:
     }
 
 
+def test_lazy_stores_a_finished_requests_decode_chunk(request_runner):
+    """ON_OVERWRITE stores output KV: a finished request's decode chunk is
+    offered once its block is reused."""
+    runner, offers, _ = _make_lazy_runner(
+        request_runner, async_scheduling=False, num_gpu_blocks=5
+    )
+    # The 8 prompt tokens make 2 chunks, and the 4 computed decode tokens
+    # make a third.
+    runner.new_request(token_ids=list(range(8)))
+    runner._run(decoded_tokens=[1, 2, 3, 4, EOS_TOKEN_ID], complete_transfers=True)
+
+    offers.clear()
+    # Block 0 is the null block, so the 16 prompt tokens need all 4 usable
+    # pool blocks.
+    runner.new_request(token_ids=list(range(100, 116)))
+    runner._run(decoded_tokens=[EOS_TOKEN_ID], complete_transfers=True)
+
+    offered = _offered_keys(offers, StoreTrigger.ON_OVERWRITE)
+    assert len(offered) == 3
+
+
 def _preempt_and_restart(runner) -> None:
     """Preempt the running request, then run it again from token 0.
 

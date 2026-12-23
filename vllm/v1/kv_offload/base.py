@@ -944,22 +944,25 @@ class OffloadingSpec(ABC):
                 f"expected one of {valid}"
             )
         self.store_triggers: tuple[StoreTrigger, ...] = (store_trigger,)
-        if (
-            StoreTrigger.ON_PREEMPTION in self.store_triggers
-            and "offload_prompt_only" in self.extra_config
-        ):
+        # These triggers always store output KV, so prompt-only does not apply.
+        always_stores_output = store_trigger in (
+            StoreTrigger.ON_PREEMPTION,
+            StoreTrigger.ON_OVERWRITE,
+        )
+        if always_stores_output and "offload_prompt_only" in self.extra_config:
             raise ValueError(
-                "offload_prompt_only cannot be set when store_trigger='on_preemption'"
+                "offload_prompt_only cannot be set when "
+                f"store_trigger={store_trigger.value!r}"
             )
 
         # When True, only prompt (prefill) blocks are offloaded; decode-phase
         # blocks (KV generated after the prompt) are skipped. Useful when prior
         # turns' generated tokens are dropped before the next turn (e.g.
-        # reasoning models that strip thinking). Does not apply to
-        # on_preemption, which always spills both prompt and decode KV.
+        # reasoning models that strip thinking). Does not apply to the triggers
+        # that always store output.
         self.offload_prompt_only: bool = (
             False
-            if StoreTrigger.ON_PREEMPTION in self.store_triggers
+            if always_stores_output
             else bool(self.extra_config.get("offload_prompt_only", True))
         )
 

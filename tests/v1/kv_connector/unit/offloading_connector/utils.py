@@ -371,7 +371,8 @@ class RequestRunner:
             extra_config["block_size"] = block_size * blocks_per_chunk
         if extra_config_overrides:
             if (
-                extra_config_overrides.get("store_trigger") == "on_preemption"
+                extra_config_overrides.get("store_trigger")
+                in ("on_preemption", "on_overwrite")
                 and "offload_prompt_only" not in extra_config_overrides
             ):
                 extra_config.pop("offload_prompt_only", None)
