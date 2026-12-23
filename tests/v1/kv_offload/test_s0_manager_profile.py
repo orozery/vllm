@@ -8,6 +8,7 @@ asserts no timing. Not intended to be merged.
 """
 
 import cProfile
+import os
 import pstats
 import statistics
 import time
@@ -26,9 +27,19 @@ from vllm.v1.kv_offload.base import (
 )
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 
+SMOKE = os.environ.get("S0_SMOKE") == "1"
 POLICIES = ("lru", "arc")
 TRIGGER = StoreTrigger.ON_COMPUTE
 CHUNK_TOKENS = 256
+ROUNDS = 1 if SMOKE else 9
+KEY_SIZES = (16,) if SMOKE else (16, 256, 4096)
+STORE_BATCHES = (1,) if SMOKE else (1, 16, 256)
+CAPACITY = 256 if SMOKE else 65536
+PROFILE_REPS = 5 if SMOKE else 200
+PROFILE_KEYS = 16 if SMOKE else 256
+PROFILE_STORE_BATCH = 1 if SMOKE else 16
+LIVE_REQUESTS = 16 if SMOKE else 256
+INDEX_CHUNKS = 10_000 if SMOKE else 1_000_000
 BUCKETS = (
     "policy",
     "manager",
@@ -61,7 +72,7 @@ def make_context(req_id: str) -> ReqContext:
 def bench(
     fn: Callable[[], None],
     setup: Callable[[], None] | None = None,
-    rounds: int = 9,
+    rounds: int = ROUNDS,
 ) -> tuple[float, float]:
     """Return (min, median) of one fn() call in microseconds."""
     samples: list[int] = []
@@ -75,10 +86,14 @@ def bench(
     return min(samples) / 1000.0, statistics.median(samples) / 1000.0
 
 
-def emit_bench(label: str, result: tuple[float, float], nkeys: int = 1) -> None:
+def emit_bench(
+    label: str, result: tuple[float, float], nkeys: int | None = None
+) -> None:
     low, median = result
-    per_key = median * 1000.0 / nkeys
-    emit(f"{label}: min={low:.2f}us median={median:.2f}us ns/key={per_key:.1f}")
+    line = f"{label}: min={low:.2f}us median={median:.2f}us"
+    if nkeys is not None:
+        line += f" ns/key={median * 1000.0 / nkeys:.1f}"
+    emit(line)
 
 
 def populate(
@@ -164,7 +179,7 @@ class _StoreDriver:
 
 
 @pytest.mark.parametrize("cache_policy", POLICIES)
-@pytest.mark.parametrize("num_keys", (16, 256, 4096))
+@pytest.mark.parametrize("num_keys", KEY_SIZES)
 def test_hit_path(cache_policy: str, num_keys: int) -> None:
     manager = CPUOffloadingManager(num_chunks=2 * num_keys, cache_policy=cache_policy)
     keys = make_keys(num_keys)
@@ -205,34 +220,42 @@ def test_hit_path(cache_policy: str, num_keys: int) -> None:
 
 
 @pytest.mark.parametrize("cache_policy", POLICIES)
-@pytest.mark.parametrize("batch", (1, 16, 256))
+@pytest.mark.parametrize("batch", STORE_BATCHES)
 def test_store_path(cache_policy: str, batch: int) -> None:
-    capacity = 65536
+    capacity = CAPACITY
     manager = CPUOffloadingManager(num_chunks=capacity, cache_policy=cache_policy)
     populate(manager, make_keys(capacity), make_positions(capacity))
 
     full = _StoreDriver(manager, batch, f"store-{cache_policy}-{batch}", capacity)
     prefix = f"store_path policy={cache_policy} K={batch} cache_full"
 
-    emit_bench(f"{prefix} prepare_store", bench(full.prepare_store, full.setup_fresh))
+    emit_bench(
+        f"{prefix} prepare_store", bench(full.prepare_store, full.setup_fresh), batch
+    )
     full.flush()
     emit_bench(
-        f"{prefix} complete_store", bench(full.complete_store, full.setup_prepared)
+        f"{prefix} complete_store",
+        bench(full.complete_store, full.setup_prepared),
+        batch,
     )
 
     empty_manager = CPUOffloadingManager(num_chunks=capacity, cache_policy=cache_policy)
     empty = _StoreDriver(empty_manager, batch, f"empty-{cache_policy}-{batch}")
     prefix = f"store_path policy={cache_policy} K={batch} cache_empty"
 
-    emit_bench(f"{prefix} prepare_store", bench(empty.prepare_store, empty.setup_fresh))
+    emit_bench(
+        f"{prefix} prepare_store", bench(empty.prepare_store, empty.setup_fresh), batch
+    )
     empty.flush()
     emit_bench(
-        f"{prefix} complete_store", bench(empty.complete_store, empty.setup_prepared)
+        f"{prefix} complete_store",
+        bench(empty.complete_store, empty.setup_prepared),
+        batch,
     )
 
 
 @pytest.mark.parametrize("cache_policy", POLICIES)
-@pytest.mark.parametrize("num_keys", (16, 256, 4096))
+@pytest.mark.parametrize("num_keys", KEY_SIZES)
 def test_request_lifecycle(cache_policy: str, num_keys: int) -> None:
     manager = CPUOffloadingManager(num_chunks=2 * num_keys, cache_policy=cache_policy)
     keys = make_keys(num_keys)
@@ -268,13 +291,14 @@ def test_request_lifecycle(cache_policy: str, num_keys: int) -> None:
     emit_bench(
         f"{prefix} on_request_finished",
         bench(finish_request, setup_loaded),
+        num_keys,
     )
 
 
 @pytest.mark.parametrize("cache_policy", POLICIES)
 def test_step_overhead(cache_policy: str) -> None:
     manager = CPUOffloadingManager(num_chunks=1024, cache_policy=cache_policy)
-    for index in range(256):
+    for index in range(LIVE_REQUESTS):
         manager.on_new_request(make_context(f"live-{cache_policy}-{index}"))
 
     def one_step() -> None:
@@ -282,7 +306,7 @@ def test_step_overhead(cache_policy: str) -> None:
         manager.on_step_end(STEP_EMPTY)
 
     emit_bench(
-        f"step_overhead policy={cache_policy} live_requests=256 "
+        f"step_overhead policy={cache_policy} live_requests={LIVE_REQUESTS} "
         "on_schedule_end+on_step_end",
         bench(one_step),
     )
@@ -305,11 +329,11 @@ def _bucket_for(filename: str) -> str:
 
 @pytest.mark.parametrize("cache_policy", POLICIES)
 def test_profile_buckets(cache_policy: str) -> None:
-    capacity = 65536
-    hit_keys = make_keys(256)
-    hit_positions = make_positions(256)
-    store_reps = 200
-    store_batch = 16
+    capacity = CAPACITY
+    hit_keys = make_keys(PROFILE_KEYS)
+    hit_positions = make_positions(PROFILE_KEYS)
+    store_reps = PROFILE_REPS
+    store_batch = PROFILE_STORE_BATCH
     manager = CPUOffloadingManager(num_chunks=capacity, cache_policy=cache_policy)
     populate(manager, make_keys(capacity), make_positions(capacity))
 
@@ -350,9 +374,11 @@ def test_profile_buckets(cache_policy: str) -> None:
 
     profiler = cProfile.Profile()
     profiler.enable()
-    for rep in range(store_reps):
-        mixed_step(rep)
-    profiler.disable()
+    try:
+        for rep in range(store_reps):
+            mixed_step(rep)
+    finally:
+        profiler.disable()
 
     stats = pstats.Stats(profiler).stats
     bucket_seconds = {name: 0.0 for name in BUCKETS}
@@ -383,7 +409,7 @@ def test_profile_buckets(cache_policy: str) -> None:
 
 @pytest.mark.parametrize("cache_policy", POLICIES)
 def test_index_memory(cache_policy: str) -> None:
-    num_chunks = 1_000_000
+    num_chunks = INDEX_CHUNKS
     keys = make_keys(num_chunks)
     positions = make_positions(num_chunks)
 
