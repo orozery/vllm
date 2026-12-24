@@ -117,6 +117,10 @@ class CPUOffloadingManager(OffloadingManager):
         self._num_evictable_cache_chunks: int = 0
         # Track chunks with an in-flight store (ref_cnt -1, not yet completed).
         self._num_write_pending_chunks: int = 0
+        # A prepare_store declined keys and no retry_stores was reported since.
+        self._store_declined: bool = False
+        # A chunk became free or evictable since the last decline.
+        self._room_freed: bool = False
         # Chunks a fatal store may still write to. They are out of the pool and
         # never reused; a cache reset must not recycle their ids.
         self._quarantined_chunk_ids: set[int] = set()
@@ -165,6 +169,7 @@ class CPUOffloadingManager(OffloadingManager):
     def _free_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         self._retention.on_chunk_evicted(key)
         self._free_list.append(chunk.chunk_id)
+        self._room_freed = True
 
     def _remove_chunk(self, key: OffloadKey, chunk: ChunkStatus) -> None:
         if chunk.is_ready:
@@ -321,6 +326,17 @@ class CPUOffloadingManager(OffloadingManager):
         """Chunks allocatable now: free plus idle (evictable) cached chunks."""
         return self._get_num_free_chunks() + self._num_evictable_cache_chunks
 
+    def take_retry_stores(self) -> bool:
+        """Whether a declined store may now fit; reported once per decline."""
+        retry = (
+            self._store_declined
+            and self._room_freed
+            and self.get_num_available_chunks() > 0
+        )
+        if retry:
+            self._store_declined = False
+        return retry
+
     def is_evictable(self, key: OffloadKey) -> bool | None:
         chunk = self._policy.get(key)
         if chunk is None:
@@ -432,6 +448,7 @@ class CPUOffloadingManager(OffloadingManager):
                 removed_keys.append(key)
             else:
                 self._num_evictable_cache_chunks += 1  # ref_cnt 1 -> 0
+                self._room_freed = True
                 self._policy.mark_evictable(key)
         self._add_removed_event(removed_keys)
 
@@ -567,6 +584,8 @@ class CPUOffloadingManager(OffloadingManager):
                 retried_keys = set(keys_to_retry)
                 keys_to_store = [k for k in keys_to_store if k not in retried_keys]
                 if not keys_to_store:
+                    self._store_declined = True
+                    self._room_freed = False
                     return PrepareStoreOutput(
                         keys_to_store=[],
                         store_spec=self._get_load_store_spec([], []),
@@ -628,6 +647,9 @@ class CPUOffloadingManager(OffloadingManager):
 
         # build store specs for allocated chunks
         store_spec = self._get_load_store_spec(keys_to_store, chunks)
+        if keys_to_retry:
+            self._store_declined = True
+            self._room_freed = False
 
         return PrepareStoreOutput(
             keys_to_store=keys_to_store,
@@ -674,6 +696,7 @@ class CPUOffloadingManager(OffloadingManager):
                 chunk.ref_cnt = 0
                 chunk.ready_time = chunk.last_demand_time = now
                 self._num_evictable_cache_chunks += 1
+                self._room_freed = True
                 self._policy.mark_evictable(key)
                 if self.events is not None:
                     stored_keys.append(key)
@@ -782,6 +805,8 @@ class CPUOffloadingManager(OffloadingManager):
         self._retention.reset_cache()
         self._num_evictable_cache_chunks = 0
         self._num_write_pending_chunks = 0
+        self._store_declined = False
+        self._room_freed = False
 
         # Quarantined chunks stay allocated: a failed write may still touch them.
         self._free_list = [
@@ -831,7 +856,11 @@ class CPUOffloadingManager(OffloadingManager):
                     trigger=transfer.trigger,
                     success=transfer.success,
                 )
-        return StepResult(events=list(self.take_events()), stats=self.get_stats())
+        return StepResult(
+            events=list(self.take_events()),
+            stats=self.get_stats(),
+            retry_stores=self.take_retry_stores(),
+        )
 
     def take_events(self) -> Iterable[OffloadingEvent]:
         if self.events is None:

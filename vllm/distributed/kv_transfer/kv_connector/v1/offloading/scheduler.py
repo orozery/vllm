@@ -156,6 +156,8 @@ class _ManagerResults:
     # The latest of StepResult.pending and on_schedule_end()'s answer. True
     # until the first one, so the engine steps once to ask the manager.
     pending: bool = True
+    # A StepResult reported retry_stores since the store handlers last ran.
+    retry_stores: bool = False
     events: list[OffloadingEvent] = field(default_factory=list)
     stats: OffloadingConnectorStats | None = None
     # Whether the cached events / stats need a new StepResult: before the first
@@ -166,6 +168,7 @@ class _ManagerResults:
 
     def add(self, result: StepResult) -> None:
         self.pending = result.pending
+        self.retry_stores |= result.retry_stores
         self.events.extend(result.events)
         if result.stats is not None:
             if self.stats is None:
@@ -214,8 +217,8 @@ class _StoreJobSink:
         )
 
     @property
-    def transfers_completed(self) -> bool:
-        return self._scheduler._retry_drains
+    def retry_stores(self) -> bool:
+        return self._scheduler._manager_results.retry_stores
 
     @property
     def may_free_room(self) -> bool:
@@ -372,9 +375,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self._reset_fence_since = 0.0
         self._reset_store_fatal = False
         self._job_statuses: dict[int, TransferJobStatus] = {}
-        # Whether a transfer completed while a drain was pending, so one more
-        # idle step may advance it.
-        self._retry_drains = False
         # The finished requests a handler still offers each step, refreshed
         # after every store pass. Zeroing reads the previous step's set, since
         # it runs before the pass that refreshes it.
@@ -408,11 +408,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
             handler_cls.trigger: handler_cls(self.config, self._events_tracker)
             for handler_cls in handler_classes
         }
-
-    # Read by has_pending_push_work() and the store sinks. Declared on the
-    # class so an instance built without __init__ still reads False rather
-    # than raising.
-    _retry_drains = False
 
     # Holds the manager lock for the current schedule(), or None between steps.
     # Read and written only by the scheduler thread, so it needs no
@@ -2018,6 +2013,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         store_jobs: dict[int, TransferJob] = {}
         if self._offloading_enabled and self.access_mode.can_write:
+            if self._manager_results.events_stale and any(
+                handler.has_parked_stores for handler in self._store_handlers.values()
+            ):
+                self._poll_manager_results()
             # Chunks skipped while offloading was off are still offered:
             # stored indices have not moved. A manager that cannot write is
             # offered no chunks, so it issues no store, and no GPU block is
@@ -2033,9 +2032,8 @@ class OffloadingConnectorScheduler(OffloadingParent):
             for handler in self._store_handlers.values()
             for req_id in handler.draining_req_ids()
         }
-        # An in-flight drain job keeps the engine stepping by itself. A
-        # completion wakes a drain below, since it can free tier room.
-        self._retry_drains = False
+        # The handlers just read it; the next StepResult reports again.
+        self._manager_results.retry_stores = False
         meta = OffloadingConnectorMetadata(
             load_jobs=self._current_batch_load_jobs,
             store_jobs=store_jobs,
@@ -2091,10 +2089,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
         A cache reset fence also keeps it stepping: the flush must reach the
         workers and their reports come back before on_reset_flushed().
 
-        A drain keeps it stepping when a transfer completed while it was
-        pending, since a completion can free room for it.
+        A reported store retry keeps it stepping, since the manager declined
+        a store that may now fit.
         """
-        return self._retry_drains or self._has_pending_work()
+        return self._manager_results.retry_stores or self._has_pending_work()
 
     def _has_pending_work(self) -> bool:
         return (
@@ -2253,9 +2251,6 @@ class OffloadingConnectorScheduler(OffloadingParent):
             if req_status.finished_signaled and not req_status.transfer_jobs:
                 done_req_ids.append(job_status.req_id)
 
-        if transfers and self._draining_req_ids:
-            # A completion can free tier room for a drain a pass declined.
-            self._retry_drains = True
         self._manager_results.add(
             self.manager.on_step_end(StepEndContext(transfers=transfers))
         )
@@ -2265,7 +2260,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
     def _poll_manager_results(self) -> None:
         """Get a StepResult when the cached view is stale (e.g. the step
         reported no transfers, or its result was already consumed)."""
-        with self._manager_locked():
+        locked = (
+            nullcontext() if self._step_region is not None else self._manager_locked()
+        )
+        with locked:
             self._manager_results.add(self.manager.on_step_end(StepEndContext()))
 
     def get_stats(self) -> OffloadingConnectorStats | None:
@@ -2466,7 +2464,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             self.manager.on_reset_flushed()
         self._job_statuses.clear()
         self._block_id_to_pending_jobs.clear()
-        self._retry_drains = False
+        self._manager_results.retry_stores = False
         self._draining_req_ids.clear()
         for handler in self._store_handlers.values():
             handler.reset()

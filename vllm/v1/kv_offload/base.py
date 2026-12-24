@@ -230,10 +230,11 @@ class PrepareStoreOutput:
     keys_to_store: list[OffloadKey]
     store_spec: LoadStoreSpec
     evicted_keys: list[OffloadKey]
-    # Offered keys to offer again because the manager had no room. Within a
-    # group (get_offload_group_idx), they are the offered keys from the first
-    # one that did not fit on, by token position, including keys that are
-    # already stored. Disjoint from keys_to_store.
+    # Offered keys the manager declined for now. The caller offers them again
+    # once a StepResult reports retry_stores. Within a group
+    # (get_offload_group_idx), they are the offered keys from the first one
+    # declined on, by token position, including keys that are already stored.
+    # Disjoint from keys_to_store.
     keys_to_retry: list[OffloadKey] = field(default_factory=list)
 
 
@@ -285,8 +286,13 @@ class StepResult:
 
     # Whether the engine must keep stepping with no requests scheduled.
     # Must stay True while any job the manager runs can still emit stored
-    # events: once False, the connector drops the contexts of removed requests.
+    # events or lead to retry_stores: once False, the connector drops the
+    # contexts of removed requests and the stores it was told to retry.
     pending: bool = False
+    # Whether keys reported in keys_to_retry since the previous StepResult
+    # with this set may now be stored. May be set spuriously; must be set
+    # when a declined store could succeed.
+    retry_stores: bool = False
     # Events collected since the previous StepResult, in emission order.
     events: list[OffloadingEvent] = field(default_factory=list)
     # Metrics collected since the previous StepResult, or None if disabled.

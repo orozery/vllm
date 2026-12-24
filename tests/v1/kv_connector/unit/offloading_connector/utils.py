@@ -244,7 +244,7 @@ def record_transfers(manager: MagicMock, context: StepEndContext) -> StepResult:
                 trigger=transfer.trigger,
                 success=transfer.success,
             )
-    return StepResult()
+    return StepResult(retry_stores=bool(context.transfers))
 
 
 class MockOffloadingSpec(OffloadingSpec):
@@ -664,7 +664,7 @@ class RequestRunner:
             if (
                 not self.scheduler.requests
                 and not self.connector_scheduler._job_statuses
-                and not self.connector_scheduler._retry_drains
+                and not self.connector_scheduler._manager_results.retry_stores
                 and not self.scheduler.finished_req_ids
             ):
                 break
@@ -757,7 +757,7 @@ class RequestRunner:
                     not complete_transfers
                     or not (
                         self.connector_scheduler._job_statuses
-                        or self.connector_scheduler._retry_drains
+                        or self.connector_scheduler._manager_results.retry_stores
                     )
                 ):
                     break

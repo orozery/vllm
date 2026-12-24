@@ -84,9 +84,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers impo
     OnComputeStoreHandler,
     OnHandoffStoreHandler,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.store_triggers.on_compute import (  # noqa: E501
-    _MAX_DRAIN_DECLINES,
-)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
     OffloadingConnector,
 )
@@ -3615,6 +3612,11 @@ def test_store_beyond_manager_capacity_continues_on_later_steps(
         chain([2, 0], repeat(2))
     )
 
+    def on_step_end(context):
+        record_transfers(runner.manager, context)
+        return StepResult(retry_stores=True)
+
+    runner.manager.on_step_end.side_effect = on_step_end
     runner.run(
         decoded_tokens=[0, 0, 0, EOS_TOKEN_ID],
         expected_stored=(0, 1, 2, 3, 4, 5),
@@ -3622,6 +3624,39 @@ def test_store_beyond_manager_capacity_continues_on_later_steps(
 
     reduced = _reduce_kv_connector_stats(runner)
     assert not reduced.get(_ConnectorMetricName.ALLOCATION_FAILURE)
+
+
+def test_live_request_retries_declined_store_only_on_manager_signal():
+    """A declined offer is not repeated until the manager reports
+    retry_stores."""
+    scheduler = _make_dense_drain_scheduler()
+    request = _make_partial_tail_request(scheduler, request_id="req", num_tokens=8)
+    request.num_computed_tokens = 0
+    scheduler._req_status["req"].group_states[0].block_ids[:] = [11, 12]
+    prepare_store = _as_mock(scheduler.manager.prepare_store)
+    prepare_store.side_effect = _consume_at_most([0, 2])
+    on_step_end = _as_mock(scheduler.manager.on_step_end)
+    on_step_end.side_effect = None
+    on_step_end.return_value = StepResult(pending=True)
+
+    def step():
+        output = SchedulerOutput.make_empty()
+        output.num_scheduled_tokens = {"req": 8}
+        meta = scheduler.build_connector_meta(output)
+        assert isinstance(meta, OffloadingConnectorMetadata)
+        return meta
+
+    first = step()
+    assert not first.store_jobs
+    scheduler.update_connector_output(KVConnectorOutput())
+    second = step()
+    assert not second.store_jobs
+    assert prepare_store.call_count == 1
+
+    on_step_end.return_value = StepResult(pending=True, retry_stores=True)
+    third = step()
+    assert len(third.store_jobs) == 1
+    assert prepare_store.call_count == 2
 
 
 @pytest.mark.parametrize("async_scheduling", [True, False])
@@ -3791,10 +3826,40 @@ def test_drain_drops_a_chunk_whose_middle_block_was_reused():
     assert not reduced.get(_ConnectorMetricName.ALLOCATION_FAILURE)
 
 
-def _declining_drains(scheduler, num_steps: int, drain_capacity=lambda: 0):
+def test_finished_request_retries_declined_drain_only_on_manager_signal():
+    """A declined drain is not offered again until the manager reports
+    retry_stores."""
+    scheduler = _make_dense_drain_scheduler()
+    _finish_drain_request(scheduler, num_chunks=2)
+    prepare_store = _as_mock(scheduler.manager.prepare_store)
+    prepare_store.side_effect = _consume_at_most([0, 2])
+    on_step_end = _as_mock(scheduler.manager.on_step_end)
+    on_step_end.side_effect = None
+    on_step_end.return_value = StepResult(pending=True)
+
+    finish = SchedulerOutput.make_empty()
+    finish.finished_req_ids = {"req"}
+    assert _drain_step(scheduler, finish) == ([], [])
+    assert "req" in _on_compute(scheduler).draining_req_ids()
+    assert prepare_store.call_count == 1
+
+    assert _drain_step(scheduler, SchedulerOutput.make_empty()) == ([], [])
+    assert prepare_store.call_count == 1
+
+    on_step_end.return_value = StepResult(pending=True, retry_stores=True)
+    scheduler.update_connector_output(KVConnectorOutput())
+    assert _drain_step(scheduler, SchedulerOutput.make_empty()) == (
+        [StoreTrigger.ON_COMPUTE],
+        [[11, 12]],
+    )
+    assert prepare_store.call_count == 2
+    assert "req" not in scheduler._req_status
+    _as_mock(scheduler.manager.on_request_finished).assert_called_once()
+
+
+def _pending_drain_steps(scheduler, num_steps: int = 4):
     """Add a running request that stores one chunk per step, from block 100,
-    so a transfer completes before every drain pass but the first. A drain
-    offer stores at most `drain_capacity()` of its keys.
+    so the manager has pending work while a drain is declined.
 
     Returns a step function: it runs one step, finishing `finished` on it, and
     returns the step's store jobs."""
@@ -3806,38 +3871,41 @@ def _declining_drains(scheduler, num_steps: int, drain_capacity=lambda: 0):
     )
 
     def prepare_store(keys, positions, req_context, trigger, **_):
-        capacity = len(keys) if req_context.req_id == "other" else drain_capacity()
+        capacity = len(keys) if req_context.req_id == "other" else 0
         output = generate_store_output(keys[:capacity])
         output.keys_to_retry = list(keys[capacity:])
         return output
 
     _as_mock(scheduler.manager.prepare_store).side_effect = prepare_store
-    _as_mock(scheduler.manager.on_step_end).side_effect = None
-    _as_mock(scheduler.manager.on_step_end).return_value = StepResult(pending=True)
 
     def step(index: int, finished: set[str] | None = None):
+        other.num_computed_tokens = 4 * index
         output = SchedulerOutput.make_empty()
         output.finished_req_ids = finished or set()
-        other.num_computed_tokens = 4 * index
         output.num_scheduled_tokens = {"other": 4}
         return _drain_step(scheduler, output)
 
     return step
 
 
-def test_drain_abandoned_after_repeated_declines():
-    """A drain declined after every completed transfer is abandoned, so the
-    request is finalized instead of being retained forever."""
+def test_declined_drain_is_abandoned_once_nothing_is_pending():
+    """A drain declined while the manager has pending work waits for its retry
+    signal, and is abandoned once nothing is pending."""
     scheduler = _make_dense_drain_scheduler()
     _finish_drain_request(scheduler, num_chunks=2)
-    num_steps = _MAX_DRAIN_DECLINES + 1
-    step = _declining_drains(scheduler, num_steps)
+    step = _pending_drain_steps(scheduler)
+    on_step_end = _as_mock(scheduler.manager.on_step_end)
+    on_step_end.side_effect = None
+    on_step_end.return_value = StepResult(pending=True)
 
-    for index in range(num_steps):
-        assert "req" in scheduler._req_status
-        finished = {"req"} if index == 0 else None
-        assert step(index, finished) == ([StoreTrigger.ON_COMPUTE], [[100 + index]])
+    assert step(0, {"req"}) == ([StoreTrigger.ON_COMPUTE], [[100]])
+    assert "req" in _on_compute(scheduler).draining_req_ids()
 
+    on_step_end.return_value = StepResult()
+    assert step(1) == ([StoreTrigger.ON_COMPUTE], [[101]])
+    assert "req" in scheduler._req_status
+
+    assert step(2) == ([StoreTrigger.ON_COMPUTE], [[102]])
     assert "req" not in scheduler._req_status
     _as_mock(scheduler.manager.on_request_finished).assert_called_once()
     reduced = scheduler._connector_stats.reduce()
@@ -3845,50 +3913,65 @@ def test_drain_abandoned_after_repeated_declines():
     assert not reduced.get(_ConnectorMetricName.DROPPED_CHUNKS)
 
 
-def test_concurrent_drains_each_count_every_completed_transfer():
-    """Two drains declined after the same completed transfers are both
-    abandoned on the same pass: one drain's pass does not use up the
-    completion for the other."""
+def test_concurrent_declined_drains_are_abandoned_together():
+    """Two drains declined with nothing pending are both abandoned on the
+    same pass."""
     scheduler = _make_dense_drain_scheduler()
     _finish_drain_request(scheduler, num_chunks=2)
     _finish_drain_request(scheduler, num_chunks=2, request_id="b", first_block_id=21)
-    num_steps = _MAX_DRAIN_DECLINES + 1
-    step = _declining_drains(scheduler, num_steps)
+    step = _pending_drain_steps(scheduler)
+    on_step_end = _as_mock(scheduler.manager.on_step_end)
+    on_step_end.side_effect = None
+    on_step_end.return_value = StepResult(pending=True)
 
-    for index in range(num_steps):
-        assert {"req", "b"} <= scheduler._req_status.keys()
-        step(index, {"req", "b"} if index == 0 else None)
+    assert {"req", "b"} <= scheduler._req_status.keys()
+    step(0, {"req", "b"})
+    assert {"req", "b"} <= set(_on_compute(scheduler).draining_req_ids())
 
+    on_step_end.return_value = StepResult()
+    step(1)
+    assert step(2) == ([StoreTrigger.ON_COMPUTE], [[102]])
     assert not {"req", "b"} & scheduler._req_status.keys()
     assert _as_mock(scheduler.manager.on_request_finished).call_count == 2
     reduced = scheduler._connector_stats.reduce()
     assert reduced[_ConnectorMetricName.ALLOCATION_FAILURE] == 2
 
 
-def test_drain_store_restarts_the_decline_count():
-    """A drain pass that stores a chunk restarts the count, so a drain that
-    still advances is abandoned only after a full run of declines."""
+def test_drain_retries_each_remainder_on_the_manager_signal():
+    """A drain that stores part of its tail parks the remainder and offers it
+    again only on the next manager retry signal."""
     scheduler = _make_dense_drain_scheduler()
     _finish_drain_request(scheduler, num_chunks=3)
-    # Declined on the first _MAX_DRAIN_DECLINES passes (the finish pass does
-    # not count), one chunk stored on the next, then declined again.
-    store_at = _MAX_DRAIN_DECLINES
-    num_steps = store_at + _MAX_DRAIN_DECLINES + 1
-    index = 0
-    step = _declining_drains(
-        scheduler, num_steps, drain_capacity=lambda: int(index == store_at)
+    prepare_store = _as_mock(scheduler.manager.prepare_store)
+    prepare_store.side_effect = _consume_at_most([1, 1, 1])
+    on_step_end = _as_mock(scheduler.manager.on_step_end)
+    on_step_end.side_effect = None
+    on_step_end.return_value = StepResult(pending=True)
+
+    finish = SchedulerOutput.make_empty()
+    finish.finished_req_ids = {"req"}
+    assert _drain_step(scheduler, finish) == ([StoreTrigger.ON_COMPUTE], [[11]])
+    assert "req" in _on_compute(scheduler).draining_req_ids()
+    assert prepare_store.call_count == 1
+
+    assert _drain_step(scheduler, SchedulerOutput.make_empty()) == ([], [])
+    assert prepare_store.call_count == 1
+
+    on_step_end.return_value = StepResult(pending=True, retry_stores=True)
+    scheduler.update_connector_output(KVConnectorOutput())
+    assert _drain_step(scheduler, SchedulerOutput.make_empty()) == (
+        [StoreTrigger.ON_COMPUTE],
+        [[12]],
     )
-
-    for index in range(num_steps):
-        assert "req" in scheduler._req_status
-        _, blocks = step(index, {"req"} if index == 0 else None)
-        assert sorted(blocks) == (
-            [[11], [100 + index]] if index == store_at else [[100 + index]]
-        )
-
+    assert prepare_store.call_count == 2
+    assert _drain_step(scheduler, SchedulerOutput.make_empty()) == (
+        [StoreTrigger.ON_COMPUTE],
+        [[13]],
+    )
     assert "req" not in scheduler._req_status
+    _as_mock(scheduler.manager.on_request_finished).assert_called_once()
     reduced = scheduler._connector_stats.reduce()
-    assert reduced[_ConnectorMetricName.ALLOCATION_FAILURE] == 1
+    assert not reduced.get(_ConnectorMetricName.ALLOCATION_FAILURE)
 
 
 def test_drain_outlasts_idle_steps_waiting_on_a_store():
@@ -3915,7 +3998,7 @@ def test_drain_outlasts_idle_steps_waiting_on_a_store():
     assert isinstance(meta, OffloadingConnectorMetadata)
     [job_id] = meta.store_jobs
 
-    for _ in range(2 * _MAX_DRAIN_DECLINES):
+    for _ in range(4):
         # The in-flight store keeps the engine stepping with nothing scheduled.
         assert scheduler.has_pending_push_work()
         assert _drain_step(scheduler, SchedulerOutput.make_empty()) == ([], [])
@@ -4002,7 +4085,7 @@ def test_store_completion_retries_a_stalled_drain():
     assert isinstance(meta, OffloadingConnectorMetadata)
     [job_id] = meta.store_jobs
     # The declined drain alone would not keep the engine stepping.
-    assert not scheduler._retry_drains
+    assert not scheduler._manager_results.retry_stores
 
     scheduler.update_connector_output(
         KVConnectorOutput(

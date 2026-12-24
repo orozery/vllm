@@ -946,6 +946,26 @@ class TestTieringOffloadingManager:
         assert result.stats is not None
         assert result.stats.reduce()[_ConnectorMetricName.ALLOCATION_FAILURE] == 1
 
+    def test_on_step_end_reports_primary_tier_retry_stores(self, manager_setup):
+        """The tiering manager reports the primary tier's retry_stores."""
+        keys = to_keys(range(5))
+        positions = positions_for(keys)
+        self.primary_tier.prepare_store(
+            keys, positions, _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
+        declined = self.primary_tier.prepare_store(
+            to_keys([5]), [96], _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
+        assert declined is not None and declined.keys_to_retry == to_keys([5])
+
+        assert not self.manager.on_step_end(StepEndContext()).retry_stores
+        self.primary_tier.complete_store(
+            to_keys([0]), [16], _CTX, trigger=StoreTrigger.ON_COMPUTE
+        )
+        result = self.manager.on_step_end(StepEndContext())
+        assert result.retry_stores
+        assert not self.manager.on_step_end(StepEndContext()).retry_stores
+
     def test_on_step_end_completes_loads_and_failed_stores(self, manager_setup):
         loaded, failed = to_keys([0]), to_keys([1])
         self.primary_tier.prepare_store(

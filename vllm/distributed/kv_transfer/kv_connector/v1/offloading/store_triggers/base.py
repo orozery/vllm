@@ -54,9 +54,8 @@ class StoreJobSink(Protocol):
         ...
 
     @property
-    def transfers_completed(self) -> bool:
-        """Whether a transfer completed since the previous pass while a drain
-        was pending, so the tier may have room the previous pass did not."""
+    def retry_stores(self) -> bool:
+        """Whether the manager reported that stores it declined may now fit."""
         ...
 
     @property
@@ -203,3 +202,8 @@ class StoreTriggerHandler(ABC):
 
         """
         return ()
+
+    @property
+    def has_parked_stores(self) -> bool:
+        """Whether a store declined for retry waits for the manager's signal."""
+        return False

@@ -264,6 +264,41 @@ def test_on_step_end_reports_the_stored_events_and_stats():
     assert manager.on_step_end(StepEndContext()).events == []
 
 
+def test_on_step_end_reports_retry_stores_once_room_is_freed():
+    """A declined store reports retry_stores once room is freed, then clears
+    until the next decline."""
+    manager = make_cpu_manager(num_chunks=2, cache_policy="lru")
+    trigger = StoreTrigger.ON_COMPUTE
+    writer = make_req_context("writer")
+    keys = to_keys([1, 2])
+    positions = positions_for(keys)
+    manager.prepare_store(keys, positions, writer, trigger=trigger)
+
+    declined = manager.prepare_store(
+        to_keys([3]), positions_for([3]), writer, trigger=trigger
+    )
+    assert declined is not None and declined.keys_to_retry == to_keys([3])
+    assert not manager.on_step_end(StepEndContext()).retry_stores
+    completed = manager.on_step_end(
+        StepEndContext([CompletedTransfer(keys, positions, writer, trigger=trigger)])
+    )
+    assert completed.retry_stores
+    assert not manager.on_step_end(StepEndContext()).retry_stores
+
+    reader = make_req_context("reader")
+    manager.prepare_load(keys, positions, reader)
+    declined = manager.prepare_store(
+        to_keys([4]), positions_for([4]), writer, trigger=trigger
+    )
+    assert declined is not None and declined.keys_to_retry == to_keys([4])
+    assert not manager.on_step_end(StepEndContext()).retry_stores
+    completed = manager.on_step_end(
+        StepEndContext([CompletedTransfer(keys, positions, reader, trigger=None)])
+    )
+    assert completed.retry_stores
+    assert not manager.on_step_end(StepEndContext()).retry_stores
+
+
 def test_on_step_end_quarantines_a_fatal_store():
     manager = make_cpu_manager(num_chunks=4)
     stored = to_keys([1])

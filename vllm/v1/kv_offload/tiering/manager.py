@@ -346,6 +346,7 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
             self._deferred_release_chunk_ids.remove(chunk_id)
             self._num_write_pending_chunks -= 1
             self._free_list.append(chunk_id)
+            self._room_freed = True
 
     @property
     def num_deferred_release_chunks(self) -> int:
@@ -2039,6 +2040,7 @@ class TieringOffloadingManager(OffloadingManager):
                 )
         return StepResult(
             pending=self.has_pending_work(),
+            retry_stores=self.primary_tier.take_retry_stores(),
             events=list(self.take_events()),
             stats=self.get_stats(),
         )

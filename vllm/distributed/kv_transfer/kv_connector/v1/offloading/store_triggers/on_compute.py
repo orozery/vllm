@@ -38,11 +38,6 @@ from vllm.v1.kv_offload.base import (
 
 logger = init_logger(__name__)
 
-# A drain declined after this many completed transfers is abandoned: the tier
-# cannot make room for it. Idle steps waiting on an in-flight transfer do not
-# count; with no completions, the drain ends when its source blocks are reused.
-_MAX_DRAIN_DECLINES = 64
-
 
 class _OfferResult(NamedTuple):
     """What one offer pass did."""
@@ -73,8 +68,8 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         self._draining: set[ReqId] = set()
         # Per draining request, the chunks a reused source block dropped.
         self._dropped_chunks: dict[ReqId, set[tuple[int, int]]] = {}
-        # Per draining request, consecutive passes that made no store job.
-        self._drain_declines: dict[ReqId, int] = {}
+        # Requests whose last offer had keys to retry; offered again on retry_stores.
+        self._parked: set[ReqId] = set()
 
     @override
     def on_load_scheduled(
@@ -111,12 +106,12 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         self._next_stored_chunk_idxs.clear()
         self._draining.clear()
         self._dropped_chunks.clear()
-        self._drain_declines.clear()
+        self._parked.clear()
 
     def _forget_drain(self, req_id: ReqId) -> None:
         self._draining.discard(req_id)
         self._dropped_chunks.pop(req_id, None)
-        self._drain_declines.pop(req_id, None)
+        self._parked.discard(req_id)
 
     @override
     def first_live_chunk_idx(
@@ -168,6 +163,8 @@ class OnComputeStoreHandler(StoreTriggerHandler):
         # Drains first: a finished request's source blocks are already free,
         # so deferring one can lose it outright. A request that finished this
         # step is offered here too.
+        if sink.retry_stores:
+            self._parked.clear()
         finished = scheduler_output.finished_req_ids or ()
         for req_id in list(chain(finished, self._draining)):
             req_status = req_states.get(req_id)
@@ -188,26 +185,20 @@ class OnComputeStoreHandler(StoreTriggerHandler):
                     sink.record_dropped_chunks(len(dropped))
                 self._forget_drain(req_id)
                 continue
-            if result.progressed:
-                self._drain_declines.pop(req_id, None)
-            elif sink.transfers_completed or not sink.may_free_room:
-                declines = self._drain_declines.get(req_id, 0) + 1
-                if declines >= _MAX_DRAIN_DECLINES or not sink.may_free_room:
-                    logger.warning(
-                        "Request %s: abandoning its drain after %d declined pass(es)",
-                        req_id,
-                        declines,
-                    )
-                    if dropped:
-                        sink.record_dropped_chunks(len(dropped))
-                    sink.record_allocation_failure()
-                    self._forget_drain(req_id)
-                    continue
-                self._drain_declines[req_id] = declines
+            if not result.progressed and not sink.may_free_room:
+                logger.warning(
+                    "Request %s: abandoning its drain: nothing pending can free room",
+                    req_id,
+                )
+                if dropped:
+                    sink.record_dropped_chunks(len(dropped))
+                sink.record_allocation_failure()
+                self._forget_drain(req_id)
+                continue
             self._draining.add(req_id)
 
         for req_id in scheduler_output.num_scheduled_tokens:
-            if req_id in finished:
+            if req_id in finished or req_id in self._parked:
                 continue
             req_status = req_states.get(req_id)
             if req_status is not None:
@@ -235,6 +226,10 @@ class OnComputeStoreHandler(StoreTriggerHandler):
     @override
     def draining_req_ids(self) -> Collection[ReqId]:
         return self._draining
+
+    @property
+    def has_parked_stores(self) -> bool:
+        return bool(self._parked)
 
     def _offer(
         self,
@@ -273,6 +268,9 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             self._advance_stored_idx(req_status, num_offloadable_tokens)
             return _OfferResult(True, dropped)
 
+        if req_id in self._parked:
+            return _OfferResult(False, dropped)
+
         store_output = sink.prepare_store(
             new_offload_keys,
             candidates.positions,
@@ -288,8 +286,9 @@ class OnComputeStoreHandler(StoreTriggerHandler):
             return _OfferResult(False, dropped)
 
         if store_output.keys_to_retry:
+            self._parked.add(req_id)
             # Each group's range ends at its first chunk to retry, which is
-            # offered again on the next step.
+            # offered again when the manager reports retry_stores.
             key_chunks = dict(zip(new_offload_keys, candidates.key_chunks, strict=True))
             for key in store_output.keys_to_retry:
                 assert key in key_chunks, "A key to retry was not offered"
