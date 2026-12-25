@@ -146,6 +146,7 @@ def _job_metadata(
     chunk_ids: list[int] | None = None,
     kv_params: dict | None = None,
     req_id: str = "test",
+    positions: dict[OffloadKey, int] | None = None,
 ) -> TransferJob:
     if keys is None:
         keys = [OffloadKey(b"key1")]
@@ -157,6 +158,7 @@ def _job_metadata(
         chunk_ids=np.array(chunk_ids),
         kind=JobKind.STORE,
         req_context=_req_context(kv_params, req_id=req_id),
+        positions=positions,
     )
 
 
@@ -481,7 +483,7 @@ class _RecordingParent:
     def lookup(self, keys, ctx):
         return [LookupResult.MISS] * len(keys)
 
-    def claim_hits(self, keys, ctx):
+    def claim_hits(self, keys, positions, ctx):
         raise AssertionError("unreachable")
 
     def on_request_finished(self, ctx) -> None:
@@ -675,6 +677,24 @@ class TestSubmitLoad:
         assert existing.requests == [(42, "req-42")]
         assert mgr._finished_jobs == []
         assert "req-42" not in mgr._failed_req_ids
+
+    def test_submit_load_forwards_positions(self):
+        """The load job's positions reach the session's fetch."""
+        mgr = _make_manager()
+        peer_id = "10.0.0.1:8000"
+        session = _FakeSession(peer_id=peer_id, connected=True)
+        mgr._sessions[peer_id] = session
+        key = OffloadKey(b"k1")
+        job = _job_metadata(
+            job_id=42,
+            keys=[key],
+            chunk_ids=[5],
+            kv_params=_remote_prefiller_kv_params(kv_request_id="req-42"),
+            positions={key: 32},
+        )
+        mgr.submit_load(job)
+
+        assert session.request_positions == [{key: 32}]
 
     @pytest.mark.parametrize("symmetric", [False, True])
     @pytest.mark.parametrize("empty", [False, True])
@@ -1201,6 +1221,7 @@ class _FakeSession:
         self._close_failed_serves = close_failed_serves or []
         self._close_retained = close_retained or {}
         self.requests: list[tuple[int, str]] = []
+        self.request_positions: list[dict | None] = []
         self.stores_added: list[tuple[str, list, object, int]] = []
         self.attached: list[object] = []
         self.finishes: list[str] = []
@@ -1245,8 +1266,9 @@ class _FakeSession:
     def drain_stores(self, kv_request_ids=None):
         return StoreDrainResult([], set())
 
-    def request_blocks(self, job_id, kv_request_id, keys, block_ids):
+    def request_blocks(self, job_id, kv_request_id, keys, block_ids, positions):
         self.requests.append((job_id, kv_request_id))
+        self.request_positions.append(positions)
 
     def add_stored_blocks(self, kv_request_id, keys, block_ids, job_id):
         self.stores_added.append((kv_request_id, list(keys), block_ids, job_id))

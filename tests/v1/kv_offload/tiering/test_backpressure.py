@@ -144,7 +144,7 @@ class DelayedSecondaryTierManager(SecondaryTierManager):
     def serve(self, keys, req_context, success=True):
         """Claim `keys` for a peer, and hold the claim until release_jobs()."""
         self._parent.on_new_request(req_context)
-        claim = self._parent.claim_hits(keys, req_context, promote=False)
+        claim = self._parent.claim_hits(keys, {}, req_context, promote=False)
         self._parent.on_request_finished(req_context)
         assert claim.job is not None
         self._held_jobs.append(JobResult(job_id=claim.job.job_id, success=success))

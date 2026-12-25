@@ -410,7 +410,7 @@ class _PromotingTier(_FakeTier):
         parent.on_new_request(ctx)
         assert parent.lookup([key], ctx)[0] is LookupResult.HIT_PENDING
         # Discovery never promotes; the claim queues the promotion.
-        claim = parent.claim_hits([key], ctx)
+        claim = parent.claim_hits([key], {}, ctx)
         assert claim.pending_keys == [key]
         self.promoted.set()
 

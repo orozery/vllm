@@ -3009,10 +3009,10 @@ class TestTieringOffloadingManager:
         parent.on_new_request(peer)
         assert parent.lookup([k1], peer)[0] is LookupResult.HIT_PENDING
         # The serve's claim, not its lookup, promotes the tier1 copy.
-        assert parent.claim_hits([k1], peer).pending_keys == [k1]
+        assert parent.claim_hits([k1], {}, peer).pending_keys == [k1]
         self._simulate_on_schedule_end()  # submit promotion from tier1
 
-        claim = parent.claim_hits([k1], peer, promote=False)
+        claim = parent.claim_hits([k1], {}, peer, promote=False)
         assert claim.job is not None
         assert list(claim.job.keys) == [k1]
         k1_chunk = self.primary_tier._policy.get(k1)
@@ -3028,6 +3028,21 @@ class TestTieringOffloadingManager:
         self.manager._process_finished_jobs()
         assert k1_chunk.ref_cnt == 0
         assert not self.manager._jobs
+
+    def test_peer_claim_positions_reach_queued_promotion(self, manager_setup):
+        """A peer claim's end-token position is carried into the promotion it
+        queues."""
+        chunk = to_keys([96])[0]
+        self.secondary_tier1.chunks[chunk] = True
+        parent = self.manager._tier_parents[self.secondary_tier2]
+        peer = ReqContext(req_id="peer-positions")
+        parent.on_new_request(peer)
+
+        claim = parent.claim_hits([chunk], {chunk: 48}, peer)
+
+        assert claim.pending_keys == [chunk]
+        [pending] = self.manager._pending_load_submissions.values()
+        assert pending[peer.req_id].positions == {chunk: 48}
 
     def test_claim_serves_residents_while_promotions_held(self, manager_setup):
         resident, secondary = to_keys([40, 41])

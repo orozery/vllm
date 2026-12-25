@@ -18,7 +18,7 @@ coordinator's `_dispatch_message` can reuse its existing
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -75,6 +75,7 @@ class _MatchResult(NamedTuple):
 class _PendingFetch:
     keys: Sequence[OffloadKey]
     block_indexes: Sequence[int]
+    positions: Mapping[OffloadKey, int]
     deadline: float
     ctx: ReqContext | None = None
     pending: list[OffloadKey] = field(default_factory=list)
@@ -365,6 +366,7 @@ class ServerRole:
         kv_request_id: str,
         keys: Sequence[OffloadKey],
         block_indexes: Sequence[int],
+        positions: Mapping[OffloadKey, int],
         round_seq: int = 0,
     ) -> None:
         """Handle a FetchMsg from the peer.
@@ -405,7 +407,10 @@ class ServerRole:
                 return
             req.lookup_hits.clear()
             self._pending_fetches[kv_request_id, round_seq] = _PendingFetch(
-                keys, block_indexes, time.monotonic() + _PENDING_SERVE_TIMEOUT_S
+                keys,
+                block_indexes,
+                positions,
+                time.monotonic() + _PENDING_SERVE_TIMEOUT_S,
             )
             return
         result = req.add_fetch_demand(keys, block_indexes)
@@ -568,7 +573,7 @@ class ServerRole:
             ]
             if not keys:
                 return
-        claim = parent.claim_hits(keys, fetch.ctx)
+        claim = parent.claim_hits(keys, fetch.positions, fetch.ctx)
         job = claim.job
         if job is not None:
             self._store_jobs[job.job_id] = time.monotonic()

@@ -305,7 +305,7 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
     ) -> PrepareStoreOutput | None:
         """Prepare a secondary-to-primary write. It has no store trigger.
 
-        Positions may be empty, e.g. for a peer's claim.
+        Positions may omit keys whose position the caller does not know.
         """
         return self._prepare_store(keys, positions, req_context)
 
@@ -428,15 +428,20 @@ class _SecondaryTierFacingParent(ParentManager):
     def claim_hits(
         self,
         keys: Collection[OffloadKey],
+        positions: Mapping[OffloadKey, int],
         req_context: ReqContext,
         *,
         promote: bool = True,
     ) -> ClaimResult:
         # Settle finished jobs first, as lookup does.
         self._m._maybe_process_finished_jobs()
-        # A peer's claim has no positions for the keys.
         return self._m._claim(
-            keys, {}, req_context, self._origin_idx, kind=JobKind.SERVE, promote=promote
+            keys,
+            positions,
+            req_context,
+            self._origin_idx,
+            kind=JobKind.SERVE,
+            promote=promote,
         )
 
     def is_landing(self, key: OffloadKey, req_context: ReqContext) -> bool:

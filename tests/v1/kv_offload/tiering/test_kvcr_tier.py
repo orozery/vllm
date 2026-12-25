@@ -571,7 +571,8 @@ def test_kvcr_tier_serves_primary_pin_request(
                 for key in keys
             ]
 
-        def claim_hits(self, requested_keys, req_context, *, promote=True):
+        def claim_hits(self, requested_keys, positions, req_context, *, promote=True):
+            assert positions == {}
             assert promote is False
             claimed = (
                 tuple(key for key in requested_keys if key in hit_keys)

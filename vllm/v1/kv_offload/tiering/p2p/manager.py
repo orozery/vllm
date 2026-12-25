@@ -780,7 +780,9 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
             session.ready,
         )
         self._load_job_to_req_id[job_id] = req_id
-        session.request_blocks(job_id, kv_request_id, keys, block_ids)
+        session.request_blocks(
+            job_id, kv_request_id, keys, block_ids, job_metadata.positions
+        )
         if request is not None and not source.do_probe:
             request.pd_fetch_submitted = True
 
