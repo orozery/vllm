@@ -754,7 +754,7 @@ Runtime handshake for a P2P (or P/D) pull, once the orchestrator has set the key
 2. **Lookup.** The consumer's tiering manager does one batched lookup per lookup slice; in P2P mode an unresolved key returns `RETRY` and registers the key. At `on_schedule_end` the consumer sends one **`LookupMsg`** (`kv_request_id` + block hashes) to the peer, per request, per step.
 3. The producer matches those hashes against its local CPU cache and replies with a **`LookupRespMsg`** carrying the hit block hashes.
 4. **Resolve.** Retried lookups now return hit / miss / in-flight. The consumer calls `submit_load` for hits only, allocating CPU slots only for hits.
-5. The consumer sends a **`FetchMsg`** (`kv_request_id`, block hashes, destination block indexes).
+5. The consumer sends a **`FetchMsg`** (`kv_request_id`, block hashes, destination block indexes, end-token positions).
 6. The producer performs the **NIXL WRITE** transfer and sends **`TransferDone`** with a success status.
 7. On `get_finished`, hits are loaded into GPU as ordinary cache hits; misses are recomputed by the engine.
 

@@ -206,7 +206,7 @@ class ParentManager(ABC):
         1. on_new_request(req_context)  — set up per-request state
         2. lookup(keys, req_context) — check chunk availability, one result
            per key
-        3. claim_hits(keys, req_context) — claim chunks and get a job
+        3. claim_hits(keys, positions, req_context) — claim chunks and get a job
         4. on_request_finished(req_context) — clean up per-request state
 
     Steps 2-3 may be interleaved. Step 4 must be called even if no
@@ -241,6 +241,7 @@ class ParentManager(ABC):
     def claim_hits(
         self,
         keys: Collection[OffloadKey],
+        positions: Mapping[OffloadKey, int],
         req_context: ReqContext,
         *,
         promote: bool = True,
@@ -258,6 +259,8 @@ class ParentManager(ABC):
 
         Args:
             keys: Chunks to claim.
+            positions: End-token positions of `keys`; may omit a key whose
+                position the caller does not know, and may include other keys.
             req_context: Per-request context.
             promote: Whether a secondary-only key may be promoted.
 

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -332,12 +332,13 @@ class FakeParent:
     def claim_hits(
         self,
         keys: Sequence[OffloadKey],
+        positions: Mapping[OffloadKey, int],
         ctx: ReqContext,
         *,
         promote: bool = True,
     ) -> ClaimResult:
         keys_list = list(keys)
-        self.calls.append(("claim_hits", tuple(keys_list), ctx.req_id))
+        self.calls.append(("claim_hits", tuple(keys_list), ctx.req_id, dict(positions)))
         claimed = [k for k in keys_list if k in self.stored]
         rejected = [k for k in keys_list if k in self.rejected]
         pending = [k for k in keys_list if k in self.pending and k not in self.rejected]
@@ -579,7 +580,11 @@ class TestConnectHandshake:
         """Outgoing messages sent before ConnectAck are flushed after."""
         session, conn, _ = _make_session()
         session.request_blocks(
-            job_id=1, kv_request_id="req-1", keys=[OffloadKey(b"k")], block_ids=[0]
+            job_id=1,
+            kv_request_id="req-1",
+            keys=[OffloadKey(b"k")],
+            block_ids=[0],
+            positions={},
         )
         # Before ack: only our ConnectMsg was sent.
         assert len(conn._sent) == 1
@@ -726,6 +731,7 @@ class TestClientFlows:
             kv_request_id="req-1",
             keys=[OffloadKey(b"k1"), OffloadKey(b"k2")],
             block_ids=[0, 1],
+            positions={},
         )
         lookup = conn._sent[-1]
         assert lookup[TYPE_KEY] == FetchMsg.TYPE
@@ -733,11 +739,22 @@ class TestClientFlows:
         assert lookup[FetchMsg.KEYS] == [b"k1", b"k2"]
         assert lookup[FetchMsg.BLOCK_INDEXES] == [0, 1]
 
+    def test_request_blocks_sends_positions(self):
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        known, unknown = OffloadKey(b"k1"), OffloadKey(b"k2")
+        session.request_blocks(1, "req-1", [known, unknown], [0, 1], {unknown: 32})
+        assert conn._sent[-1][FetchMsg.POSITIONS] == [None, 32]
+
     def test_transfer_done_success(self):
         session, conn, _ = _make_session()
         _activate(session, conn)
         session.request_blocks(
-            job_id=1, kv_request_id="req-1", keys=[OffloadKey(b"k")], block_ids=[0]
+            job_id=1,
+            kv_request_id="req-1",
+            keys=[OffloadKey(b"k")],
+            block_ids=[0],
+            positions={},
         )
         conn.enqueue(
             {
@@ -755,7 +772,7 @@ class TestClientFlows:
         _activate(session, conn)
         for job_id in range(3):
             req_id = f"pd-{job_id}"
-            session.request_blocks(job_id, req_id, [OffloadKey(b"k")], [job_id])
+            session.request_blocks(job_id, req_id, [OffloadKey(b"k")], [job_id], {})
             assert conn._sent[-1][FetchMsg.ROUND_SEQ] == 0
             conn.enqueue(
                 {
@@ -771,7 +788,11 @@ class TestClientFlows:
         session, conn, _ = _make_session()
         _activate(session, conn)
         session.request_blocks(
-            job_id=1, kv_request_id="req-1", keys=[OffloadKey(b"k")], block_ids=[0]
+            job_id=1,
+            kv_request_id="req-1",
+            keys=[OffloadKey(b"k")],
+            block_ids=[0],
+            positions={},
         )
         conn.enqueue(
             {
@@ -788,7 +809,11 @@ class TestClientFlows:
         session, conn, _ = _make_session()
         _activate(session, conn)
         session.request_blocks(
-            job_id=1, kv_request_id="req-1", keys=[OffloadKey(b"k")], block_ids=[0]
+            job_id=1,
+            kv_request_id="req-1",
+            keys=[OffloadKey(b"k")],
+            block_ids=[0],
+            positions={},
         )
         session.finish_request("req-1")
         abort = conn._sent[-1]
@@ -799,7 +824,11 @@ class TestClientFlows:
         session, conn, _ = _make_session()
         _activate(session, conn)
         session.request_blocks(
-            job_id=7, kv_request_id="req-1", keys=[OffloadKey(b"k")], block_ids=[0]
+            job_id=7,
+            kv_request_id="req-1",
+            keys=[OffloadKey(b"k")],
+            block_ids=[0],
+            positions={},
         )
 
         session.finish_request("req-1")
@@ -820,7 +849,11 @@ class TestClientFlows:
         session, conn, _ = _make_session()
         _activate(session, conn)
         session.request_blocks(
-            job_id=8, kv_request_id="req-1", keys=[OffloadKey(b"k")], block_ids=[0]
+            job_id=8,
+            kv_request_id="req-1",
+            keys=[OffloadKey(b"k")],
+            block_ids=[0],
+            positions={},
         )
         session.finish_request("req-1")
         (failure,) = session.poll().loads
@@ -847,7 +880,7 @@ class TestClientFlows:
     ):
         session, conn, _ = _make_session()
         _activate(session, conn)
-        session.request_blocks(8, "req-1", [OffloadKey(b"k")], [0])
+        session.request_blocks(8, "req-1", [OffloadKey(b"k")], [0], {})
         session.finish_request("req-1")
         (failure,) = session.poll().loads
         assert (failure.job_id, failure.success) == (8, False)
@@ -894,7 +927,7 @@ class TestClientFlows:
             session.register_lookup(req_id, b"old")
             session.flush_pending_lookups()
             _answer_lookup(session, conn, {b"old": True})
-        session.request_blocks(8, req_id, [OffloadKey(b"old")], [0])
+        session.request_blocks(8, req_id, [OffloadKey(b"old")], [0], {})
         round_seq = conn._sent[-1][FetchMsg.ROUND_SEQ]
         session.finish_request(req_id)
         (failure,) = session.poll().loads
@@ -914,7 +947,7 @@ class TestClientFlows:
             session.register_lookup(req_id, b"new")
             session.flush_pending_lookups()
             _answer_lookup(session, conn, {b"new": True})
-        session.request_blocks(9, req_id, [OffloadKey(b"new")], [1])
+        session.request_blocks(9, req_id, [OffloadKey(b"new")], [1], {})
         assert conn._sent[-1][FetchMsg.ROUND_SEQ] == round_seq
         conn.enqueue(
             {
@@ -936,7 +969,11 @@ class TestClientFlows:
         session, conn, _ = _make_session()
         _activate(session, conn)
         session.request_blocks(
-            job_id=9, kv_request_id="req-1", keys=[OffloadKey(b"k")], block_ids=[0]
+            job_id=9,
+            kv_request_id="req-1",
+            keys=[OffloadKey(b"k")],
+            block_ids=[0],
+            positions={},
         )
         session.finish_request("req-1")
         (failure,) = session.poll().loads
@@ -956,10 +993,18 @@ class TestClientFlows:
         session, conn, _ = _make_session()
         _activate(session, conn)
         session.request_blocks(
-            job_id=1, kv_request_id="req-1", keys=[OffloadKey(b"a")], block_ids=[0]
+            job_id=1,
+            kv_request_id="req-1",
+            keys=[OffloadKey(b"a")],
+            block_ids=[0],
+            positions={},
         )
         session.request_blocks(
-            job_id=2, kv_request_id="req-2", keys=[OffloadKey(b"b")], block_ids=[1]
+            job_id=2,
+            kv_request_id="req-2",
+            keys=[OffloadKey(b"b")],
+            block_ids=[1],
+            positions={},
         )
         session.finish_request("req-1")
 
@@ -993,7 +1038,11 @@ class TestClientFlows:
         session, conn, _ = _make_session()
         _activate(session, conn)
         session.request_blocks(
-            job_id=10, kv_request_id="req-1", keys=[OffloadKey(b"k")], block_ids=[0]
+            job_id=10,
+            kv_request_id="req-1",
+            keys=[OffloadKey(b"k")],
+            block_ids=[0],
+            positions={},
         )
         session.finish_request("req-1")
 
@@ -1036,7 +1085,11 @@ class TestClientFlows:
 
         # Issuing a fetch arms the work-list.
         session.request_blocks(
-            job_id=1, kv_request_id="req-1", keys=[OffloadKey(b"k")], block_ids=[0]
+            job_id=1,
+            kv_request_id="req-1",
+            keys=[OffloadKey(b"k")],
+            block_ids=[0],
+            positions={},
         )
         assert client._active_loads == {"req-1"}
         assert client.has_active_loads is True
@@ -1058,7 +1111,11 @@ class TestClientFlows:
         session, conn, _ = _make_session()
         _activate(session, conn)
         session.request_blocks(
-            job_id=1, kv_request_id="req-1", keys=[OffloadKey(b"k")], block_ids=[0]
+            job_id=1,
+            kv_request_id="req-1",
+            keys=[OffloadKey(b"k")],
+            block_ids=[0],
+            positions={},
         )
         _client_load(session, "req-1").submitted_at = time.monotonic() - 60.0
         session.poll()
@@ -1075,10 +1132,18 @@ class TestClientFlows:
         session.register_lookup("req-p2p", b"k")
         session._client.on_lookup_resp("req-p2p", [b"k"], [True])
         session.request_blocks(
-            job_id=1, kv_request_id="req-p2p", keys=[OffloadKey(b"k")], block_ids=[0]
+            job_id=1,
+            kv_request_id="req-p2p",
+            keys=[OffloadKey(b"k")],
+            block_ids=[0],
+            positions={},
         )
         session.request_blocks(
-            job_id=2, kv_request_id="req-pd", keys=[OffloadKey(b"k")], block_ids=[0]
+            job_id=2,
+            kv_request_id="req-pd",
+            keys=[OffloadKey(b"k")],
+            block_ids=[0],
+            positions={},
         )
         assert _client_load(session, "req-p2p").timeout_s == _P2P_LOAD_TIMEOUT_S
         assert _client_load(session, "req-pd").timeout_s == _PD_LOAD_TIMEOUT_S
@@ -1109,7 +1174,11 @@ class TestClientFlows:
         session, conn, _ = _make_session()
         _activate(session, conn)
         session.request_blocks(
-            job_id=7, kv_request_id="req-7", keys=[OffloadKey(b"k")], block_ids=[0]
+            job_id=7,
+            kv_request_id="req-7",
+            keys=[OffloadKey(b"k")],
+            block_ids=[0],
+            positions={},
         )
         # 1) Trip the load timeout to send AbortFetch and stamp aborted_at.
         _client_load(session, "req-7").submitted_at = (
@@ -1145,10 +1214,18 @@ class TestClientFlows:
         session, conn, _ = _make_session()
         _activate(session, conn)
         session.request_blocks(
-            job_id=7, kv_request_id="req-7", keys=[OffloadKey(b"k")], block_ids=[0]
+            job_id=7,
+            kv_request_id="req-7",
+            keys=[OffloadKey(b"k")],
+            block_ids=[0],
+            positions={},
         )
         session.request_blocks(
-            job_id=8, kv_request_id="req-8", keys=[OffloadKey(b"j")], block_ids=[1]
+            job_id=8,
+            kv_request_id="req-8",
+            keys=[OffloadKey(b"j")],
+            block_ids=[1],
+            positions={},
         )
         _client_load(session, "req-7").submitted_at = (
             time.monotonic() - _PD_LOAD_TIMEOUT_S - 1.0
@@ -1178,7 +1255,11 @@ class TestClientFlows:
         session, conn, _ = _make_session()
         _activate(session, conn)
         session.request_blocks(
-            job_id=8, kv_request_id="req-8", keys=[OffloadKey(b"k")], block_ids=[0]
+            job_id=8,
+            kv_request_id="req-8",
+            keys=[OffloadKey(b"k")],
+            block_ids=[0],
+            positions={},
         )
         _client_load(session, "req-8").submitted_at = (
             time.monotonic() - _PD_LOAD_TIMEOUT_S - 1.0
@@ -1223,7 +1304,11 @@ def _answer_lookup(session: P2PSession, conn: FakeConnection, answers: dict) -> 
 def _fetch_and_land(session: P2PSession, conn: FakeConnection, key: bytes) -> None:
     """Fetch `key` for req-1 in round 0 and complete the load."""
     session.request_blocks(
-        job_id=1, kv_request_id="req-1", keys=[OffloadKey(key)], block_ids=[0]
+        job_id=1,
+        kv_request_id="req-1",
+        keys=[OffloadKey(key)],
+        block_ids=[0],
+        positions={},
     )
     conn.enqueue(
         {
@@ -1373,7 +1458,7 @@ class TestLookupFlow:
         session.register_lookup("stalled", b"key")
         session.flush_pending_lookups()
         lookup_clock.now = _LOOKUP_TIMEOUT_S - 1
-        session.request_blocks(1, "load", [OffloadKey(b"key")], [0])
+        session.request_blocks(1, "load", [OffloadKey(b"key")], [0], {})
         session.add_stored_blocks("store", [OffloadKey(b"key")], [1], 2)
         if partial_fetch:
             session.add_stored_blocks("store", [OffloadKey(b"unused")], [2], 3)
@@ -1439,7 +1524,7 @@ class TestLookupFlow:
         elif action == "finish":
             session.finish_request("req-1")
         else:
-            session.request_blocks(1, "req-1", [OffloadKey(b"hA")], [0])
+            session.request_blocks(1, "req-1", [OffloadKey(b"hA")], [0], {})
 
         lookup_clock.now += 2
         session.poll()
@@ -1529,7 +1614,11 @@ class TestLookupFlow:
 
         # Fetch consumes the probe.
         session.request_blocks(
-            job_id=1, kv_request_id="req-1", keys=[OffloadKey(b"hA")], block_ids=[0]
+            job_id=1,
+            kv_request_id="req-1",
+            keys=[OffloadKey(b"hA")],
+            block_ids=[0],
+            positions={},
         )
         assert b"hA" not in session._client._requests["req-1"].probes
 
@@ -1570,7 +1659,11 @@ class TestLookupFlow:
         _answer_lookup(session, conn, {b"hA": True})
         assert session.register_lookup("req-1", b"hC") is None
         session.request_blocks(
-            job_id=1, kv_request_id="req-1", keys=[OffloadKey(b"hA")], block_ids=[0]
+            job_id=1,
+            kv_request_id="req-1",
+            keys=[OffloadKey(b"hA")],
+            block_ids=[0],
+            positions={},
         )
 
         sent_before = len(conn._sent)
@@ -1592,7 +1685,11 @@ class TestLookupFlow:
         session.flush_pending_lookups()
         _answer_lookup(session, conn, {b"hA": True})
         session.request_blocks(
-            job_id=1, kv_request_id="req-1", keys=[OffloadKey(b"hA")], block_ids=[0]
+            job_id=1,
+            kv_request_id="req-1",
+            keys=[OffloadKey(b"hA")],
+            block_ids=[0],
+            positions={},
         )
 
         assert session.register_lookup("req-1", b"hB") is None
@@ -1761,6 +1858,7 @@ class TestLookupFlow:
         assert fetches[0][FetchMsg.KV_REQUEST_ID] == "req-1"
         assert fetches[0][FetchMsg.KEYS] == []
         assert fetches[0][FetchMsg.BLOCK_INDEXES] == []
+        assert fetches[0][FetchMsg.POSITIONS] == []
 
     def test_finish_without_flushed_lookup_sends_no_fetch(self):
         """No LookupMsg was ever sent → finish_request must not emit an
@@ -1797,7 +1895,11 @@ class TestLookupFlow:
         )
         session.poll()
         session.request_blocks(
-            job_id=1, kv_request_id="req-1", keys=[OffloadKey(b"hA")], block_ids=[7]
+            job_id=1,
+            kv_request_id="req-1",
+            keys=[OffloadKey(b"hA")],
+            block_ids=[7],
+            positions={},
         )
         sent_before = len(conn._sent)
 
@@ -1852,14 +1954,22 @@ class TestLookupFlow:
         session.flush_pending_lookups()
         _answer_lookup(session, conn, {b"hA": True})
         session.request_blocks(
-            job_id=1, kv_request_id="req-1", keys=[OffloadKey(b"hA")], block_ids=[0]
+            job_id=1,
+            kv_request_id="req-1",
+            keys=[OffloadKey(b"hA")],
+            block_ids=[0],
+            positions={},
         )
 
         sent_before = len(conn._sent)
         round_before = session._client._requests["req-1"].round_seq
         with caplog.at_level(logging.ERROR):
             session.request_blocks(
-                job_id=2, kv_request_id="req-1", keys=[OffloadKey(b"hA")], block_ids=[1]
+                job_id=2,
+                kv_request_id="req-1",
+                keys=[OffloadKey(b"hA")],
+                block_ids=[1],
+                positions={},
             )
 
         assert [
@@ -1910,6 +2020,7 @@ class TestLookupFlow:
                 kv_request_id="req-1",
                 keys=[OffloadKey(b"hA"), OffloadKey(b"hB")],
                 block_ids=[0, 1],
+                positions={},
             )
 
         assert [
@@ -2167,6 +2278,26 @@ class TestServerLookupHandling:
         cb.not_landing.add(key)
         _serve(session, cb)
         assert [c[1] for c in cb.calls if c[0] == "claim_hits"] == [(key,), (key,)]
+
+    @pytest.mark.parametrize(
+        ("positions", "expected"),
+        [([16, None], {OffloadKey(b"hA"): 16}), (None, {})],
+        ids=["positions", "absent"],
+    )
+    def test_fetch_positions_passed_to_claim_hits(self, positions, expected):
+        a, b = OffloadKey(b"hA"), OffloadKey(b"hB")
+        cb = FakeParent(stored={a: 1, b: 2})
+        session, conn, _ = _make_session()
+        _activate(session, conn)
+        _send_lookup(conn, "req-1", [a, b])
+        session.poll()
+        _serve(session, cb)
+
+        _fetch(conn, "req-1", [a, b], [10, 11], positions)
+        session.poll()
+        _serve(session, cb)
+
+        assert [c[3] for c in cb.calls if c[0] == "claim_hits"] == [expected]
 
     def test_finish_request_called_per_lookup_msg_not_per_kv_request_id(self):
         """Two LookupMsgs for the same kv_request_id get distinct ctxs
@@ -3457,6 +3588,7 @@ class TestBidirectional:
             kv_request_id="req-cli",
             keys=[OffloadKey(b"loaded")],
             block_ids=[3],
+            positions={},
         )
 
         # Both flows progress in the same poll.
@@ -3572,8 +3704,8 @@ class TestDisconnect:
     ):
         session, conn, _ = _make_session()
         _activate(session, conn)
-        session.request_blocks(7, "req-7", [OffloadKey(b"key")], [0])
-        session.request_blocks(8, "req-8", [OffloadKey(b"other")], [1])
+        session.request_blocks(7, "req-7", [OffloadKey(b"key")], [0], {})
+        session.request_blocks(8, "req-8", [OffloadKey(b"other")], [1], {})
         failure = None
         if terminal_type is AbortAckMsg:
             session.finish_request("req-7")
@@ -3614,7 +3746,7 @@ class TestDisconnect:
     def test_local_protocol_fault_rejects_buffered_success(self, peer_first):
         session, conn, _ = _make_session()
         _activate(session, conn)
-        session.request_blocks(7, "req-7", [OffloadKey(b"key")], [0])
+        session.request_blocks(7, "req-7", [OffloadKey(b"key")], [0], {})
         if peer_first:
             conn.enqueue({TYPE_KEY: DisconnectMsg.TYPE})
         conn.enqueue({TYPE_KEY: TransferDoneMsg.TYPE, TransferDoneMsg.SUCCESS: True})
@@ -3638,7 +3770,7 @@ class TestDisconnect:
     ):
         session, conn, _ = _make_session()
         _activate(session, conn)
-        session.request_blocks(7, "req-7", [OffloadKey(b"key")], [0])
+        session.request_blocks(7, "req-7", [OffloadKey(b"key")], [0], {})
         if finished:
             session.finish_request("req-7")
         if completion == "close":
@@ -3677,10 +3809,10 @@ class TestDisconnect:
     def test_finish_marks_buffered_result_before_request_id_reuse(self):
         session, conn, _ = _make_session()
         _activate(session, conn)
-        session.request_blocks(7, "req-7", [OffloadKey(b"old")], [0])
+        session.request_blocks(7, "req-7", [OffloadKey(b"old")], [0], {})
         session._client.on_transfer_done("req-7", success=False, round_seq=0)
         session.finish_request("req-7")
-        session.request_blocks(8, "req-7", [OffloadKey(b"new")], [1])
+        session.request_blocks(8, "req-7", [OffloadKey(b"new")], [1], {})
         loads = session.poll().loads
         assert len(loads) == 1 and loads[0].job_id == 7 and not loads[0].success
         assert loads[0].request_finished
@@ -3700,7 +3832,7 @@ class TestDisconnect:
         self, lookup_clock, finished, ack_before_poll, caplog
     ):
         session, conn, _ = _make_session()
-        session.request_blocks(7, "req-7", [OffloadKey(b"key")], [0])
+        session.request_blocks(7, "req-7", [OffloadKey(b"key")], [0], {})
         if finished:
             session.finish_request("req-7")
         else:
@@ -3716,7 +3848,7 @@ class TestDisconnect:
         if not finished:
             assert "queued fetch req-7" in caplog.text
         assert not session.has_pending_work
-        session.request_blocks(8, "req-7", [OffloadKey(b"replacement")], [1])
+        session.request_blocks(8, "req-7", [OffloadKey(b"replacement")], [1], {})
         if not ack_before_poll:
             _activate(session, conn)
         assert [
@@ -3742,8 +3874,8 @@ class TestDisconnect:
         if already_dead:
             _activate(session, conn)
             conn.mark_dead()
-        session.request_blocks(1, "req-1", [OffloadKey(b"first")], [0])
-        session.request_blocks(2, "req-2", [OffloadKey(b"second")], [1])
+        session.request_blocks(1, "req-1", [OffloadKey(b"first")], [0], {})
+        session.request_blocks(2, "req-2", [OffloadKey(b"second")], [1], {})
         if not already_dead:
             _activate(session, conn)
         lookup_clock.now = _PD_LOAD_TIMEOUT_S + 1
@@ -3771,8 +3903,8 @@ class TestDisconnect:
     def test_close_returns_pending_loads_and_stores(self):
         session, conn, _ = _make_session()
         _activate(session, conn)
-        session.request_blocks(1, "req-1", [OffloadKey(b"k")], [0])
-        session.request_blocks(2, "req-2", [OffloadKey(b"k")], [0])
+        session.request_blocks(1, "req-1", [OffloadKey(b"k")], [0], {})
+        session.request_blocks(2, "req-2", [OffloadKey(b"k")], [0], {})
         session.add_stored_blocks("req-srv", [OffloadKey(b"k")], [0], job_id=10)
         result = session.close()
         assert set(result.failed_jobs) == {1, 2}
@@ -3827,7 +3959,7 @@ class TestDisconnect:
 
         conn.fail_send = True
         # request_blocks flushes a FetchMsg synchronously via _do_send.
-        session.request_blocks(1, "req-1", [OffloadKey(b"k")], [0])
+        session.request_blocks(1, "req-1", [OffloadKey(b"k")], [0], {})
 
         assert not session.alive
 
@@ -3963,7 +4095,7 @@ class TestDispatchErrorHandling:
         """Same contract for a malformed TransferDoneMsg from the peer."""
         session, conn, _ = _make_session()
         _activate(session, conn)
-        session.request_blocks(7, "req-7", [OffloadKey(b"key")], [0])
+        session.request_blocks(7, "req-7", [OffloadKey(b"key")], [0], {})
         if already_dead:
             conn.mark_dead()
         conn.enqueue({TYPE_KEY: TransferDoneMsg.TYPE, TransferDoneMsg.SUCCESS: True})
@@ -4245,9 +4377,25 @@ class TestFetchMsgValidation:
     def test_valid_message_passes(self):
         FetchMsg.validate(self._valid_msg())
 
+    def test_positions_absent_accepted(self):
+        msg = self._valid_msg()
+        assert FetchMsg.POSITIONS not in msg
+        FetchMsg.validate(msg)
+
+    def test_positions_accepted(self):
+        msg = self._valid_msg()
+        msg[FetchMsg.POSITIONS] = [0, None]
+        FetchMsg.validate(msg)
+
     def test_length_mismatch(self):
         msg = self._valid_msg()
         msg[FetchMsg.BLOCK_INDEXES] = [0]
+        with pytest.raises(ValueError, match="length mismatch"):
+            FetchMsg.validate(msg)
+
+    def test_positions_length_mismatch(self):
+        msg = self._valid_msg()
+        msg[FetchMsg.POSITIONS] = [0]
         with pytest.raises(ValueError, match="length mismatch"):
             FetchMsg.validate(msg)
 
@@ -4255,6 +4403,13 @@ class TestFetchMsgValidation:
         msg = self._valid_msg()
         msg[FetchMsg.BLOCK_INDEXES] = [0, -1]
         with pytest.raises(ValueError, match="invalid index"):
+            FetchMsg.validate(msg)
+
+    @pytest.mark.parametrize("bad", [-1, "16"])
+    def test_invalid_position(self, bad):
+        msg = self._valid_msg()
+        msg[FetchMsg.POSITIONS] = [0, bad]
+        with pytest.raises(ValueError, match="invalid position"):
             FetchMsg.validate(msg)
 
 
@@ -4423,16 +4578,19 @@ class TestHandshakeDeadline:
 # ---------------------------------------------------------------------------
 
 
-def _fetch(conn: FakeConnection, kv_request_id: str, keys, idxs) -> None:
-    conn.enqueue(
-        {
-            TYPE_KEY: FetchMsg.TYPE,
-            FetchMsg.ROUND_SEQ: 0,
-            FetchMsg.KV_REQUEST_ID: kv_request_id,
-            FetchMsg.KEYS: keys,
-            FetchMsg.BLOCK_INDEXES: idxs,
-        }
-    )
+def _fetch(
+    conn: FakeConnection, kv_request_id: str, keys, idxs, positions=None
+) -> None:
+    msg = {
+        TYPE_KEY: FetchMsg.TYPE,
+        FetchMsg.ROUND_SEQ: 0,
+        FetchMsg.KV_REQUEST_ID: kv_request_id,
+        FetchMsg.KEYS: keys,
+        FetchMsg.BLOCK_INDEXES: idxs,
+    }
+    if positions is not None:
+        msg[FetchMsg.POSITIONS] = positions
+    conn.enqueue(msg)
 
 
 _STALL_S = 20.0

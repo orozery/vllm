@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import Future
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -267,10 +267,16 @@ class P2PSession:
         kv_request_id: str,
         keys: Sequence[OffloadKey],
         block_ids: Sequence[int],
+        positions: Mapping[OffloadKey, int],
     ) -> None:
         """Send fetch to the peer."""
         self._client.request_blocks(
-            job_id, kv_request_id, keys, block_ids, send_ready=self._send_ready
+            job_id,
+            kv_request_id,
+            keys,
+            block_ids,
+            positions,
+            send_ready=self._send_ready,
         )
 
     def add_stored_blocks(
@@ -597,6 +603,12 @@ class P2PSession:
                 for bh in msg[FetchMsg.KEYS]
             ]
             block_indexes = msg[FetchMsg.BLOCK_INDEXES]
+            raw_positions = msg.get(FetchMsg.POSITIONS)
+            positions = (
+                {key: pos for key, pos in zip(keys, raw_positions) if pos is not None}
+                if raw_positions is not None
+                else {}
+            )
             round_seq = msg[FetchMsg.ROUND_SEQ]
             # Run the server-role state machine inline as today —
             # add_fetch_demand records demand against any blocks we've
@@ -604,7 +616,9 @@ class P2PSession:
             # the manager (after poll() returns) can replay any parked
             # submit_store batches; their add_stored_blocks calls hit
             # the demand recorded here and submit transfers immediately.
-            self._server.on_fetch(kv_request_id, keys, block_indexes, round_seq)
+            self._server.on_fetch(
+                kv_request_id, keys, block_indexes, positions, round_seq
+            )
             self._new_fetch_ids.append(kv_request_id)
             if block_indexes:
                 self._terminal_fetch_ids.discard(kv_request_id)

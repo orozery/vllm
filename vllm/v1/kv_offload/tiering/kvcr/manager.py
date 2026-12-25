@@ -204,7 +204,7 @@ class _FrameworkPinAdapter:
             started = True
             # KVCR can only use a chunk that is already readable, so it never
             # promotes; the claim reports secondary-only keys as missing.
-            claim = parent.claim_hits(offload_keys, req_context, promote=False)
+            claim = parent.claim_hits(offload_keys, {}, req_context, promote=False)
             job = claim.job
             if job is None:
                 return None

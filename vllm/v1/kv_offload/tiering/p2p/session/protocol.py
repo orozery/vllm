@@ -194,6 +194,9 @@ class FetchMsg:
         KV_REQUEST_ID: Identifies this block transfer request.
         KEYS: List of block keys (OffloadKey bytes). May be empty.
         BLOCK_INDEXES: List of remote block indexes (same length as KEYS).
+        POSITIONS: Parallel list to KEYS: each key's end-token position
+            (non-negative int), or None when the client does not know it.
+            Absent on messages from peers predating the field.
         ROUND_SEQ: Lookup round this fetch closes. PD clients never probe
             and stay on their single round 0.
     """
@@ -202,6 +205,7 @@ class FetchMsg:
     KV_REQUEST_ID = "kv_request_id"
     KEYS = "keys"
     BLOCK_INDEXES = "block_indexes"
+    POSITIONS = "positions"
     ROUND_SEQ = "round_seq"
 
     @staticmethod
@@ -220,6 +224,16 @@ class FetchMsg:
         for idx in indexes:
             if not isinstance(idx, int) or idx < 0:
                 raise ValueError(f"block_indexes: invalid index {idx!r}")
+        if FetchMsg.POSITIONS in msg:
+            _require_list(msg, FetchMsg.POSITIONS)
+            positions = msg[FetchMsg.POSITIONS]
+            if len(positions) != len(keys):
+                raise ValueError(
+                    f"keys/positions length mismatch: {len(keys)} vs {len(positions)}"
+                )
+            for pos in positions:
+                if pos is not None and (not isinstance(pos, int) or pos < 0):
+                    raise ValueError(f"positions: invalid position {pos!r}")
 
 
 class LookupMsg:

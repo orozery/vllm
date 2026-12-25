@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -282,6 +282,7 @@ class ClientRole:
         kv_request_id: str,
         keys: Sequence[OffloadKey],
         block_ids: Sequence[int],
+        positions: Mapping[OffloadKey, int],
         send_ready: bool,
     ) -> None:
         """Send the FetchMsg closing the current lookup round.
@@ -334,6 +335,7 @@ class ClientRole:
             FetchMsg.KV_REQUEST_ID: kv_request_id,
             FetchMsg.KEYS: list(keys),
             FetchMsg.BLOCK_INDEXES: [int(idx) for idx in block_ids],
+            FetchMsg.POSITIONS: [positions.get(key) for key in keys],
             FetchMsg.ROUND_SEQ: round_seq,
         }
         st.loads[round_seq] = _InboundLoadState(
@@ -427,6 +429,7 @@ class ClientRole:
                     FetchMsg.KV_REQUEST_ID: kv_request_id,
                     FetchMsg.KEYS: [],
                     FetchMsg.BLOCK_INDEXES: [],
+                    FetchMsg.POSITIONS: [],
                     FetchMsg.ROUND_SEQ: st.round_seq,
                 }
             )
@@ -698,6 +701,7 @@ class ClientRole:
                     FetchMsg.KV_REQUEST_ID: req_id,
                     FetchMsg.KEYS: [],
                     FetchMsg.BLOCK_INDEXES: [],
+                    FetchMsg.POSITIONS: [],
                     FetchMsg.ROUND_SEQ: self._requests[req_id].round_seq,
                 }
             )
