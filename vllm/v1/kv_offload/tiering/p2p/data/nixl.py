@@ -2,19 +2,20 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """NixlTransport: Data-plane transport for RDMA-based KV block transfers via NIXL.
 
-Threading: the agent is reached from the scheduler thread and, when the tiering
-manager runs one, from its tier-poll thread. The manager's lock serializes
-them strictly -- one Python thread inside any agent call at a time, with a full
-memory barrier between.
+Threading: the agent is reached from the scheduler thread, the tier-poll
+thread and a registration worker. `_agent_lock` serializes agent calls, one
+call at a time. Transfer status checks run on a dedicated progress thread
+(`vllm-p2p-nixl-progress`), which checks every inflight handle while there is
+one and records each outcome in `_observed`; `poll()`, `poll_retired()` and
+`cancel(mode="wait")` read the recorded outcome instead of calling the agent,
+so they never advance transfers on the caller's thread. A handle is never
+released while a status check for it is in flight.
 
-That lock is the only protection, not a belt over NIXL's own. nixl_agent picks
-NIXL_THREAD_SYNC_STRICT only when `enable_listen` is set, which this transport
-does not set, so the agent runs with NIXL_THREAD_SYNC_NONE -- under which NIXL's
-internal agent lock compiles down to no-ops, leaving every agent entry point
-unguarded. So the manager lock must cover all of them, and the lifetime of every
-handle passed between calls. The exception is peer registration moved onto a
-worker thread, as NixlConnector's handshake executor does: it runs outside the
-lock and relies, like that connector, on NIXL tolerating it beside transfers.
+nixl_agent picks NIXL_THREAD_SYNC_STRICT only when `enable_listen` is set,
+which this transport does not set, so the agent runs with
+NIXL_THREAD_SYNC_NONE -- under which NIXL's internal agent lock compiles down
+to no-ops, leaving every agent entry point unguarded. `_agent_lock` therefore
+covers all of them, and the lifetime of every handle passed between calls.
 
 Serialized use from a second thread is supported (checked against NIXL 1.4.1
 sources): NIXL never creates its UCX worker in UCS_THREAD_MODE_SINGLE, the only
@@ -38,8 +39,10 @@ from __future__ import annotations
 import itertools
 import os
 import threading
+import time
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -95,6 +98,9 @@ _RESERVED_UCX_BACKEND_PARAMS = frozenset(
     {"engine_config", "num_threads", "num_workers"}
 )
 
+# Interval between periodic logs of `_agent_lock` waits while they occur.
+_LOCK_WAIT_LOG_INTERVAL_S = 10.0
+
 # ConnectMsg wire key of the UCX error handling mode — the one connect-compat
 # field this transport declares (see DataTransport.connect_compat_fields).
 UCX_ERROR_HANDLING_MODE_KEY = "ucx_error_handling_mode"
@@ -130,6 +136,15 @@ def _is_terminal_state_error(exc: Exception) -> bool:
     `_record_state_check_failure`), which bounds how long it stays.
     """
     return _peer_fault_status(exc) == "NIXL_ERR_REMOTE_DISCONNECT"
+
+
+def _is_terminal_outcome(outcome: str | Exception | None) -> bool:
+    """True if an observed status check ended the transfer."""
+    if outcome is None:
+        return False
+    if isinstance(outcome, Exception):
+        return _is_terminal_state_error(outcome)
+    return outcome not in ("PROC", "PEND")
 
 
 class _Inflight(NamedTuple):
@@ -195,8 +210,23 @@ class NixlTransport(DataTransport):
         self._local_dlist: Any = None
         self._remote_dlists: dict[str, object] = {}
         self._peer_nixl_names: dict[str, str] = {}
+        # Serializes every agent call after _init().
+        self._agent_lock = threading.Lock()
+        # Guards _inflight, _observed and _checking against the progress thread.
+        self._state_lock = threading.Lock()
+        self._state_cond = threading.Condition(self._state_lock)
         # transfer_id → _Inflight(peer_id, handle).
         self._inflight: dict[int, _Inflight] = {}
+        # transfer_id → last outcome recorded by the progress thread.
+        self._observed: dict[int, str | Exception] = {}
+        # transfer_ids currently inside check_xfer_state.
+        self._checking: set[int] = set()
+        self._progress_wake = threading.Event()
+        self._progress_stop = threading.Event()
+        self._progress_thread: threading.Thread | None = None
+        # Per-thread [wait_ns, calls, max_ns] for _agent_lock acquisition.
+        self._agent_lock_wait: dict[str, list[int]] = {}
+        self._agent_lock_wait_logged = time.monotonic()
         self._next_id = itertools.count()
         # peer_id → transfer-scope failures since its last success.
         self._peer_strikes: dict[str, int] = {}
@@ -352,10 +382,17 @@ class NixlTransport(DataTransport):
         logger.info(
             "NixlTransport %s: registered %d blocks", self._agent_name, self._num_blocks
         )
+        self._progress_thread = threading.Thread(
+            target=self._progress_loop,
+            name="vllm-p2p-nixl-progress",
+            daemon=True,
+        )
+        self._progress_thread.start()
 
     def get_agent_metadata(self) -> bytes:
         assert self._agent is not None
-        return self._agent.get_agent_metadata()
+        with self._agent_held():
+            return self._agent.get_agent_metadata()
 
     # ------------------------------------------------------------------
     # Peer management
@@ -408,10 +445,11 @@ class NixlTransport(DataTransport):
         # a reconnected session under the same peer_id never sees them, and
         # keep the remote handles they were prepped against until they end.
         retired: set[int] = set()
-        for tid, entry in self._inflight.items():
-            if entry.peer_id == peer_id and not entry.retired:
-                self._inflight[tid] = entry._replace(retired=True)
-                retired.add(tid)
+        with self._state_lock:
+            for tid, entry in self._inflight.items():
+                if entry.peer_id == peer_id and not entry.retired:
+                    self._inflight[tid] = entry._replace(retired=True)
+                    retired.add(tid)
         if retired:
             self._deferred_remote.append((peer_id, dlist, nixl_name, retired))
             return
@@ -439,13 +477,16 @@ class NixlTransport(DataTransport):
         scheduler thread for exactly as long as the registration it is
         meant to move off that thread.
         """
-        nixl_name = self._agent.add_remote_agent(agent_metadata)
+        with self._agent_held():
+            nixl_name = self._agent.add_remote_agent(agent_metadata)
         try:
             block_descs = [
                 (base_addr + i * block_len, block_len, 0) for i in range(num_blocks)
             ]
-            xfer_dlist = self._agent.get_xfer_descs(block_descs, mem_type="DRAM")
-            remote_dlist = self._agent.prep_xfer_dlist(nixl_name, xfer_dlist)
+            with self._agent_held():
+                xfer_dlist = self._agent.get_xfer_descs(block_descs, mem_type="DRAM")
+            with self._agent_held():
+                remote_dlist = self._agent.prep_xfer_dlist(nixl_name, xfer_dlist)
         except Exception:
             # All builds run on the single-worker _reg_executor, so another
             # registration cannot acquire this name between check and release.
@@ -498,7 +539,8 @@ class NixlTransport(DataTransport):
         """
         if dlist is not None:
             try:
-                self._agent.release_dlist_handle(dlist)
+                with self._agent_held():
+                    self._agent.release_dlist_handle(dlist)
             except Exception as exc:
                 logger.warning(
                     "NixlTransport %s: releasing dlist handle for peer=%s failed: %s",
@@ -508,7 +550,8 @@ class NixlTransport(DataTransport):
                 )
         if nixl_name:
             try:
-                self._agent.remove_remote_agent(nixl_name)
+                with self._agent_held():
+                    self._agent.remove_remote_agent(nixl_name)
             except Exception as exc:
                 logger.warning(
                     "NixlTransport %s: removing remote agent for peer=%s failed: %s",
@@ -553,12 +596,14 @@ class NixlTransport(DataTransport):
         remote_arr = np.asarray(remote_idxs, dtype=np.int32)
         handle = None
         try:
-            handle = self._agent.make_prepped_xfer(
-                "WRITE", self._local_dlist, local_arr, remote_dlist, remote_arr
-            )
+            with self._agent_held():
+                handle = self._agent.make_prepped_xfer(
+                    "WRITE", self._local_dlist, local_arr, remote_dlist, remote_arr
+                )
             # transfer() reports a failed post as "ERR" instead of raising.
-            if self._agent.transfer(handle) == "ERR":
-                raise RuntimeError("transfer() posted with status ERR")
+            with self._agent_held():
+                if self._agent.transfer(handle) == "ERR":
+                    raise RuntimeError("transfer() posted with status ERR")
         except Exception as exc:
             logger.warning(
                 "NixlTransport %s: write_blocks failed for peer=%s: %s",
@@ -571,7 +616,9 @@ class NixlTransport(DataTransport):
             self._record_failure(peer_id, exc)
             return None
         transfer_id = next(self._next_id)
-        self._inflight[transfer_id] = _Inflight(peer_id, handle)
+        with self._state_lock:
+            self._inflight[transfer_id] = _Inflight(peer_id, handle)
+        self._progress_wake.set()
         return transfer_id
 
     def poll(self, peer_id: str | None = None) -> PollResult:
@@ -596,58 +643,70 @@ class NixlTransport(DataTransport):
         # the success "between" its peer's earlier failures.
         succeeded: set[str] | None = None
         failures: list[tuple[str, str]] | None = None
+        handles_to_release: list[object] = []
 
-        for transfer_id, entry in self._inflight.items():
-            if entry.retired or (peer_id is not None and entry.peer_id != peer_id):
-                continue
-            try:
-                state = self._agent.check_xfer_state(entry.handle)
-            except Exception as exc:
-                # A check that keeps raising warns once, then at debug.
-                (logger.debug if entry.struck else logger.warning)(
-                    "NixlTransport %s: check_xfer_state failed for transfer_id=%d: %s",
-                    self._agent_name,
-                    transfer_id,
-                    exc,
-                )
-                if not entry.struck:
-                    self._record_state_check_failure(entry.peer_id, exc)
-                    entry = self._inflight[transfer_id] = entry._replace(struck=True)
-                if not _is_terminal_state_error(exc):
-                    # Kept: the WRITE may still be landing. Its peer is now
-                    # faulted, so the session disconnects once this drains
-                    # or at its drain cap, and the teardown reclaims it.
+        with self._state_cond:
+            for transfer_id, entry in list(self._inflight.items()):
+                if entry.retired or (peer_id is not None and entry.peer_id != peer_id):
                     continue
-                state = "ERR"
-            if state == "DONE":
-                if done_ids is None:
-                    done_ids = []
-                done_ids.append(transfer_id)
-                if succeeded is None:
-                    succeeded = set()
-                succeeded.add(entry.peer_id)
-            elif state not in ("PROC", "PEND"):
-                if failed_ids is None:
-                    failed_ids = []
-                failed_ids.append(transfer_id)
-                if not entry.struck:
-                    if failures is None:
-                        failures = []
-                    failures.append((entry.peer_id, f"state {state}"))
+                if transfer_id in self._checking:
+                    continue
+                outcome = self._observed.get(transfer_id)
+                if isinstance(outcome, Exception):
+                    exc = outcome
+                    # A check that keeps raising warns once, then at debug.
+                    (logger.debug if entry.struck else logger.warning)(
+                        "NixlTransport %s: check_xfer_state failed for "
+                        "transfer_id=%d: %s",
+                        self._agent_name,
+                        transfer_id,
+                        exc,
+                    )
+                    if not entry.struck:
+                        self._record_state_check_failure(entry.peer_id, exc)
+                        entry = self._inflight[transfer_id] = entry._replace(
+                            struck=True
+                        )
+                    if not _is_terminal_state_error(exc):
+                        # Kept: the WRITE may still be landing. Its peer is now
+                        # faulted, so the session disconnects once this drains
+                        # or at its drain cap, and the teardown reclaims it.
+                        continue
+                    state = "ERR"
+                elif outcome is None:
+                    state = "PROC"
+                else:
+                    state = outcome
+                if state == "DONE":
+                    if done_ids is None:
+                        done_ids = []
+                    done_ids.append(transfer_id)
+                    if succeeded is None:
+                        succeeded = set()
+                    succeeded.add(entry.peer_id)
+                elif state not in ("PROC", "PEND"):
+                    if failed_ids is None:
+                        failed_ids = []
+                    failed_ids.append(transfer_id)
+                    if not entry.struck:
+                        if failures is None:
+                            failures = []
+                        failures.append((entry.peer_id, f"state {state}"))
 
-        for pid in succeeded or ():
-            self._peer_strikes.pop(pid, None)
-        for pid, cause in failures or ():
-            self._record_transfer_failure(pid, cause)
+            for pid in succeeded or ():
+                self._peer_strikes.pop(pid, None)
+            for pid, cause in failures or ():
+                self._record_transfer_failure(pid, cause)
 
-        if done_ids is None and failed_ids is None:
-            return self._poll_result(peer_id, None, None)
+            if done_ids is None and failed_ids is None:
+                return self._poll_result(peer_id, None, None)
 
-        handles_to_release = []
-        for tid in done_ids or ():
-            handles_to_release.append(self._inflight.pop(tid).handle)
-        for tid in failed_ids or ():
-            handles_to_release.append(self._inflight.pop(tid).handle)
+            for tid in done_ids or ():
+                handles_to_release.append(self._inflight.pop(tid).handle)
+                self._observed.pop(tid, None)
+            for tid in failed_ids or ():
+                handles_to_release.append(self._inflight.pop(tid).handle)
+                self._observed.pop(tid, None)
         self._release_handles(handles_to_release)
 
         return self._poll_result(peer_id, done_ids, failed_ids)
@@ -677,20 +736,28 @@ class NixlTransport(DataTransport):
         its retired transfers remain.
         """
         stopped: list[int] = []
-        for tid, entry in self._inflight.items():
-            if not entry.retired:
-                continue
-            try:
-                state = self._agent.check_xfer_state(entry.handle)
-            except Exception as exc:
-                if not _is_terminal_state_error(exc):
+        handles_to_release: list[object] = []
+        with self._state_cond:
+            for tid, entry in list(self._inflight.items()):
+                if not entry.retired or tid in self._checking:
                     continue
-                state = "ERR"
-            if state not in ("PROC", "PEND"):
-                stopped.append(tid)
-        if not stopped:
-            return []
-        self._release_handles([self._inflight.pop(tid).handle for tid in stopped])
+                outcome = self._observed.get(tid)
+                if isinstance(outcome, Exception):
+                    if not _is_terminal_state_error(outcome):
+                        continue
+                    state = "ERR"
+                elif outcome is None:
+                    state = "PROC"
+                else:
+                    state = outcome
+                if state not in ("PROC", "PEND"):
+                    stopped.append(tid)
+            if not stopped:
+                return []
+            for tid in stopped:
+                handles_to_release.append(self._inflight.pop(tid).handle)
+                self._observed.pop(tid, None)
+        self._release_handles(handles_to_release)
         self._release_deferred_remote()
         return stopped
 
@@ -701,10 +768,12 @@ class NixlTransport(DataTransport):
 
     def _release_deferred_remote(self) -> None:
         pending: list[_DeferredRemote] = []
+        with self._state_lock:
+            inflight = set(self._inflight)
         for peer_id, dlist, nixl_name, tids in self._deferred_remote:
-            tids &= self._inflight.keys()
-            if tids:
-                pending.append((peer_id, dlist, nixl_name, tids))
+            remaining = tids & inflight
+            if remaining:
+                pending.append((peer_id, dlist, nixl_name, remaining))
             elif self._agent is not None:
                 self._release_remote_handles(peer_id, dlist, nixl_name)
         self._deferred_remote = pending
@@ -727,22 +796,30 @@ class NixlTransport(DataTransport):
         `_is_terminal_state_error`).
         """
         if mode == "immediate":
-            handles = [
-                self._inflight.pop(tid).handle
-                for tid in transfer_ids
-                if tid in self._inflight
-            ]
+            handles: list[object] = []
+            with self._state_cond:
+                for tid in transfer_ids:
+                    while tid in self._checking:
+                        self._state_cond.wait()
+                    entry = self._inflight.pop(tid, None)
+                    if entry is not None:
+                        handles.append(entry.handle)
+                        self._observed.pop(tid, None)
             self._release_handles(handles)
             return []
 
         still_inflight: list[int] = []
         for tid in transfer_ids:
-            entry = self._inflight.get(tid)
-            if entry is None:
-                continue
-            try:
-                state = self._agent.check_xfer_state(entry.handle)
-            except Exception as exc:
+            with self._state_lock:
+                entry = self._inflight.get(tid)
+                if entry is None:
+                    continue
+                if tid in self._checking:
+                    still_inflight.append(tid)
+                    continue
+                outcome = self._observed.get(tid)
+            if isinstance(outcome, Exception):
+                exc = outcome
                 logger.debug(
                     "NixlTransport %s: cancel state check failed for "
                     "transfer_id=%d: %s",
@@ -757,13 +834,17 @@ class NixlTransport(DataTransport):
                 # The handle may no longer be releasable; it is terminal
                 # either way, so drop it instead of retrying forever.
                 self._release_handles([entry.handle])
-                del self._inflight[tid]
+                with self._state_lock:
+                    self._inflight.pop(tid, None)
+                    self._observed.pop(tid, None)
                 continue
+            state = "PROC" if outcome is None else outcome
             if state in ("PROC", "PEND"):
                 still_inflight.append(tid)
                 continue
             try:
-                self._agent.release_xfer_handle(entry.handle)
+                with self._agent_held():
+                    self._agent.release_xfer_handle(entry.handle)
             except Exception as exc:
                 logger.debug(
                     "NixlTransport %s: cancel pending for transfer_id=%d: %s",
@@ -773,7 +854,9 @@ class NixlTransport(DataTransport):
                 )
                 still_inflight.append(tid)
                 continue
-            del self._inflight[tid]
+            with self._state_lock:
+                self._inflight.pop(tid, None)
+                self._observed.pop(tid, None)
         return still_inflight
 
     # ------------------------------------------------------------------
@@ -784,24 +867,127 @@ class NixlTransport(DataTransport):
         # Stop accepting registrations and let any in-flight one finish
         # before the agent goes away underneath it.
         self._reg_executor.shutdown(wait=True)
+        self._stop_progress_thread()
         if self._agent is None:
             return
-        self._release_handles([entry.handle for entry in self._inflight.values()])
-        self._inflight.clear()
+        with self._state_lock:
+            handles = [entry.handle for entry in self._inflight.values()]
+            self._inflight.clear()
+            self._observed.clear()
+        self._release_handles(handles)
         self._release_deferred_remote()
         for peer_id in list(self._remote_dlists):
             self.remove_remote_peer(peer_id)
         if self._local_dlist is not None:
-            self._agent.release_dlist_handle(self._local_dlist)
+            with self._agent_held():
+                self._agent.release_dlist_handle(self._local_dlist)
             self._local_dlist = None
         if self._reg is not None:
-            self._agent.deregister_memory(self._reg)
+            with self._agent_held():
+                self._agent.deregister_memory(self._reg)
             self._reg = None
         self._agent = None
+        self._log_agent_lock_wait()
 
     # ------------------------------------------------------------------
     # Internal
     # ------------------------------------------------------------------
+
+    def _stop_progress_thread(self) -> None:
+        self._progress_stop.set()
+        self._progress_wake.set()
+        thread = self._progress_thread
+        if thread is not None:
+            thread.join()
+            self._progress_thread = None
+
+    def _progress_loop(self) -> None:
+        while not self._progress_stop.is_set():
+            if self._check_inflight_once():
+                continue
+            self._progress_wake.clear()
+            with self._state_lock:
+                if self._has_checkable_locked():
+                    continue
+            self._progress_wake.wait()
+
+    def _has_checkable_locked(self) -> bool:
+        return any(
+            tid not in self._checking
+            and not _is_terminal_outcome(self._observed.get(tid))
+            for tid in self._inflight
+        )
+
+    def _check_inflight_once(self) -> bool:
+        """One status-check sweep over the inflight transfers.
+
+        Returns True if any transfer was checked. A transfer with a terminal
+        observed outcome is left alone until poll() or cancel() drains it,
+        so its handle is never checked and released concurrently.
+        """
+        with self._state_lock:
+            batch = [
+                (tid, entry.handle)
+                for tid, entry in self._inflight.items()
+                if tid not in self._checking
+                and not _is_terminal_outcome(self._observed.get(tid))
+            ]
+            for tid, _ in batch:
+                self._checking.add(tid)
+        if not batch:
+            return False
+        for tid, handle in batch:
+            try:
+                with self._agent_held():
+                    outcome: str | Exception = self._agent.check_xfer_state(handle)
+            except Exception as exc:
+                outcome = exc
+            with self._state_lock:
+                self._checking.discard(tid)
+                if tid in self._inflight:
+                    self._observed[tid] = outcome
+                self._state_cond.notify_all()
+        return True
+
+    @contextmanager
+    def _agent_held(self):
+        start_ns = time.perf_counter_ns()
+        self._agent_lock.acquire()
+        wait_ns = time.perf_counter_ns() - start_ns
+        try:
+            yield
+        finally:
+            self._agent_lock.release()
+            self._note_agent_lock_wait(wait_ns)
+
+    def _note_agent_lock_wait(self, wait_ns: int) -> None:
+        if not wait_ns:
+            return
+        name = threading.current_thread().name
+        stats = self._agent_lock_wait.get(name)
+        if stats is None:
+            stats = self._agent_lock_wait[name] = [0, 0, 0]
+        stats[0] += wait_ns
+        stats[1] += 1
+        if wait_ns > stats[2]:
+            stats[2] = wait_ns
+        now = time.monotonic()
+        if now - self._agent_lock_wait_logged >= _LOCK_WAIT_LOG_INTERVAL_S:
+            self._agent_lock_wait_logged = now
+            self._log_agent_lock_wait()
+
+    def _log_agent_lock_wait(self) -> None:
+        if not self._agent_lock_wait:
+            return
+        summary = {
+            name: {
+                "calls": stats[1],
+                "wait_ms": round(stats[0] / 1e6, 3),
+                "max_ms": round(stats[2] / 1e6, 3),
+            }
+            for name, stats in self._agent_lock_wait.items()
+        }
+        logger.info("NixlTransport %s: AGENT_LOCK_WAIT %s", self._agent_name, summary)
 
     def _record_failure(self, peer_id: str, exc: Exception) -> None:
         """Classify a NIXL exception: a peer fault, or one strike."""
@@ -851,7 +1037,8 @@ class NixlTransport(DataTransport):
             return
         for handle in handles:
             try:
-                self._agent.release_xfer_handle(handle)
+                with self._agent_held():
+                    self._agent.release_xfer_handle(handle)
             except Exception as exc:
                 logger.warning(
                     "NixlTransport %s: release_xfer_handle failed: %s",

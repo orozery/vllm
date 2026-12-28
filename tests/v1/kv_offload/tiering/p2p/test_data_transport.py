@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ctypes
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
@@ -18,6 +19,24 @@ from vllm.v1.kv_offload.tiering.p2p.data.nixl import (
     UCX_ERROR_HANDLING_MODE_KEY,
     NixlTransport,
 )
+
+
+def _check(transport: NixlTransport, tid: int) -> None:
+    """Record one status-check outcome for *tid*.
+
+    Without a live progress thread (the mocked-agent transports), drive the
+    same per-sweep check the progress thread runs; with one, wait for it.
+    """
+    if transport._progress_thread is None:
+        transport._check_inflight_once()
+        return
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        with transport._state_lock:
+            if tid in transport._observed:
+                return
+        time.sleep(0.001)
+    raise AssertionError(f"no outcome recorded for transfer {tid}")
 
 
 class nixlRemoteDisconnectError(Exception):  # noqa: N801
@@ -117,6 +136,7 @@ class TestNixlRegistrationRollback:
                 assert registered == {"peer"}
                 transfer = transport.write_blocks("peer:1", [0], [1])
                 assert transfer is not None
+                _check(transport, transfer)
                 assert transfer in transport.poll().done
             finally:
                 release_old.set()
@@ -152,6 +172,7 @@ class TestNixlRegistrationRollback:
             result.result(timeout=5)
         transfer = transport.write_blocks("peer:1", [0], [1])
         assert transfer is not None
+        _check(transport, transfer)
         assert transfer in transport.poll().done
         transport.remove_remote_peer("peer:1")
         assert registered == {"healthy"}
@@ -171,6 +192,7 @@ class TestNixlRegistrationRollback:
         assert registered == {"peer"}
         transfer = transport.write_blocks("peer:1", [0], [1])
         assert transfer is not None
+        _check(transport, transfer)
         assert transfer in transport.poll().done
 
     @pytest.mark.parametrize("stage", ["get_xfer_descs", "prep_xfer_dlist"])
@@ -431,6 +453,7 @@ class TestNixlTransportWithMockedAgent:
 
         # Simulate completion
         transport._agent.check_xfer_state.return_value = "DONE"
+        _check(transport, tid)
         result = transport.poll()
 
         assert tid in result.done
@@ -446,6 +469,7 @@ class TestNixlTransportWithMockedAgent:
         tid = transport.write_blocks("peer:1", [0], [1])
 
         transport._agent.check_xfer_state.return_value = "ERR"
+        _check(transport, tid)
         result = transport.poll()
 
         assert result.done == ()
@@ -456,14 +480,16 @@ class TestNixlTransportWithMockedAgent:
         transport = self._make_transport()
         transport.add_remote_peer("peer:1", b"meta", 0x1000, 8, 1024)
 
-        transport.write_blocks("peer:1", [0], [1])
+        tid = transport.write_blocks("peer:1", [0], [1])
 
         transport._agent.check_xfer_state.return_value = "PROC"
+        _check(transport, tid)
         result = transport.poll()
         assert result.done == ()
         assert result.failed == ()
 
         transport._agent.check_xfer_state.return_value = "PEND"
+        _check(transport, tid)
         result = transport.poll()
         assert result.done == ()
         assert result.failed == ()
@@ -484,6 +510,8 @@ class TestNixlTransportWithMockedAgent:
         tid1 = transport.write_blocks("peer:1", [0], [1])
         tid2 = transport.write_blocks("peer:2", [2], [3])
         transport._agent.check_xfer_state.return_value = "DONE"
+        _check(transport, tid1)
+        _check(transport, tid2)
 
         # Polling peer:1 must not consume peer:2's completed transfer.
         result = transport.poll(peer_id="peer:1")
@@ -526,6 +554,7 @@ class TestNixlTransportWithMockedAgent:
         assert tid in transport._inflight
 
         transport._agent.check_xfer_state.return_value = state
+        _check(transport, tid)
         result = transport.cancel([tid], mode="wait")
         assert result == []
         assert tid not in transport._inflight
@@ -541,6 +570,7 @@ class TestNixlTransportWithMockedAgent:
         tid = transport.write_blocks("peer:1", [0], [1])
         assert tid is not None
         transport._agent.check_xfer_state.return_value = state
+        _check(transport, tid)
 
         assert transport.cancel([tid], mode="wait") == [tid]
         assert tid in transport._inflight
@@ -554,6 +584,7 @@ class TestNixlTransportWithMockedAgent:
         tid = transport.write_blocks("peer:1", [0], [1])
         assert tid is not None
         transport._agent.check_xfer_state.side_effect = RuntimeError("NOT_FOUND")
+        _check(transport, tid)
 
         assert transport.cancel([tid], mode="wait") == [tid]
         assert tid in transport._inflight
@@ -569,6 +600,7 @@ class TestNixlTransportWithMockedAgent:
         assert tid is not None
         transport._agent.check_xfer_state.side_effect = _remote_disconnect()
         transport._agent.release_xfer_handle.side_effect = RuntimeError("gone")
+        _check(transport, tid)
 
         assert transport.cancel([tid], mode="wait") == []
         assert tid not in transport._inflight
@@ -591,6 +623,7 @@ class TestNixlTransportWithMockedAgent:
 
         tid = transport.write_blocks("peer:1", [0], [1])
         transport._agent.check_xfer_state.side_effect = exc
+        _check(transport, tid)
 
         result = transport.poll()
         assert result.done == ()
@@ -603,6 +636,7 @@ class TestNixlTransportWithMockedAgent:
 
         tid = transport.write_blocks("peer:1", [0], [1])
         transport._agent.check_xfer_state.side_effect = RuntimeError("NOT_FOUND")
+        _check(transport, tid)
 
         assert transport.poll() == PollResult(done=(), failed=())
         assert tid in transport._inflight
@@ -618,6 +652,7 @@ class TestNixlTransportWithMockedAgent:
         transport._agent.release_xfer_handle.side_effect = RuntimeError(
             "NIXL_ERR_REPOST_ACTIVE"
         )
+        _check(transport, tid)
 
         result = transport.cancel([tid], mode="wait")
         assert result == [tid]
@@ -636,6 +671,7 @@ class TestNixlTransportWithMockedAgent:
 
         transport._agent.release_xfer_handle.side_effect = None
         transport._agent.check_xfer_state.return_value = "DONE"
+        _check(transport, tid)
 
         result = transport.poll()
         assert tid in result.done
@@ -762,6 +798,7 @@ class TestNixlPeerFaults:
         transfer-scope failure (NIXL 1.5.0 raises instead; see below)."""
         tid = transport.write_blocks(peer_id, [0], [1])
         transport._agent.check_xfer_state.return_value = "ERR"
+        _check(transport, tid)
         result = transport.poll(peer_id=peer_id)
         assert tid in result.failed
         return result
@@ -782,8 +819,9 @@ class TestNixlPeerFaults:
         transport = self._make_transport()
         self._fail_one(transport)
         self._fail_one(transport)
-        transport.write_blocks("peer:1", [0], [1])
+        tid = transport.write_blocks("peer:1", [0], [1])
         transport._agent.check_xfer_state.return_value = "DONE"
+        _check(transport, tid)
         transport.poll(peer_id="peer:1")
         self._fail_one(transport)
         assert self._fail_one(transport).peer_fault is None
@@ -799,6 +837,7 @@ class TestNixlPeerFaults:
         transport = self._make_transport()
         tid = transport.write_blocks("peer:1", [0], [1])
         transport._agent.check_xfer_state.side_effect = _remote_disconnect()
+        _check(transport, tid)
         result = transport.poll(peer_id="peer:1")
         assert tid in result.failed
         assert result.peer_fault == "NIXL_ERR_REMOTE_DISCONNECT"
@@ -808,6 +847,7 @@ class TestNixlPeerFaults:
         tid = transport.write_blocks("peer:1", [0], [1])
         assert tid is not None
         transport._agent.check_xfer_state.side_effect = _remote_disconnect()
+        _check(transport, tid)
         assert transport.cancel([tid], mode="wait") == []
         transport._agent.check_xfer_state.side_effect = None
         fault = transport.poll(peer_id="peer:1").peer_fault
@@ -841,6 +881,7 @@ class TestNixlPeerFaults:
         transport._agent.check_xfer_state.side_effect = nixlBackendError(
             "NIXL_ERR_BACKEND"
         )
+        _check(transport, tid)
         for _ in range(3):
             result = transport.poll(peer_id="peer:1")
             assert result.failed == ()
@@ -852,9 +893,11 @@ class TestNixlPeerFaults:
 
     def test_raise_faults_despite_a_success_in_the_batch(self):
         transport = self._make_transport()
-        self._distinct_handles(
+        tids = self._distinct_handles(
             transport, ["DONE", nixlBackendError("NIXL_ERR_BACKEND"), "DONE"]
         )
+        for tid in tids:
+            _check(transport, tid)
         result = transport.poll(peer_id="peer:1")
         assert len(result.done) == 2
         assert result.peer_fault is not None
@@ -884,6 +927,8 @@ class TestNixlPeerFaults:
         self._fail_one(transport)
         # The ERR is the oldest transfer, so it is iterated first.
         tids = self._distinct_handles(transport, ["ERR", "DONE", "DONE", "DONE"])
+        for tid in tids:
+            _check(transport, tid)
         result = transport.poll(peer_id="peer:1")
         assert result.failed == [tids[0]]
         assert sorted(result.done) == sorted(tids[1:])
@@ -892,7 +937,9 @@ class TestNixlPeerFaults:
 
     def test_batch_of_failures_still_faults_despite_a_success(self):
         transport = self._make_transport()
-        self._distinct_handles(transport, ["ERR", "ERR", "ERR", "DONE"])
+        tids = self._distinct_handles(transport, ["ERR", "ERR", "ERR", "DONE"])
+        for tid in tids:
+            _check(transport, tid)
         assert transport.poll(peer_id="peer:1").peer_fault is not None
 
     def test_not_found_state_check_keeps_the_transfer(self):
@@ -903,6 +950,7 @@ class TestNixlPeerFaults:
         transport._agent.check_xfer_state.side_effect = nixlNotFoundError(
             "NIXL_ERR_NOT_FOUND"
         )
+        _check(transport, tid)
         result = transport.poll(peer_id="peer:1")
         assert result.failed == ()
         assert result.peer_fault == "NIXL_ERR_NOT_FOUND"
@@ -915,6 +963,7 @@ class TestNixlPeerFaults:
         transport._agent.check_xfer_state.side_effect = nixlNotFoundError(
             "NIXL_ERR_NOT_FOUND"
         )
+        _check(transport, tid)
         assert transport.cancel([tid], mode="wait") == [tid]
         assert tid in transport._inflight
         transport._agent.check_xfer_state.side_effect = None
@@ -926,10 +975,11 @@ class TestNixlPeerFaults:
             nixl_module.logger, "warning", lambda msg, *a, **k: warnings.append(msg)
         )
         transport = self._make_transport()
-        transport.write_blocks("peer:1", [0], [1])
+        tid = transport.write_blocks("peer:1", [0], [1])
         transport._agent.check_xfer_state.side_effect = nixlBackendError(
             "NIXL_ERR_BACKEND"
         )
+        _check(transport, tid)
         for _ in range(5):
             transport.poll(peer_id="peer:1")
         assert sum("check_xfer_state failed" in w for w in warnings) == 1
@@ -951,6 +1001,7 @@ class TestNixlPeerFaults:
         assert not transport.poll(peer_id="peer:1").done
         assert not transport.poll().done
         assert tid in transport._inflight
+        _check(transport, tid)
 
         assert transport.poll_retired() == [tid]
         assert tid not in transport._inflight
@@ -967,6 +1018,7 @@ class TestNixlPeerFaults:
         tid = transport.write_blocks("peer:1", [0], [1])
         transport.remove_remote_peer("peer:1")
         transport._agent.check_xfer_state.return_value = state
+        _check(transport, tid)
 
         assert transport.poll_retired() == []
         assert tid in transport._inflight
@@ -979,8 +1031,10 @@ class TestNixlPeerFaults:
         tid = transport.write_blocks("peer:1", [0], [1])
         transport.remove_remote_peer("peer:1")
         transport._agent.check_xfer_state.side_effect = nixlNotFoundError("gone")
+        _check(transport, tid)
         assert transport.poll_retired() == []
         transport._agent.check_xfer_state.side_effect = _remote_disconnect()
+        _check(transport, tid)
         assert transport.poll_retired() == [tid]
         assert "peer:1" not in transport._peer_faults
 
