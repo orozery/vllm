@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from functools import cached_property
 from typing import Any
 
@@ -300,6 +300,10 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
                 return block_ids
 
             self.connector_scheduler.bind_cached_block_ids(cached_block_ids)
+
+    def bind_engine_wakeup(self, wakeup: Callable[[], None]) -> None:
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.bind_engine_wakeup(wakeup)
 
     def reset_cache(self) -> bool | None:
         assert self.connector_scheduler is not None

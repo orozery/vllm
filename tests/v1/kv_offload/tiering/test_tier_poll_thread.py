@@ -27,6 +27,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
     ReqContext,
     ScheduleEndContext,
+    StoreTrigger,
 )
 from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
 from vllm.v1.kv_offload.tiering.base import (
@@ -432,25 +433,29 @@ def _multi_tier_manager(primary, tier_cls, second_cls, manager_lock, **kwargs):
     )
 
 
-def test_multi_tier_manager_keeps_the_engine_stepping_while_idle(manager_lock):
-    """With more than one secondary tier, a polled tier must keep the engine
-    stepping even when idle.
+def test_multi_tier_manager_with_parent_parks_when_idle(manager_lock):
+    """With a parent to wake, a quiescent multi-tier manager goes idle.
 
     A tier-poll round can serve a peer whose claim promotes a chunk out of
-    another secondary tier. poll_tiers() never flushes promotions and only a
-    scheduler step collects their completions, so if the engine parked it would
-    never take that step and the load would strand. has_pending_work() is
-    consulted before the park, so it must stay True here.
+    another secondary tier, but that work is reported through request_step()
+    only while it exists, so has_pending_work() is False when nothing is
+    queued.
     """
     num_chunks = 8
     primary = CPUPrimaryTierOffloadingManager(
         num_chunks=num_chunks,
         mmap_region=_mock_mmap_region(num_chunks),
     )
-    manager = _multi_tier_manager(primary, _FakeTier, _HitTier, manager_lock)
+    parent = _RecordingParent()
+    manager = _multi_tier_manager(
+        primary, _FakeTier, _HitTier, manager_lock, offloading_parent=parent
+    )
+    tier = manager.secondary_tiers[0]
     try:
-        assert manager._tier_poll_thread is not None
-        assert manager.has_pending_work() is True
+        assert tier.served.wait(_SETTLE_S)
+        with manager.lock:
+            assert manager.has_pending_work() is False
+            assert parent.step_requests == 0
     finally:
         manager.shutdown()
 
@@ -458,9 +463,8 @@ def test_multi_tier_manager_keeps_the_engine_stepping_while_idle(manager_lock):
 def test_two_polled_tiers_keep_the_engine_stepping_while_idle(manager_lock):
     """Two polled tiers strand the same way as one polled plus one unpolled.
 
-    A serve on the first can promote out of the second, and poll_tiers() never
-    flushes it, so the keep-alive cannot key on the promoted tier being
-    unpolled.
+    Without a parent to wake the engine, a serve on the first can promote out
+    of the second, and poll_tiers() never flushes it, so the keep-alive stays.
     """
     num_chunks = 8
     primary = CPUPrimaryTierOffloadingManager(
@@ -475,27 +479,302 @@ def test_two_polled_tiers_keep_the_engine_stepping_while_idle(manager_lock):
         manager.shutdown()
 
 
+class _NoStoreTier(_FakeTier):
+    """Opted-in tier that declines cascaded stores."""
+
+    def on_new_request(self, req_context: ReqContext) -> SecondaryTierRequestContext:
+        return SecondaryTierRequestContext(receives_stores=False)
+
+
+class _HoldingStoreTier(_QuietTier):
+    """Unpolled tier that keeps submitted stores in flight."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.store_jobs: list[TransferJob] = []
+
+    def submit_store(self, job_metadata: TransferJob) -> None:
+        self.store_jobs.append(job_metadata)
+
+
+def test_unpolled_in_flight_store_keeps_the_engine_stepping(manager_lock):
+    """A STORE job on an unpolled tier outlives its request, and only a
+    scheduler step collects it, so has_pending_work() is True and the poll
+    thread asks for a step."""
+    num_chunks = 8
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=num_chunks,
+        mmap_region=_mock_mmap_region(num_chunks),
+    )
+    parent = _RecordingParent()
+    manager = _multi_tier_manager(
+        primary,
+        _NoStoreTier,
+        _HoldingStoreTier,
+        manager_lock,
+        offloading_parent=parent,
+    )
+    store_tier = manager.secondary_tiers[1]
+    try:
+        ctx = ReqContext(req_id="store-req")
+        key = OffloadKey(b"\x05" * 8)
+        with manager.lock:
+            parent.step_requested.clear()
+            requests_before = parent.step_requests
+            manager.on_new_request(ctx)
+            result = manager.prepare_store(
+                [key], [16], ctx, trigger=StoreTrigger.ON_COMPUTE
+            )
+            assert result is not None
+            manager.complete_store([key], [16], ctx, trigger=StoreTrigger.ON_COMPUTE)
+            manager.on_request_finished(ctx)
+            assert ctx.req_id not in manager._req_state
+            assert len(store_tier.store_jobs) == 1
+            assert manager.has_pending_work() is True
+        assert parent.step_requested.wait(_SETTLE_S)
+        assert parent.step_requests > requests_before
+    finally:
+        manager.shutdown()
+
+
+class _BusyUnpolledTier(_QuietTier):
+    """Unpolled tier that always reports pending work."""
+
+    def has_pending_work(self) -> bool:
+        return True
+
+
+def test_unpolled_tier_pending_work_keeps_the_engine_stepping(manager_lock):
+    """An unpolled tier's own pending work needs a step, so the manager
+    reports it and the poll thread asks for one."""
+    num_chunks = 8
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=num_chunks,
+        mmap_region=_mock_mmap_region(num_chunks),
+    )
+    parent = _RecordingParent()
+    manager = _multi_tier_manager(
+        primary,
+        _FakeTier,
+        _BusyUnpolledTier,
+        manager_lock,
+        offloading_parent=parent,
+    )
+    tier = manager.secondary_tiers[0]
+    try:
+        assert tier.served.wait(_SETTLE_S)
+        with manager.lock:
+            assert manager.has_pending_work() is True
+        assert parent.step_requested.wait(_SETTLE_S)
+    finally:
+        manager.shutdown()
+
+
 def test_off_thread_promotion_is_flushed_by_the_next_step(manager_lock):
     """An off-thread serve queues a promotion that only a step submits.
 
-    Shows the queue actually fills from the control thread, which is why a
-    multi-tier manager must keep the engine stepping (see
-    test_multi_tier_manager_keeps_the_engine_stepping_while_idle).
+    The poll thread also asks for that step through the parent, so the engine
+    stays awake to flush the queue.
     """
     num_chunks = 8
     primary = CPUPrimaryTierOffloadingManager(
         num_chunks=num_chunks,
         mmap_region=_mock_mmap_region(num_chunks),
     )
-    manager = _multi_tier_manager(primary, _PromotingTier, _HitTier, manager_lock)
+    parent = _RecordingParent()
+    manager = _multi_tier_manager(
+        primary,
+        _PromotingTier,
+        _HitTier,
+        manager_lock,
+        offloading_parent=parent,
+    )
     tier = manager.secondary_tiers[0]
     try:
         assert tier.promoted.wait(_SETTLE_S), "control thread never served"
+        assert parent.step_requested.wait(_SETTLE_S)
 
         with manager.lock:
             assert manager._pending_load_submissions
+            assert manager.has_pending_work() is True
             manager.on_schedule_end(_EMPTY_SCHEDULE_END)
             assert not manager._pending_load_submissions
+    finally:
+        manager.shutdown()
+
+
+class _RefreshingTier(_FakeTier):
+    """Opted-in tier that asks to refill a lookup while serving."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.refreshed = threading.Event()
+        self.on_serve = self._refresh
+
+    def _refresh(self, parent: ParentManager) -> None:
+        parent.refresh_request("peer")
+        self.refreshed.set()
+
+
+def test_off_thread_refresh_requests_a_step(manager_lock):
+    """A refresh queued off-thread needs a step when the refresh walk is not
+    run off-thread."""
+    num_chunks = 8
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=num_chunks,
+        mmap_region=_mock_mmap_region(num_chunks),
+    )
+    parent = _RecordingParent()
+    manager = _multi_tier_manager(
+        primary,
+        _RefreshingTier,
+        _QuietTier,
+        manager_lock,
+        offloading_parent=parent,
+    )
+    tier = manager.secondary_tiers[0]
+    try:
+        assert not manager._refresh_off_thread
+        assert tier.refreshed.wait(_SETTLE_S)
+        with manager.lock:
+            assert "peer" in manager._ready_lookups
+            assert manager.has_pending_work() is True
+        assert parent.step_requested.wait(_SETTLE_S)
+    finally:
+        manager.shutdown()
+
+
+class _DeferredHitTier(_HitTier):
+    """Unpolled tier whose promotion fails with a deferred release."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.deferred_release = threading.Event()
+        self._finished: list[JobResult] = []
+
+    def submit_load(self, job_metadata: TransferJob) -> None:
+        assert job_metadata.materialize()
+        self._finished.append(
+            JobResult(
+                job_id=job_metadata.job_id,
+                success=False,
+                deferred_release=self.deferred_release,
+            )
+        )
+
+    def get_finished_jobs(self) -> Iterable[JobResult]:
+        finished, self._finished = self._finished, []
+        return finished
+
+
+class _DeferredPolledTier(_DeferredHitTier):
+    """Polled tier whose promotion fails with a deferred release."""
+
+    tolerates_off_thread_polling: ClassVar[bool] = True
+
+
+def test_polled_deferred_release_does_not_keep_the_engine_stepping(manager_lock):
+    """The poll thread completes a polled tier's deferred release itself, so
+    an outstanding release must not keep a lone P2P tier's engine stepping."""
+    parent = _RecordingParent()
+    manager, tier = _make_manager(
+        manager_lock,
+        tier_cls=_DeferredPolledTier,
+        offloading_parent=parent,
+    )
+    try:
+        ctx = ReqContext(req_id="peer")
+        key = OffloadKey(b"\x0a" * 8)
+        with manager.lock:
+            parent.step_requested.clear()
+            requests_before = parent.step_requests
+            manager.on_new_request(ctx)
+            assert manager.commit_hits([key], [16], ctx) is not None
+            manager._flush_pending_promotions()
+            manager._process_finished_jobs()
+            assert not manager._jobs
+            assert manager._deferred_releases
+            assert manager.has_pending_work() is False
+            tier.served.clear()
+        assert tier.served.wait(_SETTLE_S)
+        with manager.lock:
+            assert parent.step_requests == requests_before
+        assert not parent.step_requested.is_set()
+    finally:
+        manager.shutdown()
+
+
+def test_multi_tier_polled_deferred_release_does_not_request_a_step(manager_lock):
+    """With a parent, a deferred release on a polled tier is not step-only
+    either: the poll thread drains it once the tier sets its event."""
+    num_chunks = 8
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=num_chunks,
+        mmap_region=_mock_mmap_region(num_chunks),
+    )
+    parent = _RecordingParent()
+    manager = _multi_tier_manager(
+        primary,
+        _PromotingTier,
+        _DeferredPolledTier,
+        manager_lock,
+        offloading_parent=parent,
+    )
+    tier = manager.secondary_tiers[0]
+    try:
+        assert tier.promoted.wait(_SETTLE_S), "control thread never served"
+        with manager.lock:
+            tier.on_serve = None
+            manager._flush_pending_promotions()
+            manager._process_finished_jobs()
+            assert not manager._jobs
+            assert manager._deferred_releases
+            assert manager.has_pending_work() is False
+            parent.step_requested.clear()
+            requests_before = parent.step_requests
+            tier.served.clear()
+        assert tier.served.wait(_SETTLE_S)
+        with manager.lock:
+            assert parent.step_requests == requests_before
+        assert not parent.step_requested.is_set()
+    finally:
+        manager.shutdown()
+
+
+def test_deferred_release_requests_a_step(manager_lock):
+    """An unpolled tier's deferred release is drained only by a step, so the
+    poll thread asks for one."""
+    num_chunks = 8
+    primary = CPUPrimaryTierOffloadingManager(
+        num_chunks=num_chunks,
+        mmap_region=_mock_mmap_region(num_chunks),
+    )
+    parent = _RecordingParent()
+    manager = _multi_tier_manager(
+        primary,
+        _PromotingTier,
+        _DeferredHitTier,
+        manager_lock,
+        offloading_parent=parent,
+    )
+    tier = manager.secondary_tiers[0]
+    deferred_tier = manager.secondary_tiers[1]
+    try:
+        assert tier.promoted.wait(_SETTLE_S), "control thread never served"
+        with manager.lock:
+            manager._flush_pending_promotions()
+            manager._process_finished_jobs()
+            tier.on_serve = None
+            assert not manager._jobs
+            assert manager._deferred_releases
+            assert manager.has_pending_work() is True
+            # The earlier promotion already set the event; clear it so the
+            # wait below covers the deferred release itself.
+            parent.step_requested.clear()
+            requests_before = parent.step_requests
+        assert parent.step_requested.wait(_SETTLE_S)
+        assert parent.step_requests > requests_before
+        assert not deferred_tier.deferred_release.is_set()
     finally:
         manager.shutdown()
 
@@ -796,9 +1075,15 @@ def test_lock_defaults_to_no_op():
 class _RecordingParent(OffloadingParent):
     def __init__(self) -> None:
         self.requests: list[str] = []
+        self.step_requests = 0
+        self.step_requested = threading.Event()
 
     def refresh_request(self, req_id: str) -> None:
         self.requests.append(req_id)
+
+    def request_step(self) -> None:
+        self.step_requests += 1
+        self.step_requested.set()
 
 
 def test_tier_request_lookup_reaches_offloading_parent():

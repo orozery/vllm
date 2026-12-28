@@ -1472,6 +1472,13 @@ class EngineCoreProc(EngineCore):
                 executor_fail_callback,
                 internal_dp_balancing,
             )
+            kv_connector = self.scheduler.get_kv_connector()
+            if kv_connector is not None:
+                kv_connector.bind_engine_wakeup(
+                    lambda: self.input_queue.put_nowait(
+                        (EngineCoreRequestType.WAKEUP, None)
+                    )
+                )
 
             # Initialize fault tolerance settings.
             self.enable_fault_tolerance = (

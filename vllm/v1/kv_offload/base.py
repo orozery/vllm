@@ -157,6 +157,11 @@ class OffloadingParent(ABC):
         lookup are skipped.
         """
 
+    @abstractmethod
+    def request_step(self) -> None:
+        """Ask for a scheduler step to run soon, even if the engine is idle.
+        Safe from any thread. A request, not a completion barrier."""
+
 
 class StoreTrigger(Enum):
     """Why the connector asks the manager to store the keys."""

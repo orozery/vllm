@@ -316,6 +316,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
         self.config = SchedulerOffloadConfig.from_spec(
             spec, vllm_config, kv_cache_config
         )
+        # Set by request_step() until the next scheduler step starts, so an
+        # idle engine stays awake for work only a step can drain.
+        self._step_requested = False
+        self._engine_wakeup: Callable[[], None] | None = None
         self._group_configs_by_id = {
             config.group_idx: config for config in self.config.kv_group_configs
         }
@@ -2482,6 +2486,10 @@ class OffloadingConnectorScheduler(OffloadingParent):
         # A step that scheduled nothing reaches build_connector_meta without
         # any earlier manager touch, so open the region here too.
         self._acquire_step()
+        # Cleared under the manager lock that request_step() runs under: a
+        # request either arrived before the clear, so this step drains its
+        # work, or after it and re-sets the flag for one more step.
+        self._step_requested = False
         try:
             return self._build_connector_meta(scheduler_output)
         finally:
@@ -2612,7 +2620,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
         continue to be called even when no requests are scheduled.
 
         The manager's part is the pending flag it last reported, from
-        on_schedule_end() or a StepResult.
+        on_schedule_end() or a StepResult, or a pending request_step().
 
         A cache reset fence also keeps it stepping: the flush must reach the
         workers and their reports come back before on_reset_flushed().
@@ -2627,6 +2635,7 @@ class OffloadingConnectorScheduler(OffloadingParent):
             bool(self._job_statuses)
             or bool(self._reset_fence)
             or self._manager_results.pending
+            or self._step_requested
         )
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
@@ -2911,6 +2920,17 @@ class OffloadingConnectorScheduler(OffloadingParent):
 
         """
         self._core_block_ids = core_block_ids
+
+    def bind_engine_wakeup(self, wakeup: Callable[[], None]) -> None:
+        """Bind the callable that wakes an idle engine for a scheduler step."""
+        self._engine_wakeup = wakeup
+
+    def request_step(self) -> None:
+        """Ask for a scheduler step to run soon, even if the engine is idle."""
+        if self._engine_wakeup is None or self._step_requested:
+            return
+        self._step_requested = True
+        self._engine_wakeup()
 
     def bind_cached_block_ids(self, cached_block_ids: CachedBlockIds) -> None:
         """Bind the scheduler's lookup of cached blocks for the store handlers.

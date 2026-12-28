@@ -566,6 +566,9 @@ class TieringOffloadingManager(OffloadingManager):
         self._polled_tiers: list[SecondaryTierManager] = [
             tier for tier in self.secondary_tiers if tier.tolerates_off_thread_polling
         ]
+        self._polled_tier_indices: frozenset[int] = frozenset(
+            self._tier_index[tier] for tier in self._polled_tiers
+        )
         # A refresh walks every readable tier; run it off-thread only when
         # they all tolerate that.
         self._refresh_off_thread = all(
@@ -741,6 +744,8 @@ class TieringOffloadingManager(OffloadingManager):
                 self._process_ready_lookups(self._polled_tiers)
         finally:
             self._processed_jobs_this_step = gate
+            if self._offloading_parent is not None and self._has_step_only_work():
+                self._offloading_parent.request_step()
 
     @property
     def _transfer_jobs(self) -> dict[JobId, JobMetadata]:
@@ -2256,29 +2261,45 @@ class TieringOffloadingManager(OffloadingManager):
 
         return self.has_pending_work()
 
+    def _has_step_only_work(self) -> bool:
+        """Work that only a scheduler step can advance."""
+        return (
+            any(state.pending_cascade_keys for state in self._req_state.values())
+            # Promotions emit stored events; see StepResult.pending.
+            or any(
+                job.transfer_job.is_promotion
+                or job.tier_idx not in self._polled_tier_indices
+                for job in self._jobs.values()
+            )
+            or any(
+                deferred.tier_idx not in self._polled_tier_indices
+                for deferred in self._deferred_releases.values()
+            )
+            or bool(self._pending_load_submissions)
+            or (bool(self._ready_lookups) and not self._refresh_off_thread)
+            or any(
+                tier.has_pending_work()
+                for i, tier in enumerate(self.secondary_tiers)
+                if i not in self._polled_tier_indices
+            )
+        )
+
     def has_pending_work(self) -> bool:
         """Report whether outstanding work needs an engine step to finish.
 
-        Work a live tier-poll thread finishes on its own, other than
-        promotions, is excluded, so an engine that only serves peers can go
-        idle.
+        Work a live tier-poll thread finishes on its own is excluded, so an
+        engine that only serves peers can go idle; the poll thread wakes it
+        through request_step() when it leaves work a step must drain.
         """
         if self._polled_tiers:
-            # Without a live thread, or with another tier a peer lookup can
-            # promote from, only a step makes progress.
             thread = self._tier_poll_thread
-            if thread is None or not thread.is_alive() or len(self.secondary_tiers) > 1:
+            if thread is None or not thread.is_alive():
                 return True
-            # Promotions emit stored events; see StepResult.pending.
-            return any(
-                state.pending_cascade_keys for state in self._req_state.values()
-            ) or any(job.transfer_job.is_promotion for job in self._jobs.values())
-        return (
-            bool(self._jobs)
-            or bool(self._deferred_releases)
-            or any(state.pending_cascade_keys for state in self._req_state.values())
-            or any(tier.has_pending_work() for tier in self.secondary_tiers)
-        )
+            # Without a parent to wake the engine, only an engine step drives
+            # peer-driven promotions.
+            if len(self.secondary_tiers) > 1 and self._offloading_parent is None:
+                return True
+        return self._has_step_only_work()
 
     def take_events(self) -> Iterable[OffloadingEvent]:
         """Yield events owned by the primary and secondary tiers.

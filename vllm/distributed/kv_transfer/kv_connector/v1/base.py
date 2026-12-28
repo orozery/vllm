@@ -620,6 +620,10 @@ class KVConnectorBase_V1(ABC):
         self._kv_cache_manager = kv_cache_manager
         self.bind_gpu_block_pool(kv_cache_manager.block_pool)
 
+    def bind_engine_wakeup(self, wakeup: Callable[[], None]) -> None:
+        """Receive a thread-safe callable that makes an idle engine run a step."""
+        return
+
     def bind_gpu_block_pool(self, gpu_block_pool: "BlockPool") -> None:
         """Bind the GPU block pool to the connector for per-GPU block status tracking.
         For example, inc/dec ref counts, or iterate over the prefix cache blocks.

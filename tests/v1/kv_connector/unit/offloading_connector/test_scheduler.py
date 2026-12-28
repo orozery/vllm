@@ -5254,6 +5254,47 @@ def test_has_pending_push_work_follows_the_manager_report(request_runner):
     assert lock.__enter__.call_count == entered
 
 
+def test_request_step_without_wakeup_leaves_pending_work_unchanged(request_runner):
+    """An unbound request_step does nothing: nothing would consume the flag,
+    so it must not keep the engine stepping."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+    )
+    scheduler = runner.connector_scheduler
+    runner.manager.on_schedule_end.return_value = False
+    runner.scheduler.schedule()
+    assert scheduler.has_pending_push_work() is False
+
+    scheduler.request_step()
+    assert scheduler.has_pending_push_work() is False
+
+
+def test_request_step_wakes_the_bound_engine_once_per_step(request_runner):
+    """A bound wakeup runs once per step, however many requests arrive."""
+    runner = request_runner(
+        block_size=4,
+        num_gpu_blocks=10,
+        async_scheduling=False,
+    )
+    scheduler = runner.connector_scheduler
+    runner.manager.on_schedule_end.return_value = False
+    runner.scheduler.schedule()
+
+    wakeups: list[None] = []
+    runner.scheduler_connector.bind_engine_wakeup(lambda: wakeups.append(None))
+    scheduler.request_step()
+    scheduler.request_step()
+    assert wakeups == [None]
+    assert scheduler.has_pending_push_work() is True
+
+    runner.scheduler.schedule()
+    assert scheduler.has_pending_push_work() is False
+    scheduler.request_step()
+    assert wakeups == [None, None]
+
+
 def test_results_reported_before_a_read_add_up(request_runner):
     """Events and stats from several StepResults are all handed out by the
     next take_events() and get_stats()."""

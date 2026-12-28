@@ -57,7 +57,8 @@ Native offload core
    thread; background drains and off-thread polling only where the tier opts in.
    The tier-poll thread may invoke the connector's in-process `refresh_request`
    only when every readable secondary tier opts into off-thread polling; that
-   call holds the manager lock and must never cross a process boundary.
+   call holds the manager lock and must never cross a process boundary. It may
+   also call the connector's `request_step` to wake an idle engine.
 2. **Bytes.** Only `OffloadingWorker` touches device memory. Managers deal in
    keys, block ids, specs, and pointers; a secondary tier moves bytes only
    between the primary tier and its own medium, through async jobs.
