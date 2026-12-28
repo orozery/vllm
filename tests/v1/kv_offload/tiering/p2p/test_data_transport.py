@@ -21,22 +21,32 @@ from vllm.v1.kv_offload.tiering.p2p.data.nixl import (
 )
 
 
-def _check(transport: NixlTransport, tid: int) -> None:
-    """Record one status-check outcome for *tid*.
+def _wait_until(predicate, message: str = "condition") -> None:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.001)
+    raise AssertionError(message)
 
-    Without a live progress thread (the mocked-agent transports), drive the
-    same per-sweep check the progress thread runs; with one, wait for it.
+
+def _check(transport: NixlTransport, tid: int) -> None:
+    """Drive one progress step, or wait for the progress thread's result.
+
+    Without a live progress thread (the mocked-agent transports), service
+    the queued requests and run one status-check sweep; with one, wait until
+    it has published a result for *tid*.
     """
     if transport._progress_thread is None:
-        transport._check_inflight_once()
+        transport._service_once()
         return
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         with transport._state_lock:
-            if tid in transport._observed:
+            if tid in transport._results:
                 return
         time.sleep(0.001)
-    raise AssertionError(f"no outcome recorded for transfer {tid}")
+    raise AssertionError(f"no result recorded for transfer {tid}")
 
 
 class nixlRemoteDisconnectError(Exception):  # noqa: N801
@@ -175,7 +185,7 @@ class TestNixlRegistrationRollback:
         _check(transport, transfer)
         assert transfer in transport.poll().done
         transport.remove_remote_peer("peer:1")
-        assert registered == {"healthy"}
+        _wait_until(lambda: registered == {"healthy"}, "peer was not released")
 
     @pytest.mark.parametrize("stage", ["get_xfer_descs", "prep_xfer_dlist"])
     def test_failed_duplicate_registration_keeps_published_agent(
@@ -398,7 +408,7 @@ class TestNixlTransportWithMockedAgent:
     def test_write_blocks_submission_exception_returns_failure(
         self, failure_method, release_fails
     ):
-        """Setup failures surface even if releasing a created handle also fails."""
+        """Setup failures surface as failed tokens even if release also fails."""
         transport = self._make_transport()
         transport.add_remote_peer("peer:1", b"meta", 0x1000, 8, 1024)
         agent = transport._agent
@@ -406,9 +416,13 @@ class TestNixlTransportWithMockedAgent:
         if release_fails:
             agent.release_xfer_handle.side_effect = RuntimeError("release failed")
 
-        assert transport.write_blocks("peer:1", [0], [1]) is None
+        tid = transport.write_blocks("peer:1", [0], [1])
+        assert tid is not None
+        _check(transport, tid)
+        result = transport.poll()
+        assert result.failed == [tid]
+        assert result.done == ()
         assert not transport._inflight
-        assert transport.poll() == PollResult(done=(), failed=())
         if failure_method == "make_prepped_xfer":
             agent.transfer.assert_not_called()
             agent.release_xfer_handle.assert_not_called()
@@ -423,7 +437,10 @@ class TestNixlTransportWithMockedAgent:
         transport.add_remote_peer("peer:1", b"meta", 0x1000, 8, 1024)
         transport._agent.transfer.return_value = "ERR"
 
-        assert transport.write_blocks("peer:1", [0], [1]) is None
+        tid = transport.write_blocks("peer:1", [0], [1])
+        assert tid is not None
+        _check(transport, tid)
+        assert transport.poll().failed == [tid]
         assert not transport._inflight
         transport._agent.release_xfer_handle.assert_called_once_with(
             transport._agent.make_prepped_xfer.return_value
@@ -532,10 +549,12 @@ class TestNixlTransportWithMockedAgent:
 
         tid = transport.write_blocks("peer:1", [0], [1])
         assert tid in transport._inflight
+        transport._service_once()
 
         result = transport.cancel([tid])
         assert result == []
         assert tid not in transport._inflight
+        transport._service_once()
         transport._agent.release_xfer_handle.assert_called()
 
     def test_cancel_ignores_unknown_ids(self):
@@ -684,6 +703,7 @@ class TestNixlTransportWithMockedAgent:
 
         transport.remove_remote_peer("peer:1")
         assert "peer:1" not in transport._remote_dlists
+        transport._service_once()
         transport._agent.release_dlist_handle.assert_called()
         transport._agent.remove_remote_agent.assert_called()
 
@@ -703,6 +723,7 @@ class TestNixlTransportWithMockedAgent:
 
         with patch.object(nixl_module.logger, "warning") as mock_warning:
             transport.remove_remote_peer("peer:1")
+            transport._service_once()
 
         # The release failure was logged rather than swallowed silently.
         mock_warning.assert_called_once()
@@ -858,18 +879,27 @@ class TestNixlPeerFaults:
         transport._agent.make_prepped_xfer.side_effect = nixlNotFoundError(
             "NIXL_ERR_NOT_FOUND"
         )
-        assert transport.write_blocks("peer:1", [0], [1]) is None
+        tid = transport.write_blocks("peer:1", [0], [1])
+        assert tid is not None
+        _check(transport, tid)
+        result = transport.poll(peer_id="peer:1")
+        assert result.failed == [tid]
+        assert result.peer_fault == "NIXL_ERR_NOT_FOUND"
         assert transport._inflight == {}
-        fault = transport.poll(peer_id="peer:1").peer_fault
-        assert fault == "NIXL_ERR_NOT_FOUND"
 
     def test_failed_submissions_fault_the_peer(self):
         transport = self._make_transport()
         transport._agent.transfer.side_effect = RuntimeError("post failed")
         for _ in range(2):
-            assert transport.write_blocks("peer:1", [0], [1]) is None
-            assert transport.poll(peer_id="peer:1").peer_fault is None
-        assert transport.write_blocks("peer:1", [0], [1]) is None
+            tid = transport.write_blocks("peer:1", [0], [1])
+            assert tid is not None
+            _check(transport, tid)
+            result = transport.poll(peer_id="peer:1")
+            assert result.failed == [tid]
+            assert result.peer_fault is None
+        tid = transport.write_blocks("peer:1", [0], [1])
+        assert tid is not None
+        _check(transport, tid)
         assert transport.poll(peer_id="peer:1").peer_fault is not None
 
     def test_raising_state_check_faults_the_peer_and_keeps_the_transfer(self):
@@ -1006,6 +1036,7 @@ class TestNixlPeerFaults:
         assert transport.poll_retired() == [tid]
         assert tid not in transport._inflight
         agent.release_xfer_handle.assert_called_once()
+        transport._service_once()
         # The old registration only; the new one stays registered.
         agent.release_dlist_handle.assert_called_once()
         agent.remove_remote_agent.assert_called_once()
@@ -1044,9 +1075,11 @@ class TestNixlPeerFaults:
         transport.add_remote_peer("peer:1", b"meta", 0x1000, 8, 1024)
         tid = transport.write_blocks("peer:1", [0], [1])
         assert tid is not None
+        transport._service_once()
         transport.remove_remote_peer("peer:1")
 
         transport.force_release_retired([tid])
+        transport._service_once()
 
         assert tid not in transport._inflight
         agent.release_xfer_handle.assert_called_once()
@@ -1056,6 +1089,7 @@ class TestNixlPeerFaults:
         transport = self._make_transport()
         transport.add_remote_peer("peer:1", b"meta", 0x1000, 8, 1024)
         transport.remove_remote_peer("peer:1")
+        transport._service_once()
         transport._agent.release_dlist_handle.assert_called_once()
         transport._agent.remove_remote_agent.assert_called_once()
 
