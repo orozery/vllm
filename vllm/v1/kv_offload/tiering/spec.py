@@ -78,6 +78,10 @@ from vllm.v1.kv_offload.cpu.shared_offload_region import (
 )
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.cpu.worker import CPUOffloadingWorker
+from vllm.v1.kv_offload.tiering.admission.factory import (
+    AdmissionPolicyConfig,
+    create_admission_policy,
+)
 from vllm.v1.kv_offload.tiering.base import (
     TIER_LABEL,
     ParentContext,
@@ -114,6 +118,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
         "backpressure",
         "secondary_tiers",
         "tier_poll_interval_s",
+        "admission_policy",
     }
 
     @classmethod
@@ -510,6 +515,14 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                         tier.tier_type,
                     )
 
+                policy_config = AdmissionPolicyConfig.from_dict(
+                    self.extra_config.get("admission_policy")
+                )
+                logger.info("Transfer admission policy: %s", policy_config.name)
+                admission_policy = create_admission_policy(
+                    policy_config, primary_tier.num_chunks
+                )
+
                 # Create TieringOffloadingManager. GPU↔CPU transfers use the inherited
                 # get_worker(). Secondary tier transfers are handled by the
                 # secondary tier managers and need no additional workers here.
@@ -519,6 +532,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     secondary_tiers=secondary_tiers,
                     tier_poll_interval_s=self.tier_poll_interval_s,
                     offloading_parent=offloading_parent,
+                    admission_policy=admission_policy,
                 )
                 self._manager = tiering_manager
             except Exception:

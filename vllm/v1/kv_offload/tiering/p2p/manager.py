@@ -248,6 +248,7 @@ class P2PSecondaryTierManager(DeferredPrimaryRegionSetup):
 
     cache_hit_source: ClassVar[CacheHitSource] = CacheHitSource.P2P
     tolerates_off_thread_polling: ClassVar[bool] = True
+    can_drop_stores: ClassVar[bool] = False
 
     def __init__(
         self,

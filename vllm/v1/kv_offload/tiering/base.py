@@ -323,6 +323,9 @@ class SecondaryTierManager(ABC):
     # Opt-in tiers must defer primary-memory access until workers finish pinning.
     allows_deferred_primary: ClassVar[bool] = False
 
+    # A store to this tier may be refused and the data treated as a miss later.
+    can_drop_stores: ClassVar[bool] = True
+
     def start_background_init(self) -> None:
         """Start deferred registration after all CPU workers finish pinning."""
         return
@@ -451,7 +454,8 @@ class SecondaryTierManager(ABC):
         Report completion via `get_finished_jobs()`.
 
         A store that cannot be submitted is reported as a failed `JobResult`,
-        not raised.
+        not raised. If this method raises, it must not retain the job or read
+        the primary slots: the framework releases those slots.
 
         Args:
             job_metadata: Job metadata including job_id, keys, and chunk_ids
